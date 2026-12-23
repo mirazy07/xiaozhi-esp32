@@ -27,6 +27,20 @@ public class NavNotificationListener extends NotificationListenerService {
                     if (cs != null) sb.append(" | ").append(cs);
                 }
             }
+            // 自定义 RemoteViews 布局通知兜底：把内部 TextView 文字也抓出来
+            StringBuilder rvSb = new StringBuilder();
+            if (n.contentView != null) {
+                try {
+                    android.widget.FrameLayout tmp = new android.widget.FrameLayout(this);
+                    android.view.View inflated = n.contentView.apply(this, tmp);
+                    collectViewText(inflated, rvSb);
+                } catch (Throwable ignored) {}
+            }
+            if (rvSb.length() > 0) {
+                if (sb.length() > 0) sb.append(" | ");
+                sb.append(rvSb);
+            }
+
             String text = sb.toString();
             if (text.length() == 0) return;
 
@@ -45,6 +59,20 @@ public class NavNotificationListener extends NotificationListenerService {
                 NavStore.lastNotifSummary = appLabel(pkg) + "通知（非转向内容）：" + (text.length() > 80 ? text.substring(0, 80) : text);
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static void collectViewText(android.view.View v, StringBuilder sb) {
+        if (v == null) return;
+        if (v instanceof android.widget.TextView) {
+            CharSequence t = ((android.widget.TextView) v).getText();
+            if (t != null && t.length() > 0) {
+                if (sb.length() > 0) sb.append(" ");
+                sb.append(t);
+            }
+        } else if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) collectViewText(g.getChildAt(i), sb);
         }
     }
 
