@@ -342,13 +342,19 @@ static void draw_segment(uint16_t* base, int stride, int w, int h,
 static void fill_tri(uint16_t* base, int stride, int w, int h,
                      int x0, int y0, int x1, int y1, int x2, int y2, uint16_t col) {
     int minx = x0, maxx = x0;
-    if (x1 < minx) minx = x1; if (x2 < minx) minx = x2;
-    if (x1 > maxx) maxx = x1; if (x2 > maxx) maxx = x2;
+        if (x1 < minx) minx = x1;
+    if (x2 < minx) minx = x2;
+        if (x1 > maxx) maxx = x1;
+    if (x2 > maxx) maxx = x2;
     int miny = y0, maxy = y0;
-    if (y1 < miny) miny = y1; if (y2 < miny) miny = y2;
-    if (y1 > maxy) maxy = y1; if (y2 > maxy) maxy = y2;
-    if (minx < 0) minx = 0; if (miny < 0) miny = 0;
-    if (maxx >= w) maxx = w - 1; if (maxy >= h) maxy = h - 1;
+        if (y1 < miny) miny = y1;
+    if (y2 < miny) miny = y2;
+        if (y1 > maxy) maxy = y1;
+    if (y2 > maxy) maxy = y2;
+        if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+        if (maxx >= w) maxx = w - 1;
+    if (maxy >= h) maxy = h - 1;
     int area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
     if (area == 0) return;
     for (int y = miny; y <= maxy; y++) {
@@ -795,8 +801,10 @@ static void touch_poll(lv_timer_t* /*timer*/) {
     last_count = n;
 
     // 平移范围约束
-    if (g_pan_x > 200) g_pan_x = 200; if (g_pan_x < -200) g_pan_x = -200;
-    if (g_pan_y > 130) g_pan_y = 130; if (g_pan_y < -130) g_pan_y = -130;
+        if (g_pan_x > 200) g_pan_x = 200;
+    if (g_pan_x < -200) g_pan_x = -200;
+        if (g_pan_y > 130) g_pan_y = 130;
+    if (g_pan_y < -130) g_pan_y = -130;
 }
 
 // ---------------------------------------------------------------------------
@@ -890,8 +898,10 @@ static int parse_pairs(const char* obj_start, const char* key,
         if (*p == ']' || *p == '\0' || (hard_end && p >= hard_end)) break;
         long vy = strtol(p, &endp, 10);
         p = endp;
-        if (vx < -32000) vx = -32000; if (vx > 32000) vx = 32000;
-        if (vy < -32000) vy = -32000; if (vy > 32000) vy = 32000;
+                if (vx < -32000) vx = -32000;
+        if (vx > 32000) vx = 32000;
+                if (vy < -32000) vy = -32000;
+        if (vy > 32000) vy = 32000;
         xs[cnt] = (int16_t)vx;
         ys[cnt] = (int16_t)vy;
         cnt++;
@@ -923,7 +933,8 @@ static void parse_map_json(const char* body) {
                 if (!close) break;
                 int cls = 1;
                 const char* cp = strstr(obj, "\"c\"");
-                if (cp && cp < close) { cp = strchr(cp, ':'); if (cp && cp < close) cls = atoi(cp + 1); }
+                                if (cp && cp < close) { cp = strchr(cp, ':');
+                if (cp && cp < close) cls = atoi(cp + 1); }
                 if (cls < 1 || cls > 4) cls = 1;
                 int n = parse_pairs(obj, "p", g_map->roads[road_cnt].dx, g_map->roads[road_cnt].dy,
                                     MAP_MAX_PTS, close);
@@ -1077,7 +1088,7 @@ static bool req_complete(const char* buf, int len) {
 
 static void send_all_blocking(int fd, const char* data, int len) {
     int nb = 0;
-    ioctlsocket(fd, FIONBIO, &nb);
+    lwip_ioctl(fd, FIONBIO, &nb);
     struct timeval tv = {1, 0};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     int sent = 0;
@@ -1171,7 +1182,7 @@ static void nav_tcp_task(void* /*arg*/) {
     listen(sfd, 8);
 
     int nb_mode = 1;
-    ioctlsocket(sfd, FIONBIO, &nb_mode);
+    lwip_ioctl(sfd, FIONBIO, &nb_mode);
     ESP_LOGI(TAG, "nav non-blocking HTTP server listening on %d", NAV_PORT);
 
     struct Slot { int fd; uint32_t last_ms; int len; char* buf; };
@@ -1193,7 +1204,7 @@ static void nav_tcp_task(void* /*arg*/) {
             int fd = accept(sfd, nullptr, nullptr);
             if (fd < 0) break;
             int m = 1;
-            ioctlsocket(fd, FIONBIO, &m);
+            lwip_ioctl(fd, FIONBIO, &m);
             int slot = -1;
             for (int i = 0; i < MAX_CONN; i++) if (slots[i].fd < 0 && slots[i].buf) { slot = i; break; }
             if (slot < 0) { close(fd); continue; }

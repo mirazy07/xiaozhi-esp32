@@ -2,8 +2,8 @@
 #include <stdint.h>
 #include <lvgl.h>
 
-struct NavBmp { const lv_img_dsc_t* dsc; uint16_t w; uint16_t h; };
-struct NavGlyph { uint16_t cp; uint32_t off; uint8_t w; uint8_t h; int8_t oy; uint8_t adv; };
+typedef struct NavBmp { const lv_img_dsc_t* dsc; uint16_t w; uint16_t h; } NavBmp;
+typedef struct NavGlyph { uint16_t cp; uint32_t off; uint8_t w; uint8_t h; int8_t oy; uint8_t adv; } NavGlyph;
 
 extern const NavBmp NAV_BMP_ARROW[5];   // 0 right, 1 left, 2 straight, 3 uturn, 4 arrive
 extern const NavBmp NAV_BMP_MAP;
