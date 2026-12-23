@@ -431,14 +431,14 @@ void nav_ble_init(void) {
         ESP_LOGE(TAG, "nvs_flash_init err=0x%x", nvs_err);
     }
 
-    ble_hs_cfg.reset_cb = on_reset;
-    ble_hs_cfg.sync_cb = on_sync;
-
     int rc = nimble_port_init();
     if (rc != 0) {
         ESP_LOGE(TAG, "nimble_port_init failed rc=%d", rc);
         return;
     }
+    ble_hs_cfg.reset_cb = on_reset;
+    ble_hs_cfg.sync_cb = on_sync;
+
     ble_svc_gap_init();
     ble_svc_gatt_init();
 
@@ -446,7 +446,8 @@ void nav_ble_init(void) {
     if (rc != 0) { ESP_LOGE(TAG, "count_cfg rc=%d", rc); return; }
     rc = ble_gatts_add_svcs(s_gatt_svcs);
     if (rc != 0) { ESP_LOGE(TAG, "add_svcs rc=%d", rc); return; }
-    ble_gatts_start();
+    // 注意：不要在手动调用 ble_gatts_start()！NimBLE host 启动时会调用一次；
+    // 提前手动调用会导致 host 二次调用返回 EBUSY 并释放已注册的 ATT 属性表（GATT 表变空）。
 
     nimble_port_freertos_init(nimble_host_task);
     xTaskCreate(heartbeat_task, "nav_ble_hb", 3072, nullptr, 3, nullptr);
