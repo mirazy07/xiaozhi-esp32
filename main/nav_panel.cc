@@ -12,6 +12,7 @@
 
 #include "nav_panel.h"
 #include "nav_ui_assets.h"
+#include "nav_web_html.h"
 
 #include <lvgl.h>
 #include <esp_lvgl_port.h>
@@ -1098,36 +1099,7 @@ static int query_int(const char* req, const char* key, int def) {
     return atoi(v);
 }
 
-static const char NAV_PAGE[] =
-    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n"
-    "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nConnection: close\r\n\r\n"
-    "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
-    "<meta name='viewport' content='width=device-width,initial-scale=1'><title>副屏导航遥控</title>"
-    "<style>body{margin:0;padding:22px 18px;font:16px/1.5 sans-serif;background:#0b0e14;color:#f5f7fa;text-align:center}"
-    "button,a.btn{display:block;box-sizing:border-box;width:100%;padding:18px 0;margin:12px 0;font-size:22px;font-weight:700;"
-    "border:0;border-radius:12px;text-decoration:none;cursor:pointer}.s{background:#1a7f4b;color:#fff}.t{background:#b0302c;color:#fff}"
-    ".m{background:#1b2a41;color:#7cc0ff}.g{background:#263145;color:#ffd166;font-size:18px;padding:14px 0}"
-    "input{width:90%;padding:12px;font-size:18px;border-radius:10px;border:1px solid #334155;background:#101722;color:#fff;margin:8px 0}"
-    "#st{margin-top:14px;color:#8b96a8;font-size:14px}</style></head><body>"
-    "<h2 style='margin:0 0 8px'>副屏导航遥控</h2>"
-    "<div style='color:#8b96a8;font-size:13px;margin-bottom:12px'>语音唤醒「探路先锋」可直接说开始/结束导航</div>"
-    "<button class='s' onclick=\"go('/start?turn=right&dist=300','已开始导航')\">开始导航</button>"
-    "<button class='t' onclick=\"go('/stop','已结束导航')\">结束导航</button>"
-    "<a class='btn m' href='androidamap://route?sourceApplication=nav'>打开高德地图</a>"
-    "<a class='btn m' href='baidumap://map/'>打开百度地图</a>"
-    "<hr style='border-color:#1e2635;margin:20px 0'>"
-    "<div style='text-align:left;margin:8px 2px;color:#8b96a8;font-size:14px'>手动模拟一条导航（验证画线/数据）</div>"
-    "<input id='road' value='中山一路'><input id='dist' type='number' value='300'>"
-    "<button class='g' onclick='pushNav()'>推送测试导航</button>"
-    "<div id='st'>提示：完整真地图导航请打开 GitHub Pages 地图网页</div>"
-    "<script>function go(u,t){fetch(u).then(r=>r.json()).then(()=>{"
-    "document.getElementById('st').textContent=t+' '+new Date().toLocaleTimeString()})"
-    ".catch(e=>{document.getElementById('st').textContent='失败: '+e})}"
-    "function pushNav(){fetch('/start').catch(()=>{});const j={turn:'right',dist:+document.getElementById('dist').value||300,"
-    "road:document.getElementById('road').value,alt:26,speed:42,temp:24,eta:'12:35',manual:true};"
-    "fetch('/',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(j)})"
-    ".then(()=>document.getElementById('st').textContent='已推送测试导航').catch(e=>alert(e))}</script>"
-    "</body></html>";
+static void serve_web_page_impl(int fd);
 
 // 判断非阻塞缓冲里是否已收完整条 HTTP 请求
 static bool req_complete(const char* buf, int len) {
@@ -1169,6 +1141,22 @@ static const char CORS_HDR[] =
     "Access-Control-Allow-Headers: *\r\n"
     "Access-Control-Allow-Private-Network: true\r\n";
 
+
+static void serve_web_page_impl(int fd) {
+    char hdr[256];
+    int hn = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+        "Content-Length: %lu\r\nCache-Control: no-store\r\n"
+        "%sConnection: close\r\n\r\n", (unsigned long)NAV_WEB_HTML_LEN, CORS_HDR);
+    if (hn <= 0) return;
+    send_all_blocking(fd, hdr, hn);
+    uint32_t off = 0;
+    while (off < NAV_WEB_HTML_LEN) {
+        int chunk = (NAV_WEB_HTML_LEN - off > 8192) ? 8192 : (int)(NAV_WEB_HTML_LEN - off);
+        send_all_blocking(fd, (const char*)NAV_WEB_HTML + off, chunk);
+        off += chunk;
+    }
+}
 static void process_request(int fd, const char* req) {
     if (strncmp(req, "OPTIONS", 7) == 0) {
         char r[512];
@@ -1213,8 +1201,8 @@ static void process_request(int fd, const char* req) {
         clear_map_scene();
         nav_set(d);
         ESP_LOGI(TAG, "http GET /stop");
-    } else if (strncmp(req, "GET / ", 6) == 0) {
-        send_all_blocking(fd, NAV_PAGE, (int)strlen(NAV_PAGE));
+    } else if (strncmp(req, "GET / ", 6) == 0 || strncmp(req, "GET /app", 8) == 0 || strncmp(req, "GET /index.html", 15) == 0) {
+        serve_web_page_impl(fd);
         return;
     } else if (strncmp(req, "POST ", 5) == 0) {
         const char* b = strstr(req, "\r\n\r\n");
@@ -1324,8 +1312,8 @@ void nav_panel_init(void) {
 
     McpServer::GetInstance().AddTool(
         "self.nav.start",
-        "打开车载导航副屏界面，并在语音回复中提醒用户打开手机上的导航 App（如高德地图、百度地图）并点击开始导航。"
-        "当用户说“开始导航”“打开导航”“导航去某地”时调用。",
+        "打开车载导航副屏界面。注意：手机上的高德地图或百度地图 App 不能把数据投到这块副屏，只有手机浏览器里的副屏推送网页才能推送地图数据。"
+        "当用户说“开始导航”“打开导航”时调用。"
         PropertyList({
             Property("turn", kPropertyTypeString, std::string("right")),
             Property("dist", kPropertyTypeInteger, 300, 0, 99999)
@@ -1346,7 +1334,7 @@ void nav_panel_init(void) {
             g_pan_y = 0.0f;
             nav_set(d);
             ESP_LOGI(TAG, "nav: mcp start turn=%s dist=%d", d.turn, d.dist);
-            return std::string("副屏导航界面已打开。请明确口头提醒用户：现在请打开手机上的高德地图或百度地图，点击开始导航，路线就会同步到副屏上。");
+            return std::string("副屏导航界面已打开。请明确口头提醒用户：手机里的高德或百度地图软件不能直接投到这块副屏，请用手机浏览器打开 192.168.88.181 冒号 8080 这个副屏网页，点一下开启手机定位推送或室内演示模式，地图就会推过来。");
         });
 
     McpServer::GetInstance().AddTool(
