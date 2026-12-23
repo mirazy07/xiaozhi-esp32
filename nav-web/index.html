@@ -72,8 +72,9 @@
     <label style="font-size:13px;color:var(--sub)"><input type="checkbox" id="ckTts" checked style="width:auto"> 语音播报转向</label>
     <label style="font-size:13px;color:var(--sub)">视野
       <select id="selMpp" onchange="S.mpp=+this.value" style="padding:5px">
+        <option value="2.2" selected>标准（2.2米/像素）</option>
         <option value="2">近（2米/像素）</option>
-        <option value="3" selected>标准（3米/像素）</option>
+        <option value="3">远（3米/像素）</option>
         <option value="5">远（5米/像素）</option>
       </select>
     </label>
@@ -134,7 +135,7 @@ const S = {
   roadsRaw: [], roadsLat: 0, roadsLon: 0, roadsTime: 0, roadsBusy: false,
   dest: null, destName: '',
   routeLL: [], cum: [], totalDist: 0, totalDur: 0, stepsMeta: [], snapIdx: 0,
-  mpp: 3.0,
+  mpp: 2.2,
   pushTimer: null, simTimer: null, roadTimer: null, tempTime: 0, annKey: '', annStage: 0,
   pushOk: 0, pushFail: 0, pushInFlight: false, lastPayloadBytes: 0,
   watchId: null, wakeLock: null, demoIdx: 0.0
@@ -253,24 +254,263 @@ async function stopPush(){
   log($('pushLog'), '已停止推送并通知副屏退回横屏照片主页（若指令未送达，副屏也会在 25 秒内自动退出导航）。');
 }
 
-// ---------------- 周边真实道路（Overpass bbox + OSRM 路网推导双通道） ----------------
-const OVERPASS_URLS = [
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
-  'https://z.overpass-api.de/api/interpreter',
-  'https://overpass-api.de/api/interpreter',
-  'https://lz4.overpass-api.de/api/interpreter'
-];
+// ---------------- 周边真实道路（手机端 OSM 矢量瓦片库 + 本地缓存裁剪，参考 moto-gps 架构） ----------------
+// 纯 JS Mapbox Vector Tile (MVT) Protobuf 解码（无第三方依赖，浏览器可直接运行）
+function mvtVarint(buf, st){
+  let shift = 0, val = 0, b = 0;
+  while(shift < 53){
+    b = buf[st.pos++];
+    val += (b & 0x7f) * Math.pow(2, shift);
+    if(!(b & 0x80)) break;
+    shift += 7;
+  }
+  return val;
+}
+function mvtZigzag(v){ return (v % 2 === 0) ? (v / 2) : -((v + 1) / 2); }
+function mvtSkip(buf, st, wt){
+  if(wt === 0) mvtVarint(buf, st);
+  else if(wt === 2){ const n = mvtVarint(buf, st); st.pos += n; }
+  else if(wt === 5) st.pos += 4;
+  else if(wt === 1) st.pos += 8;
+  else throw new Error('MVT wire type error ' + wt);
+}
+function mvtUtf8(u8){ return new TextDecoder('utf-8').decode(u8); }
+function mvtReadValue(u8, start, end){
+  const st = {pos: start};
+  while(st.pos < end){
+    const tag = mvtVarint(u8, st), fn = tag >>> 3, wt = tag & 7;
+    if(fn === 1 && wt === 2){ const n = mvtVarint(u8, st); return mvtUtf8(u8.subarray(st.pos, st.pos + n)); }
+    if(fn === 4 && wt === 0) return mvtVarint(u8, st);
+    if(fn === 5 && wt === 0) return mvtVarint(u8, st);
+    if(fn === 7 && wt === 0) return mvtVarint(u8, st) !== 0;
+    mvtSkip(u8, st, wt);
+  }
+  return '';
+}
+
+// 返回 [{name, extent, features:[{type, props, lines:[[ [lon,lat],... ], ...]}]}]（仅提取线要素）
+function decodeMvtLines(u8, z, tx, ty){
+  const out = [];
+  const st = {pos: 0};
+  while(st.pos < u8.length){
+    const tag = mvtVarint(u8, st), fn = tag >>> 3, wt = tag & 7;
+    if(fn !== 3 || wt !== 2){ mvtSkip(u8, st, wt); continue; }
+    const lLen = mvtVarint(u8, st), lEnd = st.pos + lLen;
+    let lName = '', extent = 4096, version = 2;
+    const keys = [], vals = [], rawFeats = [];
+    while(st.pos < lEnd){
+      const ltag = mvtVarint(u8, st), lfn = ltag >>> 3, lwt = ltag & 7;
+      if(lfn === 1 && lwt === 2){ const n = mvtVarint(u8, st); lName = mvtUtf8(u8.subarray(st.pos, st.pos + n)); st.pos += n; }
+      else if(lfn === 2 && lwt === 2){
+        const fLen = mvtVarint(u8, st), fEnd = st.pos + fLen;
+        let type = 0, geom = [], tags = [];
+        while(st.pos < fEnd){
+          const ftag = mvtVarint(u8, st), ffn = ftag >>> 3, fwt = ftag & 7;
+          if(ffn === 2 && fwt === 2){
+            const tLen = mvtVarint(u8, st), tEnd = st.pos + tLen;
+            while(st.pos < tEnd) tags.push(mvtVarint(u8, st));
+          } else if(ffn === 3 && fwt === 0){ type = mvtVarint(u8, st); }
+          else if(ffn === 4 && fwt === 2){
+            const gLen = mvtVarint(u8, st), gEnd = st.pos + gLen;
+            while(st.pos < gEnd) geom.push(mvtVarint(u8, st));
+          } else mvtSkip(u8, st, fwt);
+        }
+        rawFeats.push({type, tags, geom});
+      }
+      else if(lfn === 3 && lwt === 2){ const n = mvtVarint(u8, st); keys.push(mvtUtf8(u8.subarray(st.pos, st.pos + n))); st.pos += n; }
+      else if(lfn === 4 && lwt === 2){ const n = mvtVarint(u8, st); const ve = st.pos + n; vals.push(mvtReadValue(u8, st.pos, ve)); st.pos = ve; }
+      else if(lfn === 5 && lwt === 0){ extent = mvtVarint(u8, st); }
+      else mvtSkip(u8, st, lwt);
+    }
+    st.pos = lEnd;
+
+    const nTiles = Math.pow(2, z);
+    const lines = [];
+    for(const rf of rawFeats){
+      if(rf.type !== 2) continue; // LINESTRING / MULTILINESTRING
+      const props = {};
+      for(let k = 0; k + 1 < rf.tags.length; k += 2) props[keys[rf.tags[k]]] = vals[rf.tags[k + 1]];
+      const parts = [];
+      let cur = null, x = 0, y = 0, i = 0;
+      while(i < rf.geom.length){
+        const cmd = rf.geom[i++] & 7, cnt = Math.floor(rf.geom[i - 1] / 8);
+        if(cmd === 1){
+          for(let c = 0; c < cnt; c++){
+            x += mvtZigzag(rf.geom[i++]); y += mvtZigzag(rf.geom[i++]);
+            const lon = ((tx + x / extent) / nTiles) * 360 - 180;
+            const yy = Math.PI * (1 - 2 * ((ty + y / extent) / nTiles));
+            const lat = Math.atan(Math.sinh(yy)) * 180 / Math.PI;
+            if(cur && c === 0){ /* 每段首 MoveTo */ }
+            cur = [[+lon.toFixed(6), +lat.toFixed(6)]];
+            parts.push(cur);
+          }
+        } else if(cmd === 2){
+          if(!cur) cur = [];
+          for(let c = 0; c < cnt; c++){
+            x += mvtZigzag(rf.geom[i++]); y += mvtZigzag(rf.geom[i++]);
+            const lon = ((tx + x / extent) / nTiles) * 360 - 180;
+            const yy = Math.PI * (1 - 2 * ((ty + y / extent) / nTiles));
+            const lat = Math.atan(Math.sinh(yy)) * 180 / Math.PI;
+            cur.push([+lon.toFixed(6), +lat.toFixed(6)]);
+          }
+        } else {
+          i += cnt * 2; // 容错跳过未知指令
+        }
+      }
+      const valid = parts.filter(p => p.length >= 2);
+      if(valid.length) lines.push({props, parts: valid});
+    }
+    out.push({name: lName, extent, lines});
+  }
+  return out;
+}
+
 function clsOfHighway(h){
-  if(/^(motorway|trunk|primary)/.test(h)) return 4;
-  if(/^(secondary|tertiary)/.test(h)) return 3;
-  if(/^(residential|unclassified|living_street|service|pedestrian)/.test(h)) return 2;
+  const s = String(h || '').toLowerCase();
+  if(/^(motorway|trunk|primary)/.test(s)) return 4;
+  if(/^(secondary|tertiary)/.test(s)) return 3;
+  if(/^(residential|unclassified|living_street|pedestrian|road)$/.test(s)) return 2;
   return 1;
 }
-// OSRM 推导周边真实路网：向周围 12 个方向发短算路请求，利用返回的真实道路折线拼出周边路网
+
+function decodePolyline(str, prec){
+  const factor = Math.pow(10, prec || 6);
+  const out = [];
+  let idx = 0, lat = 0, lon = 0;
+  while(idx < str.length){
+    let shift = 0, result = 0, b = 0;
+    do { b = str.charCodeAt(idx++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while(b >= 0x20 && idx < str.length);
+    lat += (result & 1) ? ~(result >> 1) : (result >> 1);
+    shift = 0; result = 0;
+    do { b = str.charCodeAt(idx++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while(b >= 0x20 && idx < str.length);
+    lon += (result & 1) ? ~(result >> 1) : (result >> 1);
+    out.push([lon / factor, lat / factor]);
+  }
+  return out;
+}
+
+// 弓字形横向扫描周边约 960m x 900m，让 Valhalla 顺着真实街道回溯出周边完整路网
+function buildGridSnake(lat, lon){
+  const ys = [-450, -300, -150, 0, 150, 300, 450];
+  const xs = [];
+  for(let x = -480; x <= 480; x += 80) xs.push(x);
+  const mLon = mPerDegLon(lat);
+  const pts = [];
+  for(let r = 0; r < ys.length; r++){
+    const row = (r % 2 === 0) ? xs : xs.slice().reverse();
+    for(const x of row){
+      pts.push({
+        lat: +(lat + ys[r] / 110574).toFixed(6),
+        lon: +(lon + x / mLon).toFixed(6)
+      });
+    }
+  }
+  return pts;
+}
+
+function roadCacheKey(lat, lon){
+  return 'nav_vr_' + Math.round(lat * 180) + '_' + Math.round(lon * 180);
+}
+function loadRoadCache(lat, lon){
+  try {
+    const raw = localStorage.getItem(roadCacheKey(lat, lon));
+    if(!raw) return null;
+    const obj = JSON.parse(raw);
+    if(!obj || !Array.isArray(obj.list)) return null;
+    if(distM([lon, lat], [obj.lon, obj.lat]) > 520) return null;
+    return obj;
+  } catch(e){ return null; }
+}
+function saveRoadCache(lat, lon, list){
+  try {
+    const key = roadCacheKey(lat, lon);
+    const slim = list.slice(0, 300).map(r => ({
+      cls: r.cls, name: r.name || '', wid: r.wid || 0,
+      pts: r.pts.map(p => [+p[0].toFixed(6), +p[1].toFixed(6)])
+    }));
+    localStorage.setItem(key, JSON.stringify({lat: +lat.toFixed(6), lon: +lon.toFixed(6), t: Date.now(), list: slim}));
+    let keys = [];
+    try { keys = JSON.parse(localStorage.getItem('nav_vr_keys') || '[]'); } catch(e){}
+    keys = keys.filter(k => k !== key);
+    keys.push(key);
+    while(keys.length > 6){
+      const old = keys.shift();
+      try { localStorage.removeItem(old); } catch(e){}
+    }
+    localStorage.setItem('nav_vr_keys', JSON.stringify(keys));
+  } catch(e){}
+}
+
+function edgeDedupeKey(pts){
+  if(!pts || pts.length < 2) return '';
+  const a = Math.round(pts[0][0] * mPerDegLon(pts[0][1]) / 25) + ',' + Math.round(pts[0][1] * 110574 / 25);
+  const b = Math.round(pts[pts.length-1][0] * mPerDegLon(pts[0][1]) / 25) + ',' + Math.round(pts[pts.length-1][1] * 110574 / 25);
+  return a < b ? (a + '|' + b) : (b + '|' + a);
+}
+
+function mergeRoadList(oldList, newList, centerLat, centerLon){
+  const out = [];
+  const seenWid = new Set(), seenKey = new Set();
+  const pushOne = (r) => {
+    if(!r || !Array.isArray(r.pts) || r.pts.length < 2) return false;
+    // 注意：Valhalla 会把同一 way_id 在路口拆成多个 edge，必须按几何端点去重而不是按 way_id 去重
+    const k = edgeDedupeKey(r.pts) + ':' + (r.cls || 1);
+    if(seenKey.has(k)) return false;
+    seenKey.add(k);
+    const mid = r.pts[Math.floor(r.pts.length / 2)];
+    if(distM(mid, [centerLon, centerLat]) > 1150) return false;
+    out.push(r);
+    return true;
+  };
+  for(const r of (newList || [])) pushOne(r);
+  for(const r of (oldList || [])){
+    if(out.length >= 420) break;
+    pushOne(r);
+  }
+  return out;
+}
+
+async function fetchValhallaMesh(lat, lon){
+  const url = 'https://valhalla1.openstreetmap.de/trace_attributes';
+  const body = JSON.stringify({
+    shape: buildGridSnake(lat, lon),
+    costing: 'auto',
+    shape_match: 'map_snap',
+    trace_options: { trace_type: 'map_snap', gps_accuracy: 12, search_radius: 85 },
+    encoded_polyline_precision: 6
+  });
+  const r = await fetchWithTimeout(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: body
+  }, 26000);
+  if(!r.ok) throw new Error('Valhalla HTTP ' + r.status);
+  const j = await r.json();
+  if(!j || typeof j.shape !== 'string' || !Array.isArray(j.edges)) throw new Error('Valhalla 返回格式异常');
+  const decoded = decodePolyline(j.shape, 6);
+  const out = [];
+  for(const e of j.edges){
+    if(e.internal_intersection) continue;
+    const b = e.begin_shape_index, en = e.end_shape_index;
+    if(!Number.isInteger(b) || !Number.isInteger(en) || b < 0 || en <= b || en >= decoded.length) continue;
+    const seg = decoded.slice(b, en + 1);
+    if(seg.length < 2) continue;
+    out.push({
+      cls: clsOfHighway(e.road_class),
+      name: (Array.isArray(e.names) && e.names.length) ? e.names[0] : '',
+      wid: e.way_id || 0,
+      pts: seg
+    });
+  }
+  return out;
+}
+
+
 async function fetchOsrmFan(lat, lon){
   const probes = [];
   const rings = [[420, [0,45,90,135,180,225,270,315]], [680, [30,120,210,300]]];
-  for(const [r, degs] of rings){
+  for(const ring of rings){
+    const r = ring[0], degs = ring[1];
     for(const deg of degs){
       const radD = rad(deg);
       const dLat = (r * Math.cos(radD)) / 110574;
@@ -280,8 +520,8 @@ async function fetchOsrmFan(lat, lon){
   }
   const out = [];
   const seen = new Set();
-  for(let base=0; base<probes.length; base+=4){
-    const batch = probes.slice(base, base+4);
+  for(let base = 0; base < probes.length; base += 4){
+    const batch = probes.slice(base, base + 4);
     const results = await Promise.allSettled(batch.map(p => {
       const u = 'https://router.project-osrm.org/route/v1/driving/' + lon.toFixed(6) + ',' + lat.toFixed(6) +
         ';' + p[0].toFixed(6) + ',' + p[1].toFixed(6) + '?overview=full&geometries=geojson';
@@ -293,78 +533,178 @@ async function fetchOsrmFan(lat, lon){
         const cs = rt.geometry && rt.geometry.coordinates;
         if(!cs || cs.length < 2) continue;
         const a = cs[0], b = cs[cs.length-1];
-        const key = Math.round(a[0]*2000) + ':' + Math.round(a[1]*2000) + '>' + Math.round(b[0]*2000) + ':' + Math.round(b[1]*2000) + ':' + Math.round(rt.distance/50);
+        const key = Math.round(a[0]*2000) + ':' + Math.round(a[1]*2000) + '>' + Math.round(b[0]*2000) + ':' + Math.round(b[1]*2000);
         if(seen.has(key)) continue;
         seen.add(key);
-        out.push({name:'', cls:3, pts:cs.map(c => [c[0], c[1]])});
+        out.push({name:'', cls:2, wid:0, pts:cs.map(c => [c[0], c[1]])});
       }
     }
   }
   return out;
 }
 
-async function fetchRoads(force){
-  if(!S.hasFix) return;
-  if(S.roadsBusy) return;
-  const moved = Math.hypot((S.lon-S.roadsLon)*mPerDegLon(S.lat), (S.lat-S.roadsLat)*110574);
-  if(!force && S.roadsTime && moved < 160) return;
-  if(!force && S.roadsTime && (Date.now()-S.roadsTime) < 12000 && moved < 260) return;
-  S.roadsBusy = true;
-  const cLat = S.lat, cLon = S.lon;
-  // 通道 1：Overpass bbox（走空间索引，轻量快）拉完整 OSM 道路矢量
-  const dLat = 0.007, dLon = 0.0075;
-  const bbox = (cLat-dLat).toFixed(5) + ',' + (cLon-dLon).toFixed(5) + ',' + (cLat+dLat).toFixed(5) + ',' + (cLon+dLon).toFixed(5);
-  const q = '[out:json][timeout:8];way["highway"](' + bbox + ');out geom;';
-  const body = 'data=' + encodeURIComponent(q);
-  let ovpOk = false, lastErr = '';
-  for(const u of OVERPASS_URLS){
+
+// Shortbread streets 图层 kind 分类与过滤（去掉地铁/铁路/台阶等地下或非车行线，保持导航图干净）
+function skipStreetKind(k){
+  return /^(subway|rail|tram|narrow_gauge|light_rail|monorail|funicular|footway|steps|path|cycleway|corridor|elevator|bridleway|ski)$/.test(k || '');
+}
+function streetKindCls(k){
+  const s = String(k || '').toLowerCase();
+  if(/^(motorway|trunk|primary)/.test(s)) return 4;
+  if(/^(secondary|tertiary)/.test(s)) return 3;
+  if(/^(residential|unclassified|living_street|pedestrian|road)$/.test(s)) return 2;
+  return 1;
+}
+function lonLatToTile(lon, lat, z){
+  const n = Math.pow(2, z);
+  const x = Math.floor((lon + 180) / 360 * n);
+  const lr = lat * Math.PI / 180;
+  const y = Math.floor((1 - Math.log(Math.tan(lr) + 1 / Math.cos(lr)) / Math.PI) / 2 * n);
+  return [x, y];
+}
+const MVT_Z = 14;
+const MVT_URL = 'https://tiles.versatiles.org/tiles/osm/';
+const mvtMem = {};      // 手机内存瓦片库：key "z/x/y" -> 道路段数组（只增不减，设上限防无限膨胀）
+let mvtTileCount = 0;
+const mvtPending = {};  // 正在下载的瓦片，防止重复并发请求
+
+async function fetchMvtTile(z, x, y){
+  const key = z + '/' + x + '/' + y;
+  if(mvtMem[key]) return mvtMem[key];
+  if(mvtPending[key]) return mvtPending[key];
+  mvtPending[key] = (async () => {
     try {
-      const r = await fetchWithTimeout(u, {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body}, 9500);
-      if(!r.ok){ lastErr = u.split('/')[2] + ' HTTP ' + r.status; continue; }
-      const txt = await r.text();
-      if(txt.trim()[0] !== '{'){ lastErr = u.split('/')[2] + ' 繁忙'; continue; }
-      const j = JSON.parse(txt);
-      if(j.remark && /runtime error/i.test(j.remark)){ lastErr = u.split('/')[2] + ' 后端错误'; continue; }
-      const list = [];
-      for(const el of (j.elements || [])){
-        if(el.type !== 'way' || !Array.isArray(el.geometry) || el.geometry.length < 2) continue;
-        const hw = (el.tags && el.tags.highway) || 'residential';
-        list.push({ cls: clsOfHighway(hw), name: (el.tags && el.tags.name) || '', pts: el.geometry.map(g => [g.lon, g.lat]) });
+      const url = MVT_URL + z + '/' + x + '/' + y;
+      const r = await fetchWithTimeout(url, {method: 'GET'}, 12000);
+      if(!r.ok) throw new Error('瓦片 HTTP ' + r.status);
+      const u8 = new Uint8Array(await r.arrayBuffer());
+      const layers = decodeMvtLines(u8, z, x, y);
+      const streetsL = layers.find(l => l.name === 'streets');
+      const labelsL = layers.find(l => l.name === 'street_labels');
+      const labelPts = [];
+      if(labelsL){
+        for(const l of labelsL.lines){
+          const k = l.props.kind || '';
+          if(/subway|rail|tram/.test(k)) continue;
+          const nm = l.props.name_zh || l.props.name || '';
+          if(!nm || !/[\u4e00-\u9fa5]/.test(nm)) continue;
+          for(const part of l.parts){
+            for(const p of part) labelPts.push({x: p[0], y: p[1], name: nm});
+          }
+        }
       }
-      if(list.length >= 3){
-        S.roadsRaw = list;
-        ovpOk = true;
-        break;
+      const roads = [];
+      if(streetsL){
+        for(const l of streetsL.lines){
+          const k = l.props.kind || '';
+          if(skipStreetKind(k)) continue;
+          for(const part of l.parts){
+            if(part.length < 2) continue;
+            const mid = part[Math.floor(part.length / 2)];
+            let best = '', bestD2 = 0.00035 * 0.00035;
+            for(let j = 0; j < labelPts.length; j++){
+              const lp = labelPts[j];
+              const dx = lp.x - mid[0], dy = lp.y - mid[1];
+              const d2 = dx*dx + dy*dy;
+              if(d2 < bestD2){ bestD2 = d2; best = lp.name; }
+            }
+            roads.push({cls: streetKindCls(k), name: best, wid: 0, pts: part});
+          }
+        }
       }
-      lastErr = u.split('/')[2] + ' 返回道路过少(' + list.length + ')';
-    } catch(e){ lastErr = u.split('/')[2] + ' ' + (e && e.message ? e.message : e); }
-  }
-  // 通道 2：若 Overpass 没拿到足够道路，用 OSRM 12 方向真实路线推导周边街道（国内直连极稳）
-  if(!ovpOk || S.roadsRaw.length < 15){
-    try {
-      const fan = await fetchOsrmFan(cLat, cLon);
-      if(fan.length >= 4){
-        S.osrmStreets = fan;
-        if(!ovpOk) S.roadsRaw = [];
-        log($('pushLog'), '周边道路已更新：OSRM 真实路网推导 ' + fan.length + ' 条路径' + (ovpOk ? ' + OSM 完整路网 ' + S.roadsRaw.length + ' 条' : '（Overpass 暂不可达，已自动切换 OSRM 路网通道）') + '。');
-      } else if(!ovpOk && S.osrmStreets && S.osrmStreets.length){
-        log($('pushLog'), '沿用上一次周边路网缓存。');
+      mvtMem[key] = roads;
+      mvtTileCount++;
+      if(mvtTileCount > 60){
+        // 内存保护：清理最早的瓦片缓存键（简单按插入顺序删一批）
+        const ks = Object.keys(mvtMem);
+        for(let i = 0; i < 15; i++) delete mvtMem[ks[i]];
+        mvtTileCount = Object.keys(mvtMem).length;
       }
-    } catch(e){}
-  }
-  if(ovpOk){
-    log($('pushLog'), '已从 OpenStreetMap 拉取周边 ' + S.roadsRaw.length + ' 条真实道路（中心移动 ' + Math.round(moved) + ' 米）。');
-  }
-  S.roadsLat = cLat; S.roadsLon = cLon; S.roadsTime = Date.now();
-  S.roadsBusy = false;
+      return roads;
+    } finally {
+      delete mvtPending[key];
+    }
+  })();
+  return mvtPending[key];
 }
 
-// 合并 Overpass 完整道路 + OSRM 推导路网（去重保序）
-function mergedRoadPool(){
-  const pool = (S.roadsRaw || []).map(r => ({cls:r.cls, name:r.name, pts:r.pts, w:1})).concat(
-    (S.osrmStreets || []).map(r => ({cls:r.cls, name:r.name, pts:r.pts, w:0}))
-  );
-  return pool;
+// 把已缓存瓦片库中位于骑手附近（1.5km）的道路汇总到 S.roadsRaw，供本地裁剪（纯本地计算，零网络）
+function rebuildRoadsFromTiles(lat, lon){
+  const out = [];
+  const maxR2 = 1600 * 1600;
+  const mLon = mPerDegLon(lat);
+  for(const key of Object.keys(mvtMem)){
+    for(const r of mvtMem[key]){
+      let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+      for(const p of r.pts){
+        const dx = (p[0] - lon) * mLon, dy = (p[1] - lat) * 110574;
+        if(dx < minX) minX = dx; if(dx > maxX) maxX = dx;
+        if(dy < minY) minY = dy; if(dy > maxY) maxY = dy;
+      }
+      if(maxX*maxX > maxR2 && minX*minX > maxR2) continue;
+      if(maxY*maxY > maxR2 && minY*minY > maxR2) continue;
+      if(Math.max(Math.abs(minX), Math.abs(maxX)) > 1700 || Math.max(Math.abs(minY), Math.abs(maxY)) > 1700) continue;
+      out.push(r);
+    }
+  }
+  S.roadsRaw = out;
+  S.roadsLat = lat; S.roadsLon = lon; S.roadsTime = Date.now();
+  return out.length;
+}
+
+async function fetchRoads(force){
+  if(!isFinite(S.lat) || !isFinite(S.lon)) return;
+  if(S.roadsBusy) return;
+  S.roadsBusy = true;
+  const cLat = S.lat, cLon = S.lon;
+  try {
+    // 1) 若内存瓦片库还没覆盖当前区域，先看手机本地缓存能否秒开
+    if(S.roadsRaw.length < 20){
+      const cached = loadRoadCache(cLat, cLon);
+      if(cached && cached.list.length >= 20) S.roadsRaw = cached.list;
+    }
+    // 2) 拉取骑手周围 3x3 z14 矢量瓦片（仅未缓存的才发网络请求，每张约 2.2km，3x3 覆盖约 6.7km x 6.7km）
+    const [tx, ty] = lonLatToTile(cLon, cLat, MVT_Z);
+    const jobs = [];
+    for(let dx = -1; dx <= 1; dx++){
+      for(let dy = -1; dy <= 1; dy++){
+        const key = MVT_Z + '/' + (tx + dx) + '/' + (ty + dy);
+        if(!mvtMem[key]) jobs.push(fetchMvtTile(MVT_Z, tx + dx, ty + dy).catch(() => null));
+      }
+    }
+    if(jobs.length){
+      log($('pushLog'), '正在从手机端下载周边 OSM 街区矢量瓦片（缺 ' + jobs.length + ' 张，仅下载一次后本地缓存）…');
+      await Promise.allSettled(jobs);
+    }
+    const localCount = rebuildRoadsFromTiles(S.lat, S.lon);
+    if(localCount >= 20){
+      // 节流写入 localStorage 缓存，供下次冷启动秒装
+      if(!S.roadsCacheTime || Date.now() - S.roadsCacheTime > 20000){
+        S.roadsCacheTime = Date.now();
+        saveRoadCache(cLat, cLon, S.roadsRaw);
+      }
+      const named = S.roadsRaw.filter(r => r.name).length;
+      if(jobs.length || !S.roadsLoggedOnce){
+        S.roadsLoggedOnce = true;
+        log($('pushLog'), '手机端街区地图库就绪：周边 1.5km 内 ' + localCount + ' 段真实道路（含中文路名 ' + named + ' 段），已缓存到手机，骑行移动本地裁剪。');
+      }
+      return;
+    }
+    // 3) 矢量瓦片全部不可用时的热备：Valhalla trace_attributes（仅首次/移动大时）
+    const moved = S.valFallbackTime ? Math.hypot((S.lon - S.valFallbackLon)*mPerDegLon(S.lat), (S.lat - S.valFallbackLat)*110574) : 1e9;
+    if(force || Date.now() - (S.valFallbackTime || 0) > 60000 || moved > 300){
+      S.valFallbackTime = Date.now(); S.valFallbackLon = cLon; S.valFallbackLat = cLat;
+      try {
+        const mesh = await fetchValhallaMesh(cLat, cLon);
+        if(mesh.length >= 10){
+          S.roadsRaw = mergeRoadList(S.roadsRaw, mesh, cLat, cLon);
+          log($('pushLog'), '瓦片源暂不可达，已切换 Valhalla 热备路网 ' + mesh.length + ' 段。');
+        }
+      } catch(e){}
+    }
+  } finally {
+    S.roadsBusy = false;
+  }
 }
 
 function nearestRoadName(){
@@ -376,45 +716,123 @@ function nearestRoadName(){
       if(d < bestD){ bestD = d; best = w.name; }
     }
   }
-  return bestD < 120 ? cleanRoadName(best) : '';
+  return bestD < 55 ? cleanRoadName(best) : '';
+}
+
+function clipSegBox(x0, y0, x1, y1, bx, by){
+  let t0 = 0, t1 = 1;
+  const dx = x1 - x0, dy = y1 - y0;
+  const p = [-dx, dx, -dy, dy], q = [x0 + bx, bx - x0, y0 + by, by - y0];
+  for(let i = 0; i < 4; i++){
+    if(Math.abs(p[i]) < 1e-9){ if(q[i] < 0) return null; }
+    else {
+      const r = q[i] / p[i];
+      if(p[i] < 0){ if(r > t1) return null; if(r > t0) t0 = r; }
+      else { if(r < t0) return null; if(r < t1) t1 = r; }
+    }
+  }
+  return [x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy];
+}
+
+function decimatePairs(pts, maxN){
+  if(pts.length <= maxN) return pts;
+  const out = [];
+  for(let i = 0; i < maxN; i++) out.push(pts[Math.round(i * (pts.length - 1) / (maxN - 1))]);
+  return out;
+}
+
+function distToOriginSeg(x1, y1, x2, y2){
+  const dx = x2 - x1, dy = y2 - y1;
+  const l2 = dx*dx + dy*dy;
+  if(l2 < 1e-6) return Math.hypot(x1, y1);
+  let t = -(x1*dx + y1*dy) / l2;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(x1 + t*dx, y1 + t*dy);
 }
 
 function buildRoadLines(){
-  const out = [];
-  const maxR = 950;
-  const pool = mergedRoadPool();
-  // Overpass 完整道路权重优先；若 Overpass 道路很多则只挑等级高且近的
-  for(const w of pool){
-    // 裁剪到骑手周边 maxR 内，并找出离骑手最近的点下标
-    const local = [];
-    let bestI = 0, bestD = 1e9;
-    for(let i=0;i<w.pts.length;i++){
-      const p = w.pts[i];
-      const dx = (p[0]-S.lon)*mPerDegLon(S.lat), dy = (p[1]-S.lat)*110574;
-      if(Math.abs(dx) > maxR*1.3 || Math.abs(dy) > maxR*1.3) { local.push(null); continue; }
-      const d2 = dx*dx + dy*dy;
-      if(d2 < bestD){ bestD = d2; bestI = i; }
-      local.push([Math.round(dx), Math.round(dy)]);
+  const BX = 430, BY = 400; // 米：覆盖 mpp=2.2 下整个 296x132 地图视野（含旋转余量）
+  const mLon = mPerDegLon(S.lat);
+  const runsAll = [];
+  const seenRun = new Set();
+
+  for(const w of (S.roadsRaw || [])){
+    const pts = w.pts;
+    if(!pts || pts.length < 2) continue;
+    let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+    const local = new Array(pts.length);
+    for(let i = 0; i < pts.length; i++){
+      const x = (pts[i][0] - S.lon) * mLon, y = (pts[i][1] - S.lat) * 110574;
+      local[i] = [x, y];
+      if(x < minX) minX = x; if(x > maxX) maxX = x;
+      if(y < minY) minY = y; if(y > maxY) maxY = y;
     }
-    if(bestD > maxR*maxR*1.6) continue;
-    // 以最近点为中心截取窗口，最多 44 个点（副屏上限 56）
-    const half = 22;
-    let s = Math.max(0, bestI - half), e = Math.min(w.pts.length, s + 44);
-    s = Math.max(0, e - 44);
-    let arr = local.slice(s, e).filter(p => p !== null);
-    if(arr.length < 2) continue;
-    // 去掉相邻重复点
-    const clean = [arr[0]];
-    for(let k=1;k<arr.length;k++){
-      if(arr[k][0]!==clean[clean.length-1][0] || arr[k][1]!==clean[clean.length-1][1]) clean.push(arr[k]);
+    if(maxX < -BX || minX > BX || maxY < -BY || minY > BY) continue;
+
+    let run = null;
+    for(let i = 0; i < local.length - 1; i++){
+      const a = local[i], b = local[i+1];
+      const c = clipSegBox(a[0], a[1], b[0], b[1], BX, BY);
+      if(!c){
+        if(run){ runsAll.push(run); run = null; }
+        continue;
+      }
+      const sx = Math.round(c[0]), sy = Math.round(c[1]);
+      const ex = Math.round(c[2]), ey = Math.round(c[3]);
+      if(run && Math.hypot(run.p[run.p.length-1][0] - sx, run.p[run.p.length-1][1] - sy) <= 2){
+        const lp = run.p[run.p.length-1];
+        if(lp[0] !== ex || lp[1] !== ey){ run.p.push([ex, ey]); run.len += Math.hypot(ex - lp[0], ey - lp[1]); }
+      } else {
+        if(run) runsAll.push(run);
+        run = {c: w.cls || 1, p: [[sx, sy], [ex, ey]], len: Math.hypot(ex - sx, ey - sy)};
+      }
     }
-    if(clean.length < 2) continue;
-    out.push({c: w.cls, p: clean, d: Math.sqrt(bestD), w: w.w});
+    if(run) runsAll.push(run);
   }
-  // 先优先 Overpass 完整路网（w=1），同来源再按等级与距离排序；若 Overpass 为空则 OSRM 路网自然顶上
-  const hasOvp = S.roadsRaw && S.roadsRaw.length >= 10;
-  out.sort((a,b) => hasOvp ? ((b.w - a.w) || (b.c - a.c) || (a.d - b.d)) : ((b.w - a.w) || (b.c - a.c) || (a.d - b.d)));
-  const keep = out.slice(0, 48).map(o => ({c:o.c, p:o.p}));
+
+  // 过滤过短碎段、按 20m 网格去掉完全重叠的重复段，并算离骑手最近距离
+  const cleanRuns = [];
+  for(const r of runsAll){
+    if(r.len < 22 || r.p.length < 2) continue;
+    const mp = r.p[Math.floor(r.p.length / 2)];
+    const key = r.c + ':' + Math.round(mp[0]/20) + ',' + Math.round(mp[1]/20) + ':' + Math.round(r.len/20);
+    if(seenRun.has(key)) continue;
+    seenRun.add(key);
+    let d = 1e9;
+    for(let i = 0; i < r.p.length - 1; i++){
+      const dd = distToOriginSeg(r.p[i][0], r.p[i][1], r.p[i+1][0], r.p[i+1][1]);
+      if(dd < d) d = dd;
+    }
+    cleanRuns.push({c: r.c, full: r.p, d: d, used: false});
+  }
+
+  // 等级配额：先保证主路/次路/支路各有代表，剩余名额再按离骑手远近补齐（避免前48条全被大路占满）
+  const quota = {4: 10, 3: 12, 2: 24, 1: 18};
+  const chosen = [];
+  const sortByD = (a, b) => a.d - b.d;
+  for(const cls of [4, 3, 2, 1]){
+    const bucket = cleanRuns.filter(r => r.c === cls).sort(sortByD);
+    for(const r of bucket){
+      if(chosen.filter(x => x.c === cls).length >= quota[cls]) break;
+      r.used = true;
+      chosen.push(r);
+    }
+  }
+  const rest = cleanRuns.filter(r => !r.used).sort(sortByD);
+  for(const r of rest){
+    if(chosen.length >= 64) break;
+    r.used = true;
+    chosen.push(r);
+  }
+
+  // 自适应抽稀，保证 JSON 远小于副屏 32KB 接收缓冲（目标 < 24KB）
+  let maxPts = 40;
+  let keep = [];
+  for(let pass = 0; pass < 4; pass++){
+    keep = chosen.map(o => ({c: o.c, p: decimatePairs(o.full, maxPts).map(p => [Math.round(p[0]), Math.round(p[1])])}));
+    if(JSON.stringify(keep).length <= 23000 || maxPts <= 16) break;
+    maxPts = Math.floor(maxPts * 0.8);
+  }
   payloadRoadCountCache = keep.length;
   return keep;
 }
@@ -621,7 +1039,7 @@ function startDemo(){
   S.annKey = ''; S.annStage = 0;
   speakZh('开始模拟骑行演示');
   S.lon = 113.2870; S.lat = 23.1298; S.hasFix = true; S.alt = 14; S.hdg = 270; S.speedKmh = 28;
-  S.mpp = 3; $('selMpp').value = '3';
+  S.mpp = 2.2; $('selMpp').value = '2.2';
   $('btnStart').textContent = '演示模式运行中…';
   requestWake();
   log($('gpsLog'), '室内演示模式：起点广州东山口，正拉取真实 OSM 道路并自动模拟骑行…');
