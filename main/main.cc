@@ -8,6 +8,7 @@
 #include <freertos/task.h>
 
 #include "application.h"
+#include "nav_panel.h"
 
 #define TAG "main"
 
@@ -25,5 +26,6 @@ extern "C" void app_main(void)
     // Initialize and run the application
     auto& app = Application::GetInstance();
     app.Initialize();
+    nav_panel_init();   // 导航覆盖层：8080 接收手机推送 + LVGL 导航页
     app.Run();  // This function runs the main event loop and never returns
 }
