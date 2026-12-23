@@ -2,13 +2,17 @@ package com.mirazy.navbridge;
 
 import android.Manifest;
 import android.app.Activity;
-import android.content.ComponentName;
+import android.bluetooth.BluetoothAdapter;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -32,17 +36,26 @@ import java.net.NetworkInterface;
 import java.net.Proxy;
 import java.net.URL;
 import java.util.Enumeration;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends Activity {
-    private EditText ipInput;
-    private TextView statusText;
-    private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private SharedPreferences sp;
+    private EditText ipInput, keyInput, destInput;
+    private LinearLayout poisBox;
+    private TextView statusText, selectedPoiText;
+    private Button btnBle, btnWifi, btnBike, btnCar, btnWalk;
 
-    private final Runnable statusTicker = new Runnable() {
+    private String mode = "bike";
+    private AmapNav.Poi selectedPoi = null;
+    private volatile boolean busy = false;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+
+    private final Runnable ticker = new Runnable() {
         @Override public void run() {
             refreshStatus();
-            uiHandler.postDelayed(this, 2000);
+            uiHandler.postDelayed(this, 1500);
         }
     };
 
@@ -50,9 +63,10 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         sp = getSharedPreferences("navbridge", MODE_PRIVATE);
+        mode = sp.getString("mode", "bike");
 
         ScrollView sv = new ScrollView(this);
-        sv.setBackgroundColor(Color.rgb(246, 248, 251));
+        sv.setBackgroundColor(Color.rgb(244, 246, 250));
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(16);
@@ -61,85 +75,175 @@ public class MainActivity extends Activity {
         setContentView(sv);
 
         TextView title = new TextView(this);
-        title.setText("副屏导航桥接 v" + NavStore.APP_VER);
-        title.setTextSize(23);
+        title.setText("副屏导航 v" + NavStore.APP_VER);
+        title.setTextSize(24);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(Color.rgb(20, 30, 45));
+        title.setTextColor(Color.rgb(18, 28, 42));
         root.addView(title);
 
-        TextView intro = new TextView(this);
-        intro.setText("v1.2 已修复明文HTTP被系统拦截、前台服务崩溃、32KB包超长三大推送问题。装好先点③开桥接：2秒内副屏就应切到地图页。若顶部版本号不是 v1.2，请先卸载旧版再安装。");
-        intro.setTextSize(13);
-        intro.setTextColor(Color.rgb(70, 80, 95));
-        intro.setPadding(0, dp(6), 0, dp(8));
-        root.addView(intro);
+        TextView sub = new TextView(this);
+        sub.setText("与 MOTO GPS 同源架构：手机定位 + 高德官方算路 → 裁剪显示投影直推副屏。副屏只画白色路线、转向与道路，不算路。");
+        sub.setTextSize(13);
+        sub.setTextColor(Color.rgb(80, 90, 105));
+        sub.setPadding(0, dp(6), 0, dp(6));
+        root.addView(sub);
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        ipInput = new EditText(this);
-        ipInput.setHint("副屏 IP");
-        ipInput.setSingleLine(true);
-        ipInput.setText(sp.getString("board_ip", "192.168.88.181"));
-        row.addView(ipInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        Button bPing = mkBtn("测试副屏连接", Color.rgb(31, 111, 235), 14);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        blp.leftMargin = dp(8);
-        blp.topMargin = 0;
-        bPing.setLayoutParams(blp);
-        row.addView(bPing);
-        root.addView(row);
-        bPing.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { pingBoard(); }
+        // ① 通道与副屏连接
+        root.addView(sectionTitle("① 连接副屏（默认蓝牙直推，不受家里 WiFi 限制）"));
+
+        LinearLayout chRow = new LinearLayout(this);
+        chRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnBle = mkBtn("蓝牙 BLE（主用）", Color.rgb(31, 111, 235), 14);
+        btnWifi = mkBtn("WiFi（备用）", Color.rgb(130, 140, 155), 14);
+        LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        half.rightMargin = dp(6);
+        chRow.addView(btnBle, half);
+        LinearLayout.LayoutParams half2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        half2.leftMargin = dp(6);
+        chRow.addView(btnWifi, half2);
+        root.addView(chRow);
+
+        btnBle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setTransport("ble"); }
+        });
+        btnWifi.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setTransport("wifi"); }
         });
 
-        Button bNotif = mkBtn("① 授予「通知使用权」（读高德/百度转向文字）", Color.rgb(44, 62, 90), 15);
-        root.addView(bNotif);
-        bNotif.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
-                Toast.makeText(MainActivity.this, "在列表中找到「副屏导航桥接」并打开开关", Toast.LENGTH_LONG).show();
-            }
-        });
+        LinearLayout btRow = new LinearLayout(this);
+        btRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button bScan = mkBtn("扫描并连接副屏蓝牙", Color.rgb(44, 62, 90), 14);
+        LinearLayout.LayoutParams br1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2);
+        br1.rightMargin = dp(6);
+        btRow.addView(bScan, br1);
+        Button bDisc = mkBtn("断开蓝牙", Color.rgb(120, 128, 140), 14);
+        btRow.addView(bDisc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        root.addView(btRow);
 
-        Button bPerm = mkBtn("② 授予定位权限 / 关闭电池优化限制", Color.rgb(44, 62, 90), 15);
-        root.addView(bPerm);
-        bPerm.setOnClickListener(new View.OnClickListener() {
+        bScan.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 requestPermissionsIfNeeded();
-                try {
-                    Intent bi = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            Uri.parse("package:" + getPackageName()));
-                    startActivity(bi);
-                } catch (Exception ignored) {}
+                if (!ensureBluetoothOn()) return;
+                setTransport("ble");
+                sendServiceAction(BridgeService.ACTION_SCAN_BT, null, false);
+            }
+        });
+        bDisc.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { sendServiceAction(BridgeService.ACTION_DISCONNECT_BT, null, false); }
+        });
+
+        LinearLayout ipRow = new LinearLayout(this);
+        ipRow.setOrientation(LinearLayout.HORIZONTAL);
+        ipRow.setGravity(Gravity.CENTER_VERTICAL);
+        ipInput = new EditText(this);
+        ipInput.setHint("WiFi 备用时的副屏 IP");
+        ipInput.setSingleLine(true);
+        ipInput.setText(sp.getString("board_ip", "192.168.88.181"));
+        ipRow.addView(ipInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Button bPing = mkBtn("测副屏 WiFi", Color.rgb(31, 111, 235), 14);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        plp.leftMargin = dp(8);
+        plp.topMargin = 0;
+        bPing.setLayoutParams(plp);
+        ipRow.addView(bPing);
+        root.addView(ipRow);
+        bPing.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { pingBoardStatus(); }
+        });
+
+        // ② 高德 Key
+        root.addView(sectionTitle("② 填入你的高德「Web服务」Key（只存手机本地）"));
+        keyInput = new EditText(this);
+        keyInput.setHint("粘贴 Key（32位字符）");
+        keyInput.setSingleLine(true);
+        keyInput.setText(sp.getString("amap_key", ""));
+        root.addView(keyInput);
+
+        LinearLayout kRow = new LinearLayout(this);
+        Button bSaveKey = mkBtn("保存 Key", Color.rgb(44, 62, 90), 14);
+        kRow.addView(bSaveKey);
+        kRow.addView(mkBtn("权限与省电设置", Color.rgb(44, 62, 90), 14), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        View permBtn = kRow.getChildAt(1);
+        permBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openPermAndBattery(); }
+        });
+        LinearLayout.LayoutParams ksp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        ksp.leftMargin = dp(8);
+        kRow.getChildAt(0).setLayoutParams(ksp);
+        LinearLayout.LayoutParams klp = (LinearLayout.LayoutParams) bSaveKey.getLayoutParams();
+        bSaveKey.setLayoutParams(ksp);
+        root.addView(kRow);
+        bSaveKey.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                sp.edit().putString("amap_key", keyInput.getText().toString().trim()).apply();
+                Toast.makeText(MainActivity.this, "Key 已保存到本机", Toast.LENGTH_SHORT).show();
             }
         });
 
-        Button bStart = mkBtn("③ 开启桥接推送（开启后2秒内副屏会亮地图）", Color.rgb(26, 127, 75), 17);
+        TextView kHelp = new TextView(this);
+        kHelp.setText("免费申请：电脑打开 lbs.amap.com → 控制台 → 应用管理 → 创建应用 → 添加 Key → 服务平台选「Web服务」。注意不要选成「Web端(JS API)」或「Android平台」。");
+        kHelp.setTextSize(12);
+        kHelp.setTextColor(Color.rgb(95, 105, 120));
+        kHelp.setPadding(0, dp(4), 0, dp(4));
+        root.addView(kHelp);
+
+        // ③ 目的地与开始导航
+        root.addView(sectionTitle("③ 搜目的地，一键推送导航到副屏"));
+
+        LinearLayout mRow = new LinearLayout(this);
+        btnBike = mkBtn("骑行/电动车", Color.rgb(44, 62, 90), 14);
+        btnCar = mkBtn("驾车", Color.rgb(44, 62, 90), 14);
+        btnWalk = mkBtn("步行", Color.rgb(44, 62, 90), 14);
+        mRow.addView(btnBike, weightLp());
+        mRow.addView(btnCar, weightLp());
+        mRow.addView(btnWalk, weightLp());
+        root.addView(mRow);
+        refreshModeButtons();
+        btnBike.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { setMode("bike"); } });
+        btnCar.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { setMode("car"); } });
+        btnWalk.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { setMode("walk"); } });
+
+        LinearLayout dRow = new LinearLayout(this);
+        dRow.setOrientation(LinearLayout.HORIZONTAL);
+        dRow.setGravity(Gravity.CENTER_VERTICAL);
+        destInput = new EditText(this);
+        destInput.setHint("目的地名称，如：广州塔");
+        destInput.setSingleLine(true);
+        dRow.addView(destInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Button bSearch = mkBtn("搜索地点", Color.rgb(31, 111, 235), 14);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.leftMargin = dp(8);
+        slp.topMargin = 0;
+        bSearch.setLayoutParams(slp);
+        dRow.addView(bSearch);
+        root.addView(dRow);
+        bSearch.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { searchPoiAsync(); }
+        });
+
+        selectedPoiText = new TextView(this);
+        selectedPoiText.setTextSize(14);
+        selectedPoiText.setTypeface(Typeface.DEFAULT_BOLD);
+        selectedPoiText.setTextColor(Color.rgb(20, 120, 70));
+        selectedPoiText.setPadding(0, dp(6), 0, dp(2));
+        root.addView(selectedPoiText);
+
+        poisBox = new LinearLayout(this);
+        poisBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(poisBox);
+
+        Button bStart = mkBtn("开始导航（推送白线与转向到副屏）", Color.rgb(26, 127, 75), 17);
         root.addView(bStart);
         bStart.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { startBridge(); }
+            @Override public void onClick(View v) { startNavAsync(); }
         });
 
-        Button bTest = mkBtn("④ 推一条测试转向（验证箭头/路名，不依赖高德）", Color.rgb(31, 111, 235), 14);
-        root.addView(bTest);
-        bTest.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                startBridge();
-                NavStore.testModeUntil = System.currentTimeMillis() + 20000;
-                Toast.makeText(MainActivity.this, "接下来20秒副屏会显示：右转 268米 中山二路", Toast.LENGTH_LONG).show();
-            }
-        });
-
-        Button bStop = mkBtn("停止桥接并退出副屏", Color.rgb(176, 48, 44), 15);
+        Button bStop = mkBtn("结束导航（副屏回横屏照片主页）", Color.rgb(176, 48, 44), 15);
         root.addView(bStop);
         bStop.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                try { stopService(new Intent(MainActivity.this, BridgeService.class)); } catch (Throwable ignored) {}
-                NavStore.bridgeRunning = false;
-                NavStore.testModeUntil = 0L;
-                NavStore.lastPushMsg = "桥接已手动停止";
-                sendBoardStop();
+                sendServiceAction(BridgeService.ACTION_STOP_SESSION, null, false);
+                Toast.makeText(MainActivity.this, "已结束导航，副屏约 2 秒内退回横屏主页", Toast.LENGTH_SHORT).show();
             }
         });
 
@@ -148,11 +252,29 @@ public class MainActivity extends Activity {
         statusText.setTextColor(Color.rgb(25, 35, 50));
         statusText.setBackgroundColor(Color.WHITE);
         statusText.setPadding(dp(14), dp(14), dp(14), dp(14));
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.topMargin = dp(14);
-        root.addView(statusText, slp);
+        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stlp.topMargin = dp(14);
+        root.addView(statusText, stlp);
 
         requestPermissionsIfNeeded();
+        setTransport(sp.getString("transport", "ble"));
+    }
+
+    private LinearLayout.LayoutParams weightLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        lp.leftMargin = dp(3);
+        lp.rightMargin = dp(3);
+        return lp;
+    }
+
+    private TextView sectionTitle(String s) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(15);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextColor(Color.rgb(20, 30, 45));
+        t.setPadding(0, dp(14), 0, dp(2));
+        return t;
     }
 
     private Button mkBtn(String text, int color, int textSize) {
@@ -161,14 +283,43 @@ public class MainActivity extends Activity {
         b.setTextSize(textSize);
         b.setTextColor(Color.WHITE);
         b.setAllCaps(false);
+        b.setMinHeight(dp(44));
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(color);
         gd.setCornerRadius(dp(10));
         b.setBackground(gd);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(10);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(8);
         b.setLayoutParams(lp);
         return b;
+    }
+
+    private void recolorButton(Button b, String text, int color) {
+        b.setText(text);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(color);
+        gd.setCornerRadius(dp(10));
+        b.setBackground(gd);
+    }
+
+    private void setTransport(String tr) {
+        NavStore.transport = tr;
+        sp.edit().putString("transport", tr).apply();
+        recolorButton(btnBle, "蓝牙 BLE（主用）", "ble".equals(tr) ? Color.rgb(31, 111, 235) : Color.rgb(150, 158, 170));
+        recolorButton(btnWifi, "WiFi（备用）", "wifi".equals(tr) ? Color.rgb(31, 111, 235) : Color.rgb(150, 158, 170));
+        sendServiceAction(BridgeService.ACTION_SET_TRANSPORT, tr, false);
+    }
+
+    private void setMode(String m) {
+        mode = m;
+        sp.edit().putString("mode", m).apply();
+        refreshModeButtons();
+    }
+
+    private void refreshModeButtons() {
+        recolorButton(btnBike, "骑行/电动车", "bike".equals(mode) ? Color.rgb(26, 127, 75) : Color.rgb(90, 100, 115));
+        recolorButton(btnCar, "驾车", "car".equals(mode) ? Color.rgb(26, 127, 75) : Color.rgb(90, 100, 115));
+        recolorButton(btnWalk, "步行", "walk".equals(mode) ? Color.rgb(26, 127, 75) : Color.rgb(90, 100, 115));
     }
 
     private int dp(int v) {
@@ -182,6 +333,10 @@ public class MainActivity extends Activity {
                 need.add(Manifest.permission.ACCESS_FINE_LOCATION);
                 need.add(Manifest.permission.ACCESS_COARSE_LOCATION);
             }
+            if (Build.VERSION.SDK_INT >= 31) {
+                if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.BLUETOOTH_SCAN);
+                if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.BLUETOOTH_CONNECT);
+            }
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 need.add(Manifest.permission.POST_NOTIFICATIONS);
             }
@@ -189,36 +344,49 @@ public class MainActivity extends Activity {
         }
     }
 
-    private boolean isNotifAccessGranted() {
-        String flat = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
-        return flat != null && flat.contains(getPackageName());
-    }
-
-    private void startBridge() {
-        String ip = ipInput.getText().toString().trim();
-        if (ip.length() == 0) ip = "192.168.88.181";
-        sp.edit().putString("board_ip", ip).apply();
-        if (!isNotifAccessGranted()) {
-            Toast.makeText(this, "提醒：尚未授予通知使用权（仍会推地图/GPS，但读不到高德转向）", Toast.LENGTH_LONG).show();
-        } else {
-            try {
-                android.service.notification.NotificationListenerService.requestRebind(
-                        new ComponentName(this, NavNotificationListener.class));
-            } catch (Throwable ignored) {}
-        }
-        Intent i = new Intent(this, BridgeService.class);
-        i.putExtra(BridgeService.EXTRA_IP, ip);
+    private boolean ensureBluetoothOn() {
         try {
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
-            Toast.makeText(this, "v" + NavStore.APP_VER + " 桥接启动中，请看下方推送统计是否每2秒增加", Toast.LENGTH_LONG).show();
+            BluetoothAdapter a = BluetoothAdapter.getDefaultAdapter();
+            if (a == null) { Toast.makeText(this, "这台手机不支持蓝牙", Toast.LENGTH_LONG).show(); return false; }
+            if (!a.isEnabled()) {
+                startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE));
+                Toast.makeText(this, "请允许开启蓝牙后，再点一次「扫描并连接副屏蓝牙」", Toast.LENGTH_LONG).show();
+                return false;
+            }
+            return true;
         } catch (Throwable t) {
-            NavStore.lastPushMsg = "系统拒绝启动桥接服务: " + t.getClass().getSimpleName() + " " + t.getMessage();
-            Toast.makeText(this, "启动失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "无法打开蓝牙: " + t.getMessage(), Toast.LENGTH_LONG).show();
+            return false;
         }
     }
 
-    private void pingBoard() {
+    private void openPermAndBattery() {
+        requestPermissionsIfNeeded();
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Exception ignored) {}
+        try {
+            Intent bi = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
+            startActivity(bi);
+        } catch (Exception ignored) {}
+    }
+
+    private void sendServiceAction(String action, String transport, boolean foreground) {
+        Intent i = new Intent(this, BridgeService.class);
+        i.setAction(action);
+        i.putExtra(BridgeService.EXTRA_IP, ipInput.getText().toString().trim());
+        if (transport != null) i.putExtra(BridgeService.EXTRA_TRANSPORT, transport);
+        try {
+            if (foreground && Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+        } catch (Throwable t) {
+            try { startService(i); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void pingBoardStatus() {
         final String raw = ipInput.getText().toString().trim();
+        sp.edit().putString("board_ip", raw).apply();
         NavStore.lastBoardPing = "测试中…";
         new Thread(new Runnable() {
             @Override public void run() {
@@ -229,16 +397,20 @@ public class MainActivity extends Activity {
                 long t0 = System.currentTimeMillis();
                 HttpURLConnection c = null;
                 try {
-                    c = (HttpURLConnection) new URL("http://" + base + "/ping").openConnection(Proxy.NO_PROXY);
-                    c.setConnectTimeout(4000);
-                    c.setReadTimeout(4000);
+                    c = (HttpURLConnection) new URL("http://" + base + "/status").openConnection(Proxy.NO_PROXY);
+                    c.setConnectTimeout(3500);
+                    c.setReadTimeout(3500);
                     int code = c.getResponseCode();
+                    java.io.InputStream in = c.getInputStream();
+                    byte[] buf = new byte[2048];
+                    int r = in.read(buf);
+                    in.close();
+                    String txt = r > 0 ? new String(buf, 0, r, java.nio.charset.StandardCharsets.UTF_8) : "";
                     long ms = System.currentTimeMillis() - t0;
-                    NavStore.lastBoardPing = code == 200 ? ("连接成功（HTTP 200，" + ms + "ms）") : ("异常 HTTP " + code);
+                    NavStore.lastBoardPing = code == 200 ? ("副屏在线（HTTP 200，" + ms + "ms）") : ("异常 HTTP " + code);
+                    NavStore.lastBoardStatusJson = txt;
                 } catch (Exception e) {
-                    String msg = String.valueOf(e.getMessage());
-                    String extra = msg.contains("Cleartext") ? "（装的是旧版！请卸载后装 v1.2）" : "（检查手机是否与副屏同一 WiFi）";
-                    NavStore.lastBoardPing = "连接失败: " + e.getClass().getSimpleName() + " " + msg + extra;
+                    NavStore.lastBoardPing = "WiFi 连接失败: " + e.getMessage();
                 } finally {
                     if (c != null) c.disconnect();
                 }
@@ -246,26 +418,186 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private void sendBoardStop() {
-        String raw = ipInput.getText().toString().trim();
-        String h = raw.replace("http://", "").replace("https://", "");
-        int slash = h.indexOf('/');
-        if (slash >= 0) h = h.substring(0, slash);
-        final String base = h.contains(":") ? h : (h + ":8080");
+    private void searchPoiAsync() {
+        final String key = keyInput.getText().toString().trim();
+        final String kw = destInput.getText().toString().trim();
+        if (key.length() == 0) { toast("请先填入并保存高德 Web 服务 Key"); return; }
+        if (kw.length() == 0) { toast("请先输入目的地名称"); return; }
+        sp.edit().putString("amap_key", key).apply();
+        NavStore.lastAmapMsg = "正在搜索「" + kw + "」…";
         new Thread(new Runnable() {
             @Override public void run() {
-                HttpURLConnection c = null;
                 try {
-                    c = (HttpURLConnection) new URL("http://" + base + "/stop").openConnection(Proxy.NO_PROXY);
-                    c.setConnectTimeout(3000);
-                    c.setReadTimeout(3000);
-                    c.getResponseCode();
-                } catch (Exception ignored) {
-                } finally {
-                    if (c != null) c.disconnect();
+                    final List<AmapNav.Poi> list = AmapNav.searchPoi(key, kw);
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            poisBox.removeAllViews();
+                            selectedPoi = null;
+                            selectedPoiText.setText("");
+                            if (list.isEmpty()) {
+                                NavStore.lastAmapMsg = "没有搜到「" + kw + "」相关地点";
+                                toast("没搜到相关地点，换个关键词试试");
+                                return;
+                            }
+                            NavStore.lastAmapMsg = "搜到 " + list.size() + " 个候选地点，点选其中一个（或直接点下方开始自动取第1个）";
+                            for (int i = 0; i < list.size() && i < 6; i++) {
+                                final AmapNav.Poi p = list.get(i);
+                                Button b = mkBtn(p.name + "（" + shortAddr(p.addr) + "）", Color.rgb(236, 242, 252), 13);
+                                b.setTextColor(Color.rgb(25, 50, 90));
+                                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                                lp.topMargin = dp(6);
+                                b.setLayoutParams(lp);
+                                b.setOnClickListener(new View.OnClickListener() {
+                                    @Override public void onClick(View v) {
+                                        selectedPoi = p;
+                                        selectedPoiText.setText("已选目的地：" + p.name + "（" + p.addr + "）");
+                                        poisBox.removeAllViews();
+                                    }
+                                });
+                                poisBox.addView(b);
+                            }
+                        }
+                    });
+                } catch (final Exception e) {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            NavStore.lastAmapMsg = e.getMessage();
+                            toast(e.getMessage());
+                        }
+                    });
                 }
             }
         }).start();
+    }
+
+    private static String shortAddr(String s) {
+        if (s == null || s.length() == 0) return "";
+        return s.length() > 14 ? s.substring(0, 14) + "…" : s;
+    }
+
+    private void startNavAsync() {
+        if (busy) return;
+        final String key = keyInput.getText().toString().trim();
+        final String destText = destInput.getText().toString().trim();
+        if (key.length() == 0) { toast("请先填写高德「Web服务」Key"); return; }
+        if (selectedPoi == null && destText.length() == 0) { toast("请先输入目的地"); return; }
+
+        sp.edit().putString("amap_key", key).apply();
+        requestPermissionsIfNeeded();
+
+        if ("ble".equals(NavStore.transport)) {
+            if (!ensureBluetoothOn()) return;
+        }
+        busy = true;
+        NavStore.lastAmapMsg = "正在准备定位并规划路线…";
+
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    // 1) 确定终点（GCJ-02）
+                    final double dLonGcj, dLatGcj;
+                    final String dName;
+                    if (selectedPoi != null && destText.equals(selectedPoi.name)) {
+                        dLonGcj = selectedPoi.lonGcj; dLatGcj = selectedPoi.latGcj; dName = selectedPoi.name;
+                    } else {
+                        // 尝试解析经纬度 "lon,lat"
+                        double[] manual = parseLonLat(destText);
+                        if (manual != null) {
+                            dLonGcj = manual[0]; dLatGcj = manual[1]; dName = destText;
+                        } else {
+                            List<AmapNav.Poi> found = AmapNav.searchPoi(key, destText);
+                            if (found.isEmpty()) throw new Exception("没搜到目的地「" + destText + "」");
+                            AmapNav.Poi p = found.get(0);
+                            dLonGcj = p.lonGcj; dLatGcj = p.latGcj; dName = p.name;
+                        }
+                    }
+
+                    // 2) 获取起点手机定位（WGS84）
+                    double[] origin = getOriginLocation(10);
+                    if (origin == null) {
+                        throw new Exception("10秒内没拿到手机 GPS 定位：请到室外/窗边，并确认系统定位开关已打开");
+                    }
+
+                    NavStore.lastAmapMsg = "起点 " + String.format("%.4f, %.4f", origin[0], origin[1]) + " → 终点「" + dName + "」，请求高德路线中…";
+                    AmapNav.RoutePlan rp = AmapNav.planRoute(key, mode, origin[0], origin[1], dLonGcj, dLatGcj, dName);
+                    BridgeService.currentTracker = new AmapNav.Tracker(rp);
+                    NavStore.lastAmapMsg = "算路成功：到「" + rp.name + "」全程 " + String.format(java.util.Locale.US, "%.1f", rp.totalM / 1000.0)
+                            + "km（约 " + Math.max(1, rp.totalDurS / 60) + " 分钟，" + rp.steps.size() + " 个导航路段）";
+                    sendServiceAction(BridgeService.ACTION_BEGIN_SESSION, NavStore.transport, true);
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            toast("路线已下发副屏！可以锁屏把 App 切到后台使用");
+                        }
+                    });
+                } catch (final Exception e) {
+                    NavStore.lastAmapMsg = e.getMessage();
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() { toast(e.getMessage()); }
+                    });
+                } finally {
+                    busy = false;
+                }
+            }
+        }).start();
+    }
+
+    private static double[] parseLonLat(String s) {
+        try {
+            String[] p = s.replace('，', ',').split(",");
+            if (p.length != 2) return null;
+            double lon = Double.parseDouble(p[0].trim()), lat = Double.parseDouble(p[1].trim());
+            if (lon < 70 || lon > 140 || lat < 15 || lat > 55) return null;
+            return new double[]{lon, lat};
+        } catch (Exception e) { return null; }
+    }
+
+    /** 返回 [latWgs, lonWgs] */
+    private double[] getOriginLocation(int timeoutSec) {
+        try {
+            final LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+            if (lm == null || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return null;
+
+            Location best = null;
+            String[] provs = {LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER};
+            long now = System.currentTimeMillis();
+            for (String pr : provs) {
+                try {
+                    Location l = lm.getLastKnownLocation(pr);
+                    if (l != null && now - l.getTime() < 3 * 60 * 1000L) {
+                        if (best == null || l.getTime() > best.getTime()) best = l;
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (best != null) return new double[]{best.getLatitude(), best.getLongitude()};
+
+            final Location[] result = new Location[1];
+            final CountDownLatch latch = new CountDownLatch(1);
+            LocationListener oneShot = new LocationListener() {
+                @Override public void onLocationChanged(Location loc) {
+                    if (loc == null) return;
+                    synchronized (result) {
+                        if (result[0] == null) { result[0] = loc; latch.countDown(); }
+                    }
+                }
+                @Override public void onStatusChanged(String provider, int status, android.os.Bundle extras) {}
+                @Override public void onProviderEnabled(String provider) {}
+                @Override public void onProviderDisabled(String provider) {}
+            };
+            try { lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 500L, 0f, oneShot); } catch (Exception ignored) {}
+            try { lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 1000L, 0f, oneShot); } catch (Exception ignored) {}
+            latch.await(timeoutSec, TimeUnit.SECONDS);
+            lm.removeUpdates(oneShot);
+            synchronized (result) {
+                return result[0] != null ? new double[]{result[0].getLatitude(), result[0].getLongitude()} : null;
+            }
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private void toast(String s) {
+        String t = s == null ? "未知提示" : (s.length() > 120 ? s.substring(0, 120) : s);
+        Toast.makeText(this, t, Toast.LENGTH_LONG).show();
     }
 
     private static String localPhoneIp() {
@@ -297,31 +629,28 @@ public class MainActivity extends Activity {
 
     private void refreshStatus() {
         StringBuilder sb = new StringBuilder();
-        String boardHost = ipInput.getText().toString().trim().replace("http://", "").replace("https://", "");
-        int slash = boardHost.indexOf('/');
-        if (slash >= 0) boardHost = boardHost.substring(0, slash);
-        int colon = boardHost.indexOf(':');
-        if (colon >= 0) boardHost = boardHost.substring(0, colon);
-
-        String pip = localPhoneIp();
-        String bSub = subnet3(boardHost), pSub = subnet3(pip);
-        sb.append("【版本】v").append(NavStore.APP_VER).append("（不是此版本说明装错包）\n");
-        sb.append("通知使用权：").append(isNotifAccessGranted() ? "已开启 ✓" : "未开启 ✗（读不到高德/百度文字，但地图照推）").append('\n');
-        sb.append("定位权限：").append(checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ? "已开启 ✓" : "未开启 ✗").append('\n');
-        sb.append("桥接状态：").append(NavStore.bridgeRunning ? "运行中 ✓" : "未运行").append('\n');
-        sb.append("手机 WiFi IP：").append(pip.length() > 0 ? pip : "未获取（请确认手机连着 WiFi 而不是流量）").append('\n');
-        if (pip.length() > 0 && bSub.length() > 0) {
-            if (pSub.equals(bSub)) {
-                sb.append("网段检查：一致 ✓（").append(bSub).append(".x）\n");
-            } else {
-                sb.append("⚠ 网段不一致！手机在 ").append(pSub).append(".x，副屏在 ").append(bSub)
-                        .append(".x → 请把手机连到副屏所在的同一个 WiFi！\n");
-            }
+        String tr = NavStore.transport;
+        sb.append("【推送通道】").append("ble".equals(tr) ? "蓝牙 BLE 直推" : "WiFi 网络备用").append("（v").append(NavStore.APP_VER).append("）\n");
+        sb.append("【蓝牙状态】").append(NavStore.bleStatus);
+        if (NavStore.bleConnected && System.currentTimeMillis() - NavStore.bleLastHbTs > 5000 && NavStore.bleLastHbTs > 0) {
+            sb.append("（注意：5秒未收到副屏心跳）");
         }
-        sb.append("副屏连接：").append(NavStore.lastBoardPing).append("\n\n");
-        sb.append("【副屏推送统计】成功 ").append(NavStore.pushOk).append(" / 失败 ").append(NavStore.pushFail).append('\n');
+        sb.append('\n');
+        if ("wifi".equals(tr)) {
+            String pip = localPhoneIp();
+            String raw = ipInput.getText().toString().trim().replace("http://", "").replace("https://", "");
+            String pSub = subnet3(pip), bSub = subnet3(raw);
+            sb.append("【WiFi 状态】").append(NavStore.lastBoardPing).append('\n');
+            if (pip.length() > 0 && bSub.length() > 0 && !pSub.equals(bSub)) {
+                sb.append("⚠ 网段不一致：手机 ").append(pip).append("，副屏在 ").append(raw).append("（请连同一 WiFi）\n");
+            }
+            if (NavStore.lastBoardStatusJson.length() > 0) sb.append("副屏状态回报：").append(NavStore.lastBoardStatusJson).append('\n');
+        }
+        sb.append('\n');
+        sb.append("【推送统计】成功 ").append(NavStore.pushOk).append(" / 失败 ").append(NavStore.pushFail).append('\n');
         sb.append(NavStore.lastPushMsg).append("\n\n");
-        sb.append("【最近导航通知解析】\n").append(NavStore.lastNotifSummary).append("\n\n");
+        sb.append("【路线与推进】\n").append(NavStore.navSummary).append("\n\n");
+        sb.append("【高德接口】\n").append(NavStore.lastAmapMsg).append("\n\n");
         sb.append("【手机 GPS】\n").append(NavStore.gpsText);
         statusText.setText(sb.toString());
     }
@@ -329,19 +658,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (isNotifAccessGranted()) {
-            try {
-                android.service.notification.NotificationListenerService.requestRebind(
-                        new ComponentName(this, NavNotificationListener.class));
-            } catch (Throwable ignored) {}
-        }
-        uiHandler.removeCallbacks(statusTicker);
-        uiHandler.post(statusTicker);
+        uiHandler.removeCallbacks(ticker);
+        uiHandler.post(ticker);
     }
 
     @Override
     protected void onPause() {
-        uiHandler.removeCallbacks(statusTicker);
+        uiHandler.removeCallbacks(ticker);
         super.onPause();
     }
 }
