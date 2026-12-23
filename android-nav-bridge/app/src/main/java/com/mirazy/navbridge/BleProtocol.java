@@ -39,7 +39,7 @@ public class BleProtocol {
     /** 单帧封装 */
     public static byte[] makeFrame(byte type, int flags, int seq, int offset, int totalLen,
                                    byte[] src, int srcOff, int len) {
-        byte[] f = new byte[12 + len + 2];
+        byte[] f = new byte[10 + len + 2];
         f[0] = (byte) 0xB7;
         f[1] = 1;
         f[2] = type;
