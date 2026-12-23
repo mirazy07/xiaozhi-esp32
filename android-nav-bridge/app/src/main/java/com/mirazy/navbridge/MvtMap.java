@@ -481,10 +481,10 @@ public class MvtMap {
             try {
                 List<int[]> src = o.p;
                 List<int[]> dec = new ArrayList<>();
-                if (src.size() <= 40) {
+                if (src.size() <= 28) {
                     dec = src;
                 } else {
-                    int step = (int) Math.ceil(src.size() / 40.0);
+                    int step = (int) Math.ceil(src.size() / 28.0);
                     for (int i = 0; i < src.size(); i++) {
                         if (i % step == 0 || i == src.size() - 1) dec.add(src.get(i));
                     }
