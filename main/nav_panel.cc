@@ -1313,7 +1313,7 @@ void nav_panel_init(void) {
     McpServer::GetInstance().AddTool(
         "self.nav.start",
         "打开车载导航副屏界面。注意：手机上的高德地图或百度地图 App 不能把数据投到这块副屏，只有手机浏览器里的副屏推送网页才能推送地图数据。"
-        "当用户说“开始导航”“打开导航”时调用。"
+        "当用户说“开始导航”“打开导航”时调用。",
         PropertyList({
             Property("turn", kPropertyTypeString, std::string("right")),
             Property("dist", kPropertyTypeInteger, 300, 0, 99999)
