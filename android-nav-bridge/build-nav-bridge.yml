@@ -1,0 +1,52 @@
+name: Build Nav Bridge APK
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout main branch (contains android-nav-bridge)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ensure Android SDK platform 34
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls $ANDROID_HOME/platforms || true
+          if [ ! -d "$ANDROID_HOME/platforms/android-34" ]; then
+            yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" || \
+            yes | $ANDROID_HOME/tools/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0"
+          fi
+          ls $ANDROID_HOME/build-tools || true
+
+      - name: Download Gradle 8.7
+        run: |
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o /tmp/gradle.zip
+          mkdir -p /opt/gradle-local
+          unzip -q /tmp/gradle.zip -d /opt/gradle-local
+          /opt/gradle-local/gradle-8.7/bin/gradle --version
+
+      - name: Build debug APK
+        run: |
+          cd android-nav-bridge
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          /opt/gradle-local/gradle-8.7/bin/gradle --no-daemon --stacktrace assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nav-bridge-apk
+          path: android-nav-bridge/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
