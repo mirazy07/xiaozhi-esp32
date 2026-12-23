@@ -39,8 +39,8 @@ extern const lv_img_dsc_t g_nav_wallpaper_dsc;   // nav_wallpaper.c
 
 #define NAV_PORT         8080
 #define NAV_TIMEOUT_MS   25000   // 超过 25 秒没有新数据就收起导航页
-#define NAV_SCREEN_W     320
-#define NAV_SCREEN_H     480
+#define NAV_SCREEN_W     480   // LVGL 逻辑分辨率 480x320（横屏，与官方 flush 90° 转置匹配）
+#define NAV_SCREEN_H     320
 
 // ---------------------------------------------------------------------------
 // 全局数据：TCP 任务写，LVGL 定时器读，用互斥锁保护
@@ -189,7 +189,7 @@ static lv_obj_t* make_label(lv_obj_t* parent, const char* text,
 static void build_layer(lv_timer_t* /*timer*/) {
     if (g_layer) return;
 
-    // 3.5B 的 LV_DISPLAY_ROTATION_90 让 LVGL 逻辑分辨率为 320x480 竖屏
+    // 3.5B 的 LVGL 逻辑画布为 480x320（lv_display_create(480,320)），横向排布
     lv_display_t* disp = lv_display_get_default();
     ESP_LOGI(TAG, "LVGL resolution %ld x %ld",
              (long)lv_display_get_horizontal_resolution(disp),
@@ -210,38 +210,38 @@ static void build_layer(lv_timer_t* /*timer*/) {
     // 用默认字体即可显示数字和 ASCII；中文路名需打包字库
     const lv_font_t* f = LV_FONT_DEFAULT;
 
-    // 顶部状态
-    make_label(g_layer, "NAV", 12, 10, 60, 24, lv_color_hex(0x8B96A8), f);
-    make_label(g_layer, "GPS", 250, 10, 58, 24, lv_color_hex(0x3DDC84), f);
+    // 顶部状态（480 宽横屏）
+    make_label(g_layer, "NAV", 14, 8, 60, 22, lv_color_hex(0x8B96A8), f);
+    make_label(g_layer, "GPS", 412, 8, 54, 22, lv_color_hex(0x3DDC84), f);
 
-    // 大箭头 + 转向文字 + 距离
-    g_arrow = make_label(g_layer, "↑", 12, 42, 150, 110, lv_color_hex(0x4DA3FF), f);
-    g_turn  = make_label(g_layer, "STRAIGHT", 12, 128, 180, 20, lv_color_hex(0x4DA3FF), f);
-    g_dist  = make_label(g_layer, "---", 12, 152, 220, 62, lv_color_hex(0xF5F7FA), f);
-    g_road  = make_label(g_layer, "", 12, 214, 296, 26, lv_color_hex(0x8B96A8), f);
+    // 左侧大箭头 + 转向文字；右侧距离 + 路名
+    g_arrow = make_label(g_layer, "↑", 20, 38, 150, 92, lv_color_hex(0x4DA3FF), f);
+    g_turn  = make_label(g_layer, "STRAIGHT", 20, 132, 156, 22, lv_color_hex(0x4DA3FF), f);
+    g_dist  = make_label(g_layer, "---", 190, 38, 280, 52, lv_color_hex(0xF5F7FA), f);
+    g_road  = make_label(g_layer, "", 190, 94, 280, 26, lv_color_hex(0x8B96A8), f);
 
-    // 简化路线示意（一条竖线 + 圆点），第一版用图形占位，不做真实地图
+    // 简化路线示意（横线 + 圆点），第一版图形占位
     lv_obj_t* line = lv_obj_create(g_layer);
-    lv_obj_set_size(line, 8, 120);
-    lv_obj_set_pos(line, 156, 250);
+    lv_obj_set_size(line, 150, 8);
+    lv_obj_set_pos(line, 20, 178);
     lv_obj_set_style_bg_color(line, lv_color_hex(0x2B3546), 0);
     lv_obj_set_style_border_width(line, 0, 0);
     lv_obj_set_style_radius(line, 4, 0);
     lv_obj_t* dot = lv_obj_create(g_layer);
-    lv_obj_set_size(dot, 22, 22);
-    lv_obj_set_pos(dot, 149, 350);
+    lv_obj_set_size(dot, 18, 18);
+    lv_obj_set_pos(dot, 160, 173);
     lv_obj_set_style_bg_color(dot, lv_color_hex(0x4DA3FF), 0);
     lv_obj_set_style_border_width(dot, 0, 0);
-    lv_obj_set_style_radius(dot, 11, 0);
+    lv_obj_set_style_radius(dot, 9, 0);
 
-    // 底部两行四格：车速 / 海拔 / 温度 / ETA
-    g_speed = make_label(g_layer, "SPD --",   12, 382, 144, 24, lv_color_hex(0xF5F7FA), f);
-    g_alt   = make_label(g_layer, "ALT -- m", 164, 382, 144, 24, lv_color_hex(0xF5F7FA), f);
-    g_temp  = make_label(g_layer, "TMP -- C", 12, 412, 144, 24, lv_color_hex(0xFFC857), f);
-    g_eta   = make_label(g_layer, "ETA --:--", 164, 412, 144, 24, lv_color_hex(0xF5F7FA), f);
+    // 底部一行四格：车速 / 海拔 / 温度 / ETA
+    g_speed = make_label(g_layer, "SPD --",   14,  232, 110, 26, lv_color_hex(0xF5F7FA), f);
+    g_alt   = make_label(g_layer, "ALT -- m", 128, 232, 110, 26, lv_color_hex(0xF5F7FA), f);
+    g_temp  = make_label(g_layer, "TMP -- C", 242, 232, 110, 26, lv_color_hex(0xFFC857), f);
+    g_eta   = make_label(g_layer, "ETA --:--", 356, 232, 116, 26, lv_color_hex(0xF5F7FA), f);
 
     // 提示
-    make_label(g_layer, "Xiaozhi ready", 12, 440, 296, 22, lv_color_hex(0x8B96A8), f);
+    make_label(g_layer, "Xiaozhi ready", 14, 276, 440, 22, lv_color_hex(0x8B96A8), f);
 
     lv_obj_add_flag(g_layer, LV_OBJ_FLAG_HIDDEN);   // 默认隐藏
     lv_obj_move_to_index(g_layer, -1);                  // 置于最上层
