@@ -168,7 +168,8 @@ function cleanRoadName(n){
   }
   return s.slice(0, 10) || '前方道路';
 }
-function boardBase(){ return 'http://' + ($('boardIp').value.trim() || S.ip) + ':8080'; }
+function isBoardHosted(){ return location.protocol === 'http:' && String(location.port) === '8080'; }
+function boardBase(){ return isBoardHosted() ? location.origin : ('http://' + ($('boardIp').value.trim() || S.ip) + ':8080'); }
 
 function copyChromeUrl(){
   navigator.clipboard && navigator.clipboard.writeText('chrome://settings/content/insecureContent');
@@ -206,7 +207,10 @@ async function testBoard(){
 async function pushNow(manualClick){
   if(!S.pushing && !manualClick) return;
   if(S.pushInFlight) return;
-  if(!S.hasFix) return;
+  if(!S.hasFix){
+    if(manualClick) log($('gpsLog'), '正在等手机定位信号…室内定位慢可先点下方金色「室内演示模式」立刻体验。');
+    return;
+  }
   S.pushInFlight = true;
   try {
     const payload = buildPayload();
@@ -1029,6 +1033,13 @@ async function startLiveNav(){
   S.pushTimer = setInterval(()=>{ fetchRoads(false); maybeSpeakTurn(); pushNow(false); }, 2000);
   log($('gpsLog'), '正在请求手机 GPS 定位权限（首次请点浏览器弹出的「允许」）…');
   testBoard();
+  pushNow(true);
+  // 先取一次快速粗定位，避免高精度 GPS 长时间无首包
+  if(navigator.geolocation){
+    try {
+      navigator.geolocation.getCurrentPosition(handleGeoPos, ()=>{}, {enableHighAccuracy:false, timeout:6000, maximumAge:60000});
+    } catch(e){}
+  }
 }
 
 function startDemo(){
@@ -1044,8 +1055,13 @@ function startDemo(){
   requestWake();
   log($('gpsLog'), '室内演示模式：起点广州东山口，正拉取真实 OSM 道路并自动模拟骑行…');
   testBoard();
+  // 立即先推首包让副屏 0 秒响应，再后台拉道路与路线并补推
+  clearInterval(S.pushTimer);
+  pushNow(true);
+  S.pushTimer = setInterval(()=>{ fetchRoads(false); maybeSpeakTurn(); pushNow(false); }, 2000);
   (async ()=>{
     await fetchRoads(true);
+    pushNow(false);
     try {
       await planRouteFromTo(113.2870, 23.1298, 113.2630, 23.1210, '广州中山一路演示路线');
     } catch(e) {
@@ -1064,10 +1080,7 @@ function startDemo(){
     }
     S.demoIdx = 0;
     startDemoSim();
-    fetchRoads(true);
-    clearInterval(S.pushTimer);
     pushNow(false);
-    S.pushTimer = setInterval(()=>{ fetchRoads(false); maybeSpeakTurn(); pushNow(false); }, 2000);
   })();
 }
 
@@ -1271,6 +1284,13 @@ function drawPreview(){
   ctx.fillStyle = '#8b96a8'; ctx.font = '10px sans-serif'; ctx.textAlign='left';
   const barM = 50, barPx = barM*ppm;
   ctx.fillRect(10, H-12, Math.max(8, barPx), 2); ctx.fillText(barM+'m', 12+barPx, H-9);
+}
+if(isBoardHosted()){
+  S.ip = location.hostname;
+  if($('boardIp')) $('boardIp').value = location.hostname;
+  if($('connPill')) { $('connPill').textContent = '副屏直连模式'; $('connPill').className = 'pill ok'; }
+  if($('connLog')) log($('connLog'), '本页面直接由副屏提供（同源 http 直连），无需设置 Chrome 权限，直接点下方「室内演示模式」或「开启手机 GPS 推送」即可。');
+  document.querySelectorAll('details').forEach(d => { if(d.innerHTML.indexOf('不安全内容') >= 0) d.style.display = 'none'; });
 }
 setInterval(drawPreview, 600);
 updateRouteLinks();
