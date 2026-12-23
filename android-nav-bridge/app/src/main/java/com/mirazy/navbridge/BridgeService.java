@@ -348,8 +348,8 @@ public class BridgeService extends Service {
             return;
         }
         try {
-            bleClient.sendSnapshot(BleProtocol.packSnapshot(turn, dist, Math.round(NavStore.speedKmh),
-                    Math.round(NavStore.alt), Math.round(tempC), hasTemp, hdg, 2.2f, road, false));
+            bleClient.sendSnapshot(BleProtocol.packSnapshot(turn, dist, (int) Math.round(NavStore.speedKmh),
+                    (int) Math.round(NavStore.alt), (int) Math.round(tempC), hasTemp, hdg, 2.2f, road, false));
             bleClient.sendRoute(BleProtocol.packRoute(routeXY, routePairs, hdg, 2.2f));
             byte[] mapBin = BleProtocol.packMapScene(roadsJson);
             bleClient.sendMapScene(mapBin);
