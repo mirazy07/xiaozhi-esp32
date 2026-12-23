@@ -18,6 +18,7 @@
 #include <esp_lvgl_port.h>
 #include "esp_log.h"
 #include "esp_system.h"
+#include "mcp_server.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -28,6 +29,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 extern "C" {
 extern const lv_img_dsc_t g_nav_wallpaper_dsc;   // nav_wallpaper.c
@@ -55,6 +57,7 @@ struct NavData {
     bool stop;          // stop: true 表示手机通知"导航结束"，立即收起
     uint32_t stamp_ms;  // 收到该条数据的时间戳（与数据同锁保护）
     bool fresh;         // 是否有数据
+    bool manual;        // 手动/语音进入的导航：不做 25 秒超时，需显式停止或语音结束
 };
 
 static NavData      g_nav;
@@ -260,7 +263,7 @@ static void nav_poll(lv_timer_t* /*timer*/) {
 
     uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
     // 无符号减法天然处理 49 天 tick 回绕
-    bool timeout = (now - d.stamp_ms) > NAV_TIMEOUT_MS;
+    bool timeout = !d.manual && (now - d.stamp_ms) > NAV_TIMEOUT_MS;
 
     if (!d.fresh || timeout) {
         if (!lv_obj_has_flag(g_layer, LV_OBJ_FLAG_HIDDEN)) {
@@ -315,6 +318,68 @@ static void nav_poll(lv_timer_t* /*timer*/) {
 // ---------------------------------------------------------------------------
 // TCP 任务：监听 8080，收一行 JSON，解析后写入全局结构体
 // ---------------------------------------------------------------------------
+static void nav_set(const NavData& d) {
+    xSemaphoreTake(g_nav_mux, portMAX_DELAY);
+    g_nav = d;
+    xSemaphoreGive(g_nav_mux);
+}
+
+static uint32_t nav_now_ms(void) {
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+// 从请求行 "GET /start?turn=left&dist=500 HTTP/1.1" 中取 query 参数
+static bool query_param(const char* req, const char* key, char* out, size_t out_sz) {
+    const char* q = strchr(req, '?');
+    if (!q) return false;
+    ++q;
+    size_t klen = strlen(key);
+    while (*q && *q != ' ') {
+        const char* amp = strchr(q, '&');
+        const char* sp  = strchr(q, ' ');
+        const char* end = amp ? amp : sp;
+        size_t seg = end ? (size_t)(end - q) : strlen(q);
+        if (seg > klen + 1 && strncmp(q, key, klen) == 0 && q[klen] == '=') {
+            size_t vlen = seg - klen - 1;
+            if (vlen >= out_sz) vlen = out_sz - 1;
+            memcpy(out, q + klen + 1, vlen);
+            out[vlen] = '\0';
+            return true;
+        }
+        if (!end || *end != '&') break;
+        q = end + 1;
+    }
+    return false;
+}
+
+static int query_int(const char* req, const char* key, int def) {
+    char v[16];
+    if (!query_param(req, key, v, sizeof(v))) return def;
+    return atoi(v);
+}
+
+// 手机浏览器打开 http://副屏IP:8080/ 看到的遥控页：零安装 App
+static const char NAV_PAGE[] =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/html; charset=utf-8\r\n"
+    "Cache-Control: no-store\r\n"
+    "Connection: close\r\n\r\n"
+    "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>副屏导航遥控</title>"
+    "<style>body{margin:0;padding:28px 20px;font:16px/1.6 sans-serif;background:#101820;color:#fff;text-align:center}"
+    "button{display:block;width:100%;padding:28px 0;margin:18px 0;font-size:26px;font-weight:700;border:0;border-radius:14px}"
+    ".s{background:#1a7f4b;color:#fff}.t{background:#c0392b;color:#fff}"
+    "#st{margin-top:20px;color:#9fb3c8;font-size:15px}</style></head><body>"
+    "<h2 style='margin-top:0'>副屏导航遥控</h2>"
+    "<button class='s' onclick=\"go('/start?turn=right&dist=300','已进入导航')\">开始导航</button>"
+    "<button class='t' onclick=\"go('/stop','已退出导航')\">结束导航</button>"
+    "<div id='st'>点上面按钮即可切换副屏；浏览器「添加到主屏幕」可当图标用。</div>"
+    "<script>function go(u,t){fetch(u).then(function(r){return r.text()}).then(function(){"
+    "document.getElementById('st').textContent=t+'  '+new Date().toLocaleTimeString()})"
+    ".catch(function(e){document.getElementById('st').textContent='失败：'+e})}</script>"
+    "</body></html>";
+
 static void nav_tcp_task(void* /*arg*/) {
     int sfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sfd < 0) {
@@ -355,6 +420,55 @@ static void nav_tcp_task(void* /*arg*/) {
             if (strchr(buf, '{') && strchr(buf, '}')) break;
         }
 
+        bool handled = false;
+        if (total > 0) {
+            if (strncmp(buf, "GET /start", 10) == 0) {
+                // 浏览器/快捷方式一键开始导航：GET /start?turn=right&dist=300
+                NavData d;
+                memset(&d, 0, sizeof(d));
+                char v[24];
+                if (query_param(buf, "turn", v, sizeof(v))) strncpy(d.turn, v, sizeof(d.turn) - 1);
+                else strcpy(d.turn, "right");
+                char rd[64];
+                if (query_param(buf, "road", rd, sizeof(rd))) strncpy(d.road, rd, sizeof(d.road) - 1);
+                d.dist     = query_int(buf, "dist", 300);
+                d.alt      = query_int(buf, "alt", 0);
+                d.speed    = query_int(buf, "speed", 0);
+                d.temp     = query_int(buf, "temp", 0);
+                d.has_temp = query_param(buf, "temp", v, sizeof(v));
+                d.manual   = true;      // 手动/语音进入：不超时，等结束指令
+                d.fresh    = true;
+                d.stamp_ms = nav_now_ms();
+                nav_set(d);
+                ESP_LOGI(TAG, "nav: manual start turn=%s dist=%d", d.turn, d.dist);
+                handled = true;
+            } else if (strncmp(buf, "GET /stop", 9) == 0) {
+                NavData d;
+                memset(&d, 0, sizeof(d));
+                nav_set(d);             // fresh=false, manual=false -> 立即收起
+                ESP_LOGI(TAG, "nav: manual stop");
+                handled = true;
+            }
+        }
+
+        if (handled) {
+            const char* resp =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/json\r\n"
+                "Connection: close\r\n\r\n"
+                "{\"ok\":true}";
+            send(fd, resp, strlen(resp), 0);
+            close(fd);
+            continue;
+        }
+
+        // 浏览器打开根路径：返回遥控网页
+        if (total > 0 && strncmp(buf, "GET / ", 6) == 0) {
+            send(fd, NAV_PAGE, strlen(NAV_PAGE), 0);
+            close(fd);
+            continue;
+        }
+
         if (total > 0) {
             // 找 HTTP body 里的 JSON（从第一个 '{' 开始）
             const char* body = strchr(buf, '{');
@@ -370,12 +484,11 @@ static void nav_tcp_task(void* /*arg*/) {
                 d.temp     = json_get_int(body, "temp", 0);
                 d.has_temp = json_has_key(body, "temp");
                 d.stop     = json_get_bool(body, "stop");
-                d.stamp_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+                d.manual   = json_get_bool(body, "manual");
+                d.stamp_ms = nav_now_ms();
                 d.fresh    = !d.stop;
 
-                xSemaphoreTake(g_nav_mux, portMAX_DELAY);
-                g_nav = d;
-                xSemaphoreGive(g_nav_mux);
+                nav_set(d);
                 ESP_LOGI(TAG, "nav: turn=%s dist=%d alt=%d temp=%d stop=%d road=%s",
                          d.turn, d.dist, d.alt, d.temp, (int)d.stop, d.road);
             }
@@ -404,6 +517,40 @@ void nav_panel_init(void) {
     lv_timer_set_repeat_count(build_t, 1);   // 延迟 1 秒建一次覆盖层
     lv_timer_create(nav_poll, 150, nullptr); // 每 150ms 刷新一次
     lvgl_port_unlock();
+
+    // 语音控制（零安装 App）：对小智说“开始导航”/“结束导航”，模型通过 MCP 调用
+    McpServer::GetInstance().AddTool(
+        "self.nav.start",
+        "打开车载导航界面，让副屏切换显示到大箭头导航页。当用户说“开始导航”“打开导航”时调用此工具。",
+        PropertyList({
+            Property("turn", kPropertyTypeString, std::string("right")),
+            Property("dist", kPropertyTypeInteger, 300, 0, 999999)
+        }),
+        [](const PropertyList& properties) -> ReturnValue {
+            NavData d;
+            memset(&d, 0, sizeof(d));
+            std::string turn = properties["turn"].value<std::string>();
+            strncpy(d.turn, turn.c_str(), sizeof(d.turn) - 1);
+            d.dist     = properties["dist"].value<int>();
+            d.manual   = true;
+            d.fresh    = true;
+            d.stamp_ms = nav_now_ms();
+            nav_set(d);
+            ESP_LOGI(TAG, "nav: mcp start turn=%s dist=%d", d.turn, d.dist);
+            return std::string("已打开导航界面");
+        });
+
+    McpServer::GetInstance().AddTool(
+        "self.nav.stop",
+        "关闭车载导航界面，让副屏退回小智主页。当用户说“结束导航”“退出导航”“关闭导航”时调用此工具。",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            NavData d;
+            memset(&d, 0, sizeof(d));
+            nav_set(d);
+            ESP_LOGI(TAG, "nav: mcp stop");
+            return std::string("已关闭导航界面");
+        });
 
     xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
     ESP_LOGI(TAG, "nav panel initialized");
