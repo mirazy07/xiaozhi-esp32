@@ -69,6 +69,7 @@
   <button class="b-gold" style="width:100%;margin-top:8px" onclick="startDemo()">室内演示模式：模拟骑行广州中山路（无需 GPS 信号）</button>
   <div class="row" style="justify-content:space-between">
     <label style="font-size:13px;color:var(--sub)"><input type="checkbox" id="ckWake" checked style="width:auto" onchange="toggleWake(this.checked)"> 保持手机屏幕常亮</label>
+    <label style="font-size:13px;color:var(--sub)"><input type="checkbox" id="ckTts" checked style="width:auto"> 语音播报转向</label>
     <label style="font-size:13px;color:var(--sub)">视野
       <select id="selMpp" onchange="S.mpp=+this.value" style="padding:5px">
         <option value="2">近（2米/像素）</option>
@@ -107,10 +108,10 @@
   </div>
   <div id="routeLog" class="log">尚未规划路线。不规划路线时，副屏也会实时画出周围真实街道和车速海拔。</div>
   <div class="row" style="margin-top:10px">
-    <a class="btn" style="flex:1;background:#2168b5" id="lnkGaode" href="https://uri.amap.com/navigation?callnative=1" target="_blank">高德地图（听语音）</a>
-    <a class="btn" style="flex:1;background:#2852a8" id="lnkBaidu" href="https://api.map.baidu.com/direction?mode=driving&src=nav" target="_blank">百度地图（听语音）</a>
+    <a class="btn" style="flex:1;background:#2168b5" id="lnkGaode" href="https://uri.amap.com/navigation?callnative=1" target="_blank">跳转高德地图</a>
+    <a class="btn" style="flex:1;background:#2852a8" id="lnkBaidu" href="https://api.map.baidu.com/direction?mode=driving&src=nav" target="_blank">跳转百度地图</a>
   </div>
-  <div class="sub" style="margin:4px 0 0">说明：副屏的地图与转向信息由本网页推送；上方按钮用于打开高德/百度 App 辅助听中文语音播报。请保持本网页在前台亮屏（锁屏后浏览器会暂停定位与网络）。</div>
+  <div class="sub" style="margin:4px 0 0"><b>重要：</b>本网页必须<b>保持在前台亮屏</b>才会持续把地图/路线推给副屏（锁屏或切走 App 后系统会冻结网页，副屏 25 秒收不到数据会自动退回照片主页）。<br>想听语音播报：<b>直接勾选上方「语音播报转向」</b>即可听到本网页播报的中文转向提醒，不用切去高德；若点上方按钮跳去高德 App，可用手机「分屏模式」一边高德一边本网页同时运行。</div>
 </div>
 
 <div class="card">
@@ -134,7 +135,7 @@ const S = {
   dest: null, destName: '',
   routeLL: [], cum: [], totalDist: 0, totalDur: 0, stepsMeta: [], snapIdx: 0,
   mpp: 3.0,
-  pushTimer: null, simTimer: null, roadTimer: null, tempTime: 0,
+  pushTimer: null, simTimer: null, roadTimer: null, tempTime: 0, annKey: '', annStage: 0,
   pushOk: 0, pushFail: 0, pushInFlight: false, lastPayloadBytes: 0,
   watchId: null, wakeLock: null, demoIdx: 0.0
 };
@@ -239,6 +240,7 @@ let payloadRoadCountCache = 0;
 
 async function stopPush(){
   S.pushing = false;
+  try { if('speechSynthesis' in window) window.speechSynthesis.cancel(); } catch(e){}
   clearInterval(S.pushTimer); S.pushTimer = null;
   stopDemoSim();
   try {
@@ -541,6 +543,36 @@ function buildPayload(){
   return obj;
 }
 
+// ---------------- 网页中文语音播报转向 ----------------
+function speakZh(text){
+  if(!$('ckTts').checked || !('speechSynthesis' in window)) return;
+  try {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'zh-CN'; u.rate = 1.15;
+    window.speechSynthesis.speak(u);
+  } catch(e){}
+}
+function dirText(turn){
+  if(turn === 'right') return '右转';
+  if(turn === 'left') return '左转';
+  if(turn === 'uturn') return '掉头';
+  if(turn === 'arrive') return '到达目的地';
+  return '直行';
+}
+function maybeSpeakTurn(){
+  if(!S.pushing || !$('ckTts').checked) return;
+  if(S.routeLL.length < 2) return;
+  const nav = buildNavFields();
+  const key = nav.turn + '_' + nav.road + '_' + Math.round(nav.dist/300);
+  if(key !== S.annKey){ S.annKey = key; S.annStage = 0; }
+  const rd = nav.road && nav.road !== '前方道路' ? ('，进入' + nav.road) : '';
+  if(S.annStage < 1 && nav.dist <= 240 && nav.dist > 50){
+    speakZh('前方200米' + dirText(nav.turn) + rd); S.annStage = 1;
+  } else if(S.annStage < 2 && nav.dist <= 45){
+    speakZh((nav.turn === 'arrive' ? '即将到达目的地' : '即将' + dirText(nav.turn) + rd)); S.annStage = 2;
+  }
+}
+
 // ---------------- 位置来源：真实 GPS 与 模拟骑行 ----------------
 let prevFix = null;
 function handleGeoPos(pos){
@@ -571,11 +603,12 @@ function startWatch(){
 async function startLiveNav(){
   if(S.demo){ stopDemoSim(); }
   S.pushing = true;
+  speakZh('导航推送已开启');
   $('btnStart').textContent = '推送中…（再点下方停止可退出）';
   startWatch();
   if($('ckWake').checked) requestWake();
   clearInterval(S.pushTimer);
-  S.pushTimer = setInterval(()=>{ fetchRoads(false); pushNow(false); }, 2000);
+  S.pushTimer = setInterval(()=>{ fetchRoads(false); maybeSpeakTurn(); pushNow(false); }, 2000);
   log($('gpsLog'), '正在请求手机 GPS 定位权限（首次请点浏览器弹出的「允许」）…');
   testBoard();
 }
@@ -585,6 +618,8 @@ function startDemo(){
   stopDemoSim();
   if(S.watchId != null){ navigator.geolocation.clearWatch(S.watchId); S.watchId = null; }
   S.demo = true; S.pushing = true;
+  S.annKey = ''; S.annStage = 0;
+  speakZh('开始模拟骑行演示');
   S.lon = 113.2870; S.lat = 23.1298; S.hasFix = true; S.alt = 14; S.hdg = 270; S.speedKmh = 28;
   S.mpp = 3; $('selMpp').value = '3';
   $('btnStart').textContent = '演示模式运行中…';
@@ -614,7 +649,7 @@ function startDemo(){
     fetchRoads(true);
     clearInterval(S.pushTimer);
     pushNow(false);
-    S.pushTimer = setInterval(()=>{ fetchRoads(false); pushNow(false); }, 2000);
+    S.pushTimer = setInterval(()=>{ fetchRoads(false); maybeSpeakTurn(); pushNow(false); }, 2000);
   })();
 }
 
