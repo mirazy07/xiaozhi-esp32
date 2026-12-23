@@ -3,7 +3,7 @@ name: Build Nav Firmware (3.5B)
 # 上传补丁后自动编译一次；也可在 Actions 页面手动 Run workflow
 on:
   push:
-    branches: [main, master]
+    branches: [nav-3.5b]
     paths:
       - "main/nav_panel.cc"
       - "main/nav_panel.h"
