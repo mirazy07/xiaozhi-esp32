@@ -604,6 +604,8 @@ static void build_layer(lv_timer_t* /*timer*/) {
 
     g_arrow = make_img(badge, NAV_BMP_ARROW_SM[2], 7, 6);
     g_dist_label = make_label(badge, "--", 50, 5, 64, 22, 0xF3F4EF, &font_noto_sans_basic_16_4);
+    lv_label_set_long_mode(g_dist_label, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_letter_space(g_dist_label, 0, 0);
     lv_obj_set_style_text_align(g_dist_label, LV_TEXT_ALIGN_LEFT, 0);
 
     // 迷你字幕行画布 102x20（位于 badge 内 (7,34)，绘制转向短语+中文路名）
@@ -624,12 +626,14 @@ static void build_layer(lv_timer_t* /*timer*/) {
     g_dot = make_rect(g_layer, 252, 44, 8, 8, 0xE6C84F, 4);
     lv_obj_remove_flag(g_dot, LV_OBJ_FLAG_CLICKABLE);
 
-    // 4) 底部左下角细长数据浮层：车速/海拔/温度/到达时间（仅占 26px 高度）
-    lv_obj_t* tp = make_rect(g_layer, 6, 446, 220, 26, 0x0B0E14, 8);
+    // 4) 紧贴左上角迷你卡正下方的微仪表条：118x22，只占 1 行高度（车速/海拔/温度）
+    lv_obj_t* tp = make_rect(g_layer, 6, 72, 126, 22, 0x0B0E14, 6);
     lv_obj_set_style_border_width(tp, 1, 0);
     lv_obj_set_style_border_color(tp, lv_color_hex(0x2E3A4E), 0);
     lv_obj_remove_flag(tp, LV_OBJ_FLAG_CLICKABLE);
-    g_telem_label = make_label(tp, "-- km/h  -- m  --C", 8, 2, 204, 22, 0xE6EEF8, &font_noto_sans_basic_16_4);
+    g_telem_label = make_label(tp, "-- -- --", 5, 0, 118, 22, 0xE6EEF8, &font_noto_sans_basic_16_4);
+    lv_label_set_long_mode(g_telem_label, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_letter_space(g_telem_label, 0, 0);
     lv_obj_set_style_text_align(g_telem_label, LV_TEXT_ALIGN_LEFT, 0);
 
     // 5) 提示卡：仅未收到手机数据时悬浮在地图下方空白处
@@ -722,10 +726,9 @@ static void update_nav_widgets(const NavData& d) {
         char ts[8];
         if (d.has_temp) snprintf(ts, sizeof(ts), "%dC", d.temp);
         else strcpy(ts, "--C");
-        if (d.eta[0]) snprintf(tb, sizeof(tb), "%dkm %dm %s %s", d.speed, d.alt, ts, d.eta);
-        else snprintf(tb, sizeof(tb), "%dkm %dm %s", d.speed, d.alt, ts);
+        snprintf(tb, sizeof(tb), "%dkm %dm %s", d.speed, d.alt, ts);
     } else {
-        strcpy(tb, "-- km/h  -- m  --C");
+        strcpy(tb, "-- -- --");
     }
     if (strcmp(tb, last_telem) != 0) {
         strncpy(last_telem, tb, sizeof(last_telem) - 1);
