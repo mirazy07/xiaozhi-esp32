@@ -1,0 +1,42 @@
+name: Build Nav Firmware (3.5B)
+
+# 上传补丁后自动编译一次；也可在 Actions 页面手动 Run workflow
+on:
+  push:
+    branches: [nav-3.5b]
+    paths:
+      - "main/nav_panel.cc"
+      - "main/nav_panel.h"
+      - "main/nav_wallpaper.c"
+      - "main/CMakeLists.txt"
+      - "main/main.cc"
+      - ".github/workflows/build-nav.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build 3.5B
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py esp32-s3-touch-lcd-3.5b --language zh-CN
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: nav-3.5b-merged
+          path: build/merged-binary.bin
+          if-no-files-found: error
