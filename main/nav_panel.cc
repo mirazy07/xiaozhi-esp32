@@ -160,7 +160,7 @@ static void apply_home_wallpaper(lv_obj_t* scr) {
     if (!scr) return;
     lv_obj_t* container = lv_obj_get_child(scr, 0);
     if (!container) return;
-    if (lv_obj_get_style_bg_image_src(container, 0) != &g_nav_wallpaper_dsc) {
+    if (lv_obj_get_style_bg_image_src(container, LV_PART_MAIN) != &g_nav_wallpaper_dsc) {
         lv_obj_set_style_bg_image_src(container, &g_nav_wallpaper_dsc, 0);
         lv_obj_set_style_bg_image_opa(container, LV_OPA_COVER, 0);
         ESP_LOGI(TAG, "home wallpaper applied");
