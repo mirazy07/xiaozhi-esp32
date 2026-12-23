@@ -115,7 +115,7 @@ static void ble_send_small(uint8_t type, const uint8_t* payload, uint16_t plen) 
 }
 
 static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
-    s_msg_ok++;
+    s_msg_ok = s_msg_ok + 1;
     s_last_rx_ms = now_ms_ble();
 
     if (type == 0x01) {
@@ -217,7 +217,7 @@ static void feed_frame(const uint8_t* data, size_t len) {
     if (len < 12 || data[0] != 0xB7 || data[1] != 1) return;
     uint16_t crc_rx = rd_u16(data + len - 2);
     if (crc16_ccitt(data, len - 2) != crc_rx) {
-        s_crc_err++;
+        s_crc_err = s_crc_err + 1;
         ESP_LOGW(TAG, "CRC mismatch dropped len=%d total_crc_err=%u", (int)len, (unsigned)s_crc_err);
         return;
     }
@@ -261,11 +261,11 @@ static void feed_frame(const uint8_t* data, size_t len) {
 static int gatt_rx_cb(uint16_t conn_handle, uint16_t attr_handle,
                       struct ble_gatt_access_ctxt* ctxt, void* arg) {
     (void)conn_handle; (void)attr_handle; (void)arg;
-    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_INVALID_OPCODE;
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return 0;
     uint8_t data[520];
     uint16_t out_len = 0;
     int rc = ble_hs_mbuf_to_flat(ctxt->om, data, sizeof(data), &out_len);
-    if (rc != 0) return BLE_ATT_ERR_INVALID_VALUE;
+    if (rc != 0) return 0;
     feed_frame(data, out_len);
     return 0;
 }
