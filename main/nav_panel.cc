@@ -1107,17 +1107,19 @@ static const char CORS_HDR[] =
 
 static void process_request(int fd, const char* req) {
     if (strncmp(req, "OPTIONS", 7) == 0) {
-        char r[256];
+        char r[512];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 204 No Content\r\n%sConnection: close\r\n\r\n", CORS_HDR);
+        if (n < 0 || n > (int)sizeof(r)) n = (int)sizeof(r);
         send_all_blocking(fd, r, n);
         return;
     }
 
     if (strncmp(req, "GET /ping", 9) == 0 || strncmp(req, "GET /status", 11) == 0) {
-        char r[256];
+        char r[512];
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
             "{\"ok\":true,\"nav_portrait\":%d}", CORS_HDR, (int)g_portrait_on);
+        if (n < 0 || n > (int)sizeof(r)) n = (int)sizeof(r);
         send_all_blocking(fd, r, n);
         return;
     }
@@ -1159,6 +1161,7 @@ static void process_request(int fd, const char* req) {
     int n = snprintf(r, sizeof(r),
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true}",
         CORS_HDR);
+    if (n < 0 || n > (int)sizeof(r)) n = (int)sizeof(r);
     send_all_blocking(fd, r, n);
 }
 
