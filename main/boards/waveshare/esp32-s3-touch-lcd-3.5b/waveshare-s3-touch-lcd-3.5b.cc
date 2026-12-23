@@ -32,6 +32,8 @@
 
 #define TAG "waveshare_lcd_3_5b"
 
+static esp_lcd_touch_handle_t s_tp_handle = nullptr;
+
 static const axs15231b_lcd_init_cmd_t lcd_init_cmds[] = {
     {0xBB, (uint8_t[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5A, 0xA5}, 8, 0},
     {0xA0, (uint8_t[]){0xC0, 0x10, 0x00, 0x02, 0x00, 0x00, 0x04, 0x3F, 0x20, 0x05, 0x3F, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00}, 17, 0},
@@ -299,6 +301,7 @@ private:
         ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(i2c_bus_, &tp_io_config, &tp_io_handle));
         ESP_LOGI(TAG, "Initialize touch controller");
         ESP_ERROR_CHECK(esp_lcd_touch_new_i2c_axs15231b(tp_io_handle, &tp_cfg, &tp));
+        s_tp_handle = tp;
         const lvgl_port_touch_cfg_t touch_cfg = {
             .disp = lv_display_get_default(), 
             .handle = tp,
@@ -371,3 +374,19 @@ public:
 };
 
 DECLARE_BOARD(CustomBoard);
+
+// 供导航覆盖层读取多点触摸（返回原始触摸坐标，基于屏幕横屏坐标系 0..479 x 0..319）
+int waveshare_3_5b_touch_points(int16_t* xs, int16_t* ys, int max_pts)
+{
+    if (!s_tp_handle || max_pts <= 0) return 0;
+    if (max_pts > 5) max_pts = 5;
+    esp_lcd_touch_point_data_t pts[5];
+    uint8_t cnt = 0;
+    esp_lcd_touch_read_data(s_tp_handle);
+    if (esp_lcd_touch_get_data(s_tp_handle, pts, &cnt, (uint8_t)max_pts) != ESP_OK) return 0;
+    for (int i = 0; i < cnt; i++) {
+        xs[i] = (int16_t)pts[i].x;
+        ys[i] = (int16_t)pts[i].y;
+    }
+    return cnt;
+}

@@ -25,6 +25,12 @@ static uint16_t *trans_act;
 static uint16_t *trans_buf_1;
 static uint16_t *trans_buf_2;
 
+// 导航竖屏模式：LVGL 画布临时切到 320x480，flush 时把每帧像素旋转映射到面板缓冲坐标
+static volatile bool s_nav_portrait_mode = false;
+void custom_lcd_set_nav_portrait(bool on) {
+    s_nav_portrait_mode = on;
+}
+
 bool CustomLcdDisplay::lvgl_port_flush_io_ready_callback(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
 {
     BaseType_t taskAwake = pdFALSE;
@@ -68,6 +74,36 @@ void CustomLcdDisplay::lvgl_port_flush_callback(lv_display_t *drv, const lv_area
         int y_draw_start = 0;
         int y_draw_end = 0;
         int trans_count = 0;
+
+        if (s_nav_portrait_mode) {
+            // LVGL 帧为 320x480（width=320, height=480），映射到面板 col[0..319], row[0..479]：
+            // panel_col = 319 - px, panel_row = 479 - py（把竖屏内容旋正）
+            uint16_t* cur = trans_buf_1;
+            bool first = true;
+            for (int py_hi = height; py_hi > 0; py_hi -= 10) {
+                int py_lo = py_hi - 10;
+                if (py_lo < 0) py_lo = 0;
+                int nb = py_hi - py_lo;
+                int y_start_p = height - py_hi;   // = 479 - (py_hi - 1)
+                cur = (cur == trans_buf_1) ? trans_buf_2 : trans_buf_1;
+                for (int r = 0; r < nb; r++) {
+                    int src_y = py_hi - 1 - r;
+                    uint16_t* dst_row = cur + r * width;
+                    const uint16_t* src_row = from + src_y * width;
+                    for (int c = 0; c < width; c++) {
+                        dst_row[c] = src_row[width - 1 - c];
+                    }
+                }
+                if (first) {
+                    xSemaphoreGive(trans_done_sem);
+                    first = false;
+                }
+                xSemaphoreTake(trans_done_sem, portMAX_DELAY);
+                esp_lcd_panel_draw_bitmap(panel_handle, 0, y_start_p, width, y_start_p + nb, cur);
+            }
+            lv_disp_flush_ready(drv);
+            return;
+        }
 
         trans_act = trans_buf_1;
         lv_display_rotation_t rotate = LV_DISPLAY_ROTATION;

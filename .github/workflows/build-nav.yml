@@ -1,17 +1,7 @@
 name: Build Nav Firmware (3.5B)
 
-# 上传补丁后自动编译一次；也可在 Actions 页面手动 Run workflow
+# 由 cloud_build.py 显式触发（或在 Actions 页面手动 Run workflow），避免 push 与 dispatch 重复跑两次
 on:
-  push:
-    branches: [nav-3.5b]
-    paths:
-      - "main/nav_panel.cc"
-      - "main/nav_panel.h"
-      - "main/nav_wallpaper.c"
-      - "main/CMakeLists.txt"
-      - "main/main.cc"
-      - "scripts/build.py"
-      - ".github/workflows/build-nav.yml"
   workflow_dispatch:
 
 permissions:

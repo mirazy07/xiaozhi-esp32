@@ -43,6 +43,7 @@ set(SOURCES "audio/audio_codec.cc"
             "main.cc"
             "nav_panel.cc"
             "nav_wallpaper.c"
+            "nav_ui_assets.c"
             )
 
 set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols")
