@@ -8,8 +8,8 @@ import java.nio.charset.StandardCharsets;
 /** 与副屏 nav_ble.cc 一一对应的 BLE 二进制显示投影编码（little-endian + CRC16-CCITT-FALSE） */
 public class BleProtocol {
     public static final String SERVICE_UUID_STR = "7e57b000-b50c-4b6a-9c57-40a54e8e1000";
-    public static final String RX_UUID_STR      = "7e57b001-b50c-4b6a-9c57-40a54e8e1000";
-    public static final String TX_UUID_STR      = "7e57b002-b50c-4b6a-9c57-40a54e8e1000";
+    public static final String RX_UUID_STR      = "7e57b001-b50c-4b6a-9c57-40a54e8e1001";
+    public static final String TX_UUID_STR      = "7e57b002-b50c-4b6a-9c57-40a54e8e1002";
     public static final String CCC_UUID_STR     = "00002902-0000-1000-8000-00805f9b34fb";
     public static final String DEV_NAME         = "Nav35B";
 
