@@ -32,7 +32,7 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           source "$IDF_PATH/export.sh"
-          python scripts/build.py esp32-s3-touch-lcd-3.5b --language zh-CN
+          python scripts/build.py waveshare/esp32-s3-touch-lcd-3.5b --language zh-CN
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
