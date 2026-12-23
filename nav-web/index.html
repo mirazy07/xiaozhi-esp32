@@ -1,0 +1,827 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>探路先锋 · 副屏真地图导航</title>
+<style>
+  :root{--bg:#0b0e14;--card:#131a26;--line:#223048;--txt:#eef3fb;--sub:#93a3ba;--blue:#3d9bff;--green:#2ecc71;--red:#e5534b;--gold:#ffd166}
+  *{box-sizing:border-box}
+  body{margin:0;padding:14px 12px 40px;background:var(--bg);color:var(--txt);font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+  h1{font-size:20px;margin:4px 0 2px}
+  .sub{color:var(--sub);font-size:12px;margin-bottom:12px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:10px 0}
+  .card h2{font-size:15px;margin:0 0 10px;color:#9fd0ff;display:flex;align-items:center;justify-content:space-between}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0}
+  input,select{background:#0d1420;color:var(--txt);border:1px solid #31425e;border-radius:9px;padding:10px 10px;font-size:15px;outline:none}
+  input.ip{flex:1;min-width:130px}
+  button,.btn{border:0;border-radius:10px;padding:12px 14px;font-size:15px;font-weight:700;cursor:pointer;color:#fff;background:#24446e;text-decoration:none;display:inline-block;text-align:center}
+  button:active{transform:scale(.97)}
+  .b-green{background:#1b8a4b}.b-red{background:#b3342d}.b-blue{background:#2372d8}.b-gold{background:#8c6d18;color:#fff6d6}.b-grey{background:#28354b}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:700;background:#2a2430;color:var(--gold)}
+  .pill.ok{background:#123d26;color:#5df09a}.pill.bad{background:#3f1a1a;color:#ff9a92}
+  .kv{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
+  .kv div{background:#0d1420;border:1px solid #1e2a3d;border-radius:10px;padding:8px;text-align:center}
+  .kv small{display:block;color:var(--sub);font-size:11px}
+  .kv b{font-size:18px}
+  .log{font-size:12px;color:var(--sub);word-break:break-all;margin-top:8px;white-space:pre-wrap}
+  .tip{font-size:12px;color:#ffca6a;background:#241f12;border:1px solid #5a4518;padding:9px 10px;border-radius:9px;margin-top:8px;line-height:1.55}
+  details{font-size:12px;color:var(--sub);margin-top:8px}
+  details summary{cursor:pointer;color:#9fd0ff;padding:4px 0}
+  code{background:#0b1220;color:#ffd166;padding:2px 5px;border-radius:4px;font-size:12px;user-select:all}
+  canvas{width:100%;border-radius:10px;background:#101722;border:1px solid #263247;display:block}
+  .res-item{display:block;width:100%;text-align:left;background:#0d1624;margin:5px 0;padding:9px 10px;font-weight:400;font-size:13px;border:1px solid #26354d}
+  .chip{font-size:12px;padding:6px 10px;border-radius:999px;background:#1d2c44;color:#a9d3ff;font-weight:400}
+</style>
+</head>
+<body>
+<h1>探路先锋 · 副屏真地图导航</h1>
+<div class="sub">手机定位 + OpenStreetMap 周边道路裁剪 + OSRM 算路 → WiFi 推送给 3.5B 副屏（无需装 App）</div>
+
+<div class="card">
+  <h2>1. 副屏连接 <span id="connPill" class="pill">未连接</span></h2>
+  <div class="row">
+    <input id="boardIp" class="ip" placeholder="副屏 IP，如 192.168.88.181">
+    <button class="b-blue" onclick="testBoard()">测试连接</button>
+  </div>
+  <div class="sub" style="margin:4px 0 0">端口固定 <b>8080</b>，手机须与副屏连同一个 WiFi（SSID 一致）。副屏右上角也会显示它的 IP。</div>
+  <div id="connLog" class="log">尚未测试连接。</div>
+  <details>
+    <summary>【重要】点我查看：Chrome 拦截「不安全内容/本地网络」导致推送失败怎么开？</summary>
+    <div class="tip">
+      本网页是 HTTPS，副屏是局域网 HTTP。若点「测试连接」失败或状态卡在 Failed to fetch，请按下面做一次（永久生效）：<br>
+      ① 复制这个地址到 Chrome 地址栏打开：<code id="chromeUrl">chrome://settings/content/insecureContent</code>
+      <button class="b-grey" style="padding:4px 8px;font-size:12px" onclick="copyChromeUrl()">复制地址</button><br>
+      ② 在「允许显示不安全内容」点「添加」，填入：<code id="originUrl"></code><br>
+      ③ 若 Chrome 弹出「是否允许查找并连接到本地网络上的设备」，点<b>允许</b>。<br>
+      完成后回本页刷新，再点「测试连接」。
+    </div>
+  </details>
+</div>
+
+<div class="card">
+  <h2>2. 定位与推送开关</h2>
+  <div class="grid2">
+    <button id="btnStart" class="b-green" onclick="startLiveNav()">▶ 开启手机 GPS 推送</button>
+    <button class="b-red" onclick="stopPush()">■ 停止推送并退出副屏</button>
+  </div>
+  <button class="b-gold" style="width:100%;margin-top:8px" onclick="startDemo()">室内演示模式：模拟骑行广州中山路（无需 GPS 信号）</button>
+  <div class="row" style="justify-content:space-between">
+    <label style="font-size:13px;color:var(--sub)"><input type="checkbox" id="ckWake" checked style="width:auto" onchange="toggleWake(this.checked)"> 保持手机屏幕常亮</label>
+    <label style="font-size:13px;color:var(--sub)">视野
+      <select id="selMpp" onchange="S.mpp=+this.value" style="padding:5px">
+        <option value="2">近（2米/像素）</option>
+        <option value="3" selected>标准（3米/像素）</option>
+        <option value="5">远（5米/像素）</option>
+      </select>
+    </label>
+  </div>
+  <div class="kv">
+    <div><small>车速 km/h</small><b id="vSpeed">0</b></div>
+    <div><small>海拔 m</small><b id="vAlt">--</b></div>
+    <div><small>温度 °C</small><b id="vTemp">--</b></div>
+    <div><small>航向 °</small><b id="vHdg">0</b></div>
+    <div><small>周边道路数</small><b id="vRoads">0</b></div>
+    <div><small>推送成功/失败</small><b id="vPushCnt" style="font-size:14px">0 / 0</b></div>
+  </div>
+  <div id="gpsLog" class="log">定位未开启。</div>
+</div>
+
+<div class="card">
+  <h2>3. 路线与转向（不选目的地也可只投周边道路）</h2>
+  <div class="row">
+    <input id="qDest" style="flex:1;min-width:150px" placeholder="地名（如 广州塔）或 经度,纬度 / 分享链接">
+    <button class="b-blue" onclick="searchDest()">搜索</button>
+  </div>
+  <div class="row">
+    <button class="chip" onclick="setPreset('广州塔',113.3245,23.1065)">广州塔</button>
+    <button class="chip" onclick="setPreset('北京路',113.2698,23.1290)">北京路</button>
+    <button class="chip" onclick="setPreset('天河体育中心',113.3266,23.1368)">天河体育中心</button>
+    <button class="chip" onclick="setPreset('海珠广场',113.2630,23.1210)">海珠广场</button>
+  </div>
+  <div id="searchRes"></div>
+  <div class="row">
+    <button class="b-blue" id="btnPlan" onclick="planRouteToDest()">规划路线到选中目的地</button>
+    <button class="b-grey" onclick="clearRoute()">清除路线</button>
+  </div>
+  <div id="routeLog" class="log">尚未规划路线。不规划路线时，副屏也会实时画出周围真实街道和车速海拔。</div>
+  <div class="row" style="margin-top:10px">
+    <a class="btn" style="flex:1;background:#2168b5" id="lnkGaode" href="https://uri.amap.com/navigation?callnative=1" target="_blank">高德地图（听语音）</a>
+    <a class="btn" style="flex:1;background:#2852a8" id="lnkBaidu" href="https://api.map.baidu.com/direction?mode=driving&src=nav" target="_blank">百度地图（听语音）</a>
+  </div>
+  <div class="sub" style="margin:4px 0 0">说明：副屏的地图与转向信息由本网页推送；上方按钮用于打开高德/百度 App 辅助听中文语音播报。请保持本网页在前台亮屏（锁屏后浏览器会暂停定位与网络）。</div>
+</div>
+
+<div class="card">
+  <h2>4. 推送画面实时预览（与副屏一致）</h2>
+  <canvas id="cv" width="296" height="154"></canvas>
+  <div id="pushLog" class="log">每 2 秒推送一次：包含周边道路折线、路线 polyline（相对米制坐标）和车速/海拔/温度/转向距离。</div>
+  <div class="row">
+    <button class="b-grey" onclick="fetchRoads(true)">重新拉取周边道路</button>
+    <button class="b-grey" onclick="pushNow(true)">立即推送一次</button>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const S = {
+  ip: localStorage.getItem('nav_board_ip') || '192.168.88.181',
+  online: false, pushing: false, demo: false,
+  lat: 23.1301, lon: 113.2836, hasFix: false,
+  hdg: 0, speedKmh: 0, alt: null, temp: null, acc: null,
+  roadsRaw: [], roadsLat: 0, roadsLon: 0, roadsTime: 0, roadsBusy: false,
+  dest: null, destName: '',
+  routeLL: [], cum: [], totalDist: 0, totalDur: 0, stepsMeta: [], snapIdx: 0,
+  mpp: 3.0,
+  pushTimer: null, simTimer: null, roadTimer: null, tempTime: 0,
+  pushOk: 0, pushFail: 0, pushInFlight: false, lastPayloadBytes: 0,
+  watchId: null, wakeLock: null, demoIdx: 0.0
+};
+$('boardIp').value = S.ip;
+$('originUrl').textContent = location.origin;
+
+// ---------------- 工具函数 ----------------
+function log(el, msg) { el.textContent = msg; }
+function rad(d){ return d*Math.PI/180; }
+function mPerDegLon(lat){ return 111320 * Math.cos(rad(lat)); }
+function toXY(lon, lat, lon0, lat0){ return [ (lon-lon0)*mPerDegLon(lat0), (lat-lat0)*110574 ]; }
+function distM(a, b){ // [lon,lat]
+  const dx = (a[0]-b[0])*mPerDegLon((a[1]+b[1])/2), dy = (a[1]-b[1])*110574;
+  return Math.hypot(dx, dy);
+}
+function bearing(a, b){
+  const y = Math.sin(rad(b[0]-a[0])) * Math.cos(rad(b[1]));
+  const x = Math.cos(rad(a[1]))*Math.sin(rad(b[1])) - Math.sin(rad(a[1]))*Math.cos(rad(b[1]))*Math.cos(rad(b[0]-a[0]));
+  return (Math.atan2(y, x)*180/Math.PI + 360) % 360;
+}
+function fmtTime(ms){ const d=new Date(ms); return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0'); }
+function cleanRoadName(n){
+  if(!n) return '前方道路';
+  let s = String(n).split(';')[0].split(' - ')[0].trim();
+  // 若有中文，去掉紧跟的拼音/英文别名
+  if(/[\u4e00-\u9fa5]/.test(s)){
+    const m = s.match(/^[\u4e00-\u9fa50-9（）()·\-]{1,10}/);
+    if(m) s = m[0];
+  }
+  return s.slice(0, 10) || '前方道路';
+}
+function boardBase(){ return 'http://' + ($('boardIp').value.trim() || S.ip) + ':8080'; }
+
+function copyChromeUrl(){
+  navigator.clipboard && navigator.clipboard.writeText('chrome://settings/content/insecureContent');
+  log($('connLog'), '已复制 chrome://settings/content/insecureContent，请粘贴到 Chrome 地址栏打开。');
+}
+
+// ---------------- 副屏通信 ----------------
+async function fetchWithTimeout(url, opts, timeoutMs){
+  const ctrl = new AbortController();
+  const t = setTimeout(()=>ctrl.abort(), timeoutMs || 8000);
+  try { return await fetch(url, Object.assign({}, opts||{}, {signal: ctrl.signal})); }
+  finally { clearTimeout(t); }
+}
+
+async function testBoard(){
+  S.ip = $('boardIp').value.trim();
+  localStorage.setItem('nav_board_ip', S.ip);
+  const pill = $('connPill');
+  pill.textContent = '连接中…'; pill.className = 'pill';
+  try {
+    const r = await fetchWithTimeout(boardBase() + '/ping', {method:'GET'}, 6000);
+    const j = await r.json();
+    S.online = !!(j && j.ok);
+    pill.textContent = S.online ? '已连接副屏' : '响应异常';
+    pill.className = 'pill ' + (S.online ? 'ok' : 'bad');
+    log($('connLog'), '连接成功！副屏返回: ' + JSON.stringify(j) + '（副屏当前竖屏=' + j.nav_portrait + '）');
+  } catch(e) {
+    S.online = false;
+    pill.textContent = '连接失败'; pill.className = 'pill bad';
+    log($('connLog'), '连接失败：' + (e && e.message ? e.message : e) +
+      '\n排查：① 手机与副屏是否同一 WiFi；② 副屏 IP 是否正确；③ 若浏览器提示 Failed to fetch，展开上方【重要】开启「不安全内容」。');
+  }
+}
+
+async function pushNow(manualClick){
+  if(!S.pushing && !manualClick) return;
+  if(S.pushInFlight) return;
+  if(!S.hasFix) return;
+  S.pushInFlight = true;
+  try {
+    const payload = buildPayload();
+    const body = JSON.stringify(payload);
+    S.lastPayloadBytes = body.length;
+    const r = await fetchWithTimeout(boardBase() + '/', {
+      method: 'POST',
+      headers: {'Content-Type': 'text/plain;charset=UTF-8'},
+      body: body
+    }, 7000);
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    S.pushOk++;
+    S.online = true;
+    $('connPill').textContent = '推送中 · 已连接'; $('connPill').className = 'pill ok';
+  } catch(e) {
+    S.pushFail++;
+    S.online = false;
+    $('connPill').textContent = '推送失败'; $('connPill').className = 'pill bad';
+    if(manualClick || S.pushFail <= 3 || S.pushFail % 10 === 0){
+      log($('pushLog'), '推送失败(' + S.pushFail + ')：' + (e && e.message ? e.message : e) + ' — 检查副屏 IP、同一 WiFi、Chrome「不安全内容」权限。');
+    }
+  } finally {
+    S.pushInFlight = false;
+    $('vPushCnt').textContent = S.pushOk + ' / ' + S.pushFail;
+    if(S.pushOk % 2 === 1 || manualClick){
+      log($('pushLog'), '最近推送：' + new Date().toLocaleTimeString() + '，包大小 ' + (S.lastPayloadBytes/1024).toFixed(1) +
+        ' KB，道路 ' + payloadRoadCountCache + ' 条，路线点 ' + (S.routeLL.length? '有':'无') + '。累计成功 ' + S.pushOk + ' 次，失败 ' + S.pushFail + ' 次。');
+    }
+  }
+}
+let payloadRoadCountCache = 0;
+
+async function stopPush(){
+  S.pushing = false;
+  clearInterval(S.pushTimer); S.pushTimer = null;
+  stopDemoSim();
+  try {
+    await fetchWithTimeout(boardBase() + '/', {
+      method: 'POST', headers: {'Content-Type': 'text/plain;charset=UTF-8'}, body: '{"stop":true}'
+    }, 4000);
+  } catch(e){}
+  $('btnStart').textContent = '▶ 开启手机 GPS 推送';
+  $('connPill').textContent = S.online ? '已停止推送' : '已离线';
+  log($('pushLog'), '已停止推送并通知副屏退回横屏照片主页（若指令未送达，副屏也会在 25 秒内自动退出导航）。');
+}
+
+// ---------------- 周边真实道路（Overpass bbox + OSRM 路网推导双通道） ----------------
+const OVERPASS_URLS = [
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+  'https://z.overpass-api.de/api/interpreter',
+  'https://overpass-api.de/api/interpreter',
+  'https://lz4.overpass-api.de/api/interpreter'
+];
+function clsOfHighway(h){
+  if(/^(motorway|trunk|primary)/.test(h)) return 4;
+  if(/^(secondary|tertiary)/.test(h)) return 3;
+  if(/^(residential|unclassified|living_street|service|pedestrian)/.test(h)) return 2;
+  return 1;
+}
+// OSRM 推导周边真实路网：向周围 12 个方向发短算路请求，利用返回的真实道路折线拼出周边路网
+async function fetchOsrmFan(lat, lon){
+  const probes = [];
+  const rings = [[420, [0,45,90,135,180,225,270,315]], [680, [30,120,210,300]]];
+  for(const [r, degs] of rings){
+    for(const deg of degs){
+      const radD = rad(deg);
+      const dLat = (r * Math.cos(radD)) / 110574;
+      const dLon = (r * Math.sin(radD)) / mPerDegLon(lat);
+      probes.push([lon + dLon, lat + dLat]);
+    }
+  }
+  const out = [];
+  const seen = new Set();
+  for(let base=0; base<probes.length; base+=4){
+    const batch = probes.slice(base, base+4);
+    const results = await Promise.allSettled(batch.map(p => {
+      const u = 'https://router.project-osrm.org/route/v1/driving/' + lon.toFixed(6) + ',' + lat.toFixed(6) +
+        ';' + p[0].toFixed(6) + ',' + p[1].toFixed(6) + '?overview=full&geometries=geojson';
+      return fetchWithTimeout(u, {method:'GET'}, 9000).then(r => r.ok ? r.json() : null);
+    }));
+    for(const res of results){
+      if(res.status !== 'fulfilled' || !res.value || res.value.code !== 'Ok') continue;
+      for(const rt of (res.value.routes || []).slice(0, 1)){
+        const cs = rt.geometry && rt.geometry.coordinates;
+        if(!cs || cs.length < 2) continue;
+        const a = cs[0], b = cs[cs.length-1];
+        const key = Math.round(a[0]*2000) + ':' + Math.round(a[1]*2000) + '>' + Math.round(b[0]*2000) + ':' + Math.round(b[1]*2000) + ':' + Math.round(rt.distance/50);
+        if(seen.has(key)) continue;
+        seen.add(key);
+        out.push({name:'', cls:3, pts:cs.map(c => [c[0], c[1]])});
+      }
+    }
+  }
+  return out;
+}
+
+async function fetchRoads(force){
+  if(!S.hasFix) return;
+  if(S.roadsBusy) return;
+  const moved = Math.hypot((S.lon-S.roadsLon)*mPerDegLon(S.lat), (S.lat-S.roadsLat)*110574);
+  if(!force && S.roadsTime && moved < 160) return;
+  if(!force && S.roadsTime && (Date.now()-S.roadsTime) < 12000 && moved < 260) return;
+  S.roadsBusy = true;
+  const cLat = S.lat, cLon = S.lon;
+  // 通道 1：Overpass bbox（走空间索引，轻量快）拉完整 OSM 道路矢量
+  const dLat = 0.007, dLon = 0.0075;
+  const bbox = (cLat-dLat).toFixed(5) + ',' + (cLon-dLon).toFixed(5) + ',' + (cLat+dLat).toFixed(5) + ',' + (cLon+dLon).toFixed(5);
+  const q = '[out:json][timeout:8];way["highway"](' + bbox + ');out geom;';
+  const body = 'data=' + encodeURIComponent(q);
+  let ovpOk = false, lastErr = '';
+  for(const u of OVERPASS_URLS){
+    try {
+      const r = await fetchWithTimeout(u, {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body}, 9500);
+      if(!r.ok){ lastErr = u.split('/')[2] + ' HTTP ' + r.status; continue; }
+      const txt = await r.text();
+      if(txt.trim()[0] !== '{'){ lastErr = u.split('/')[2] + ' 繁忙'; continue; }
+      const j = JSON.parse(txt);
+      if(j.remark && /runtime error/i.test(j.remark)){ lastErr = u.split('/')[2] + ' 后端错误'; continue; }
+      const list = [];
+      for(const el of (j.elements || [])){
+        if(el.type !== 'way' || !Array.isArray(el.geometry) || el.geometry.length < 2) continue;
+        const hw = (el.tags && el.tags.highway) || 'residential';
+        list.push({ cls: clsOfHighway(hw), name: (el.tags && el.tags.name) || '', pts: el.geometry.map(g => [g.lon, g.lat]) });
+      }
+      if(list.length >= 3){
+        S.roadsRaw = list;
+        ovpOk = true;
+        break;
+      }
+      lastErr = u.split('/')[2] + ' 返回道路过少(' + list.length + ')';
+    } catch(e){ lastErr = u.split('/')[2] + ' ' + (e && e.message ? e.message : e); }
+  }
+  // 通道 2：若 Overpass 没拿到足够道路，用 OSRM 12 方向真实路线推导周边街道（国内直连极稳）
+  if(!ovpOk || S.roadsRaw.length < 15){
+    try {
+      const fan = await fetchOsrmFan(cLat, cLon);
+      if(fan.length >= 4){
+        S.osrmStreets = fan;
+        if(!ovpOk) S.roadsRaw = [];
+        log($('pushLog'), '周边道路已更新：OSRM 真实路网推导 ' + fan.length + ' 条路径' + (ovpOk ? ' + OSM 完整路网 ' + S.roadsRaw.length + ' 条' : '（Overpass 暂不可达，已自动切换 OSRM 路网通道）') + '。');
+      } else if(!ovpOk && S.osrmStreets && S.osrmStreets.length){
+        log($('pushLog'), '沿用上一次周边路网缓存。');
+      }
+    } catch(e){}
+  }
+  if(ovpOk){
+    log($('pushLog'), '已从 OpenStreetMap 拉取周边 ' + S.roadsRaw.length + ' 条真实道路（中心移动 ' + Math.round(moved) + ' 米）。');
+  }
+  S.roadsLat = cLat; S.roadsLon = cLon; S.roadsTime = Date.now();
+  S.roadsBusy = false;
+}
+
+// 合并 Overpass 完整道路 + OSRM 推导路网（去重保序）
+function mergedRoadPool(){
+  const pool = (S.roadsRaw || []).map(r => ({cls:r.cls, name:r.name, pts:r.pts, w:1})).concat(
+    (S.osrmStreets || []).map(r => ({cls:r.cls, name:r.name, pts:r.pts, w:0}))
+  );
+  return pool;
+}
+
+function nearestRoadName(){
+  let best = '', bestD = 1e9;
+  for(const w of (S.roadsRaw || [])){
+    if(!w.name) continue;
+    for(const p of w.pts){
+      const d = distM(p, [S.lon, S.lat]);
+      if(d < bestD){ bestD = d; best = w.name; }
+    }
+  }
+  return bestD < 120 ? cleanRoadName(best) : '';
+}
+
+function buildRoadLines(){
+  const out = [];
+  const maxR = 950;
+  const pool = mergedRoadPool();
+  // Overpass 完整道路权重优先；若 Overpass 道路很多则只挑等级高且近的
+  for(const w of pool){
+    // 裁剪到骑手周边 maxR 内，并找出离骑手最近的点下标
+    const local = [];
+    let bestI = 0, bestD = 1e9;
+    for(let i=0;i<w.pts.length;i++){
+      const p = w.pts[i];
+      const dx = (p[0]-S.lon)*mPerDegLon(S.lat), dy = (p[1]-S.lat)*110574;
+      if(Math.abs(dx) > maxR*1.3 || Math.abs(dy) > maxR*1.3) { local.push(null); continue; }
+      const d2 = dx*dx + dy*dy;
+      if(d2 < bestD){ bestD = d2; bestI = i; }
+      local.push([Math.round(dx), Math.round(dy)]);
+    }
+    if(bestD > maxR*maxR*1.6) continue;
+    // 以最近点为中心截取窗口，最多 44 个点（副屏上限 56）
+    const half = 22;
+    let s = Math.max(0, bestI - half), e = Math.min(w.pts.length, s + 44);
+    s = Math.max(0, e - 44);
+    let arr = local.slice(s, e).filter(p => p !== null);
+    if(arr.length < 2) continue;
+    // 去掉相邻重复点
+    const clean = [arr[0]];
+    for(let k=1;k<arr.length;k++){
+      if(arr[k][0]!==clean[clean.length-1][0] || arr[k][1]!==clean[clean.length-1][1]) clean.push(arr[k]);
+    }
+    if(clean.length < 2) continue;
+    out.push({c: w.cls, p: clean, d: Math.sqrt(bestD), w: w.w});
+  }
+  // 先优先 Overpass 完整路网（w=1），同来源再按等级与距离排序；若 Overpass 为空则 OSRM 路网自然顶上
+  const hasOvp = S.roadsRaw && S.roadsRaw.length >= 10;
+  out.sort((a,b) => hasOvp ? ((b.w - a.w) || (b.c - a.c) || (a.d - b.d)) : ((b.w - a.w) || (b.c - a.c) || (a.d - b.d)));
+  const keep = out.slice(0, 48).map(o => ({c:o.c, p:o.p}));
+  payloadRoadCountCache = keep.length;
+  return keep;
+}
+
+// ---------------- 路线规划（OSRM） ----------------
+async function planRouteFromTo(lon1, lat1, lon2, lat2, label){
+  log($('routeLog'), '正在通过 OSRM 规划路线…');
+  const url = 'https://router.project-osrm.org/route/v1/driving/' + lon1.toFixed(6) + ',' + lat1.toFixed(6) +
+    ';' + lon2.toFixed(6) + ',' + lat2.toFixed(6) + '?overview=full&geometries=geojson&steps=true';
+  const r = await fetchWithTimeout(url, {method:'GET'}, 18000);
+  if(!r.ok) throw new Error('OSRM HTTP ' + r.status);
+  const j = await r.json();
+  if(j.code !== 'Ok' || !j.routes || !j.routes.length) throw new Error('未找到可达路线：' + j.code);
+  const rt = j.routes[0];
+  S.routeLL = rt.geometry.coordinates.map(c => [c[0], c[1]]);
+  S.totalDist = rt.distance; S.totalDur = rt.duration; S.snapIdx = 0;
+  // 累计里程
+  S.cum = [0];
+  for(let i=1;i<S.routeLL.length;i++) S.cum.push(S.cum[i-1] + distM(S.routeLL[i-1], S.routeLL[i]));
+  // 提取转向步骤：把每个 maneuver.location 映射到 routeLL 最近顶点索引
+  S.stepsMeta = [];
+  let searchFrom = 0;
+  const legSteps = (rt.legs && rt.legs[0] && rt.legs[0].steps) || [];
+  for(const st of legSteps){
+    if(!st.maneuver || !st.maneuver.location) continue;
+    const ml = st.maneuver.location;
+    let bestI = searchFrom, bestD = 1e18;
+    for(let i=searchFrom; i<S.routeLL.length; i++){
+      const d = distM(S.routeLL[i], ml);
+      if(d < bestD){ bestD = d; bestI = i; }
+      if(S.cum[i] - S.cum[searchFrom] > st.distance + 400) break;
+    }
+    searchFrom = bestI;
+    const tp = st.maneuver.type || '', md = st.maneuver.modifier || '';
+    let turn = 'straight';
+    const ms = tp + ' ' + md;
+    if(/uturn/.test(ms)) turn = 'uturn';
+    else if(tp === 'arrive') turn = 'arrive';
+    else if(/right/.test(md)) turn = 'right';
+    else if(/left/.test(md)) turn = 'left';
+    else if(/roundabout/.test(tp)) turn = 'right';
+    S.stepsMeta.push({turn:turn, at:S.cum[bestI], name:cleanRoadName(st.name || ''), rawType:tp});
+  }
+  // 终点兜底
+  if(!S.stepsMeta.length || S.stepsMeta[S.stepsMeta.length-1].turn !== 'arrive'){
+    S.stepsMeta.push({turn:'arrive', at:S.totalDist, name:'目的地', rawType:'arrive'});
+  }
+  updateRouteLinks();
+  log($('routeLog'), (label || '路线已规划') + '：全长 ' + (S.totalDist/1000).toFixed(2) + ' km，预计 ' + Math.round(S.totalDur/60) +
+    ' 分钟，共 ' + S.stepsMeta.length + ' 个转向步骤。');
+}
+
+function updateProgress(){
+  if(S.routeLL.length < 2) return {progressM: 0, snapLon: S.lon, snapLat: S.lat};
+  const p = [S.lon, S.lat];
+  let bestI = S.snapIdx, bestD = 1e18;
+  const lo = Math.max(0, S.snapIdx - 12), hi = Math.min(S.routeLL.length - 2, S.snapIdx + 120);
+  for(let i=lo; i<=hi; i++){
+    const d = distM(p, S.routeLL[i]);
+    if(d < bestD){ bestD = d; bestI = i; }
+  }
+  S.snapIdx = bestI;
+  const progressM = S.cum[bestI] || 0;
+  return {progressM: progressM, snapLon: S.routeLL[bestI][0], snapLat: S.routeLL[bestI][1]};
+}
+
+function buildRoutePoints(){
+  if(S.routeLL.length < 2) return [];
+  const pr = updateProgress();
+  let pts = [[Math.round((S.lon - S.lon)*mPerDegLon(S.lat)), Math.round((S.lat - S.lat)*110574)]]; // [0,0] 起点
+  // 从最近点索引往后取，近处密远处疏
+  for(let i = Math.max(0, S.snapIdx + 1); i < S.routeLL.length; i++){
+    const seg = S.cum[i] - pr.progressM;
+    const stepKeep = seg < 250 ? 1 : seg < 700 ? 2 : 4;
+    if((i - S.snapIdx) % stepKeep !== 0 && i < S.routeLL.length - 1) continue;
+    const c = S.routeLL[i];
+    const dx = Math.round((c[0] - S.lon)*mPerDegLon(S.lat)), dy = Math.round((c[1] - S.lat)*110574);
+    if(Math.abs(dx) > 1800 || Math.abs(dy) > 1800) continue;
+    const last = pts[pts.length-1];
+    if(last[0] !== dx || last[1] !== dy) pts.push([dx, dy]);
+    if(pts.length >= 230) break;
+  }
+  return pts;
+}
+
+function buildNavFields(){
+  let turn = 'straight', dist = 0, road = '', eta = '';
+  const pr = updateProgress();
+  if(S.routeLL.length >= 2){
+    let next = null;
+    for(const st of S.stepsMeta){
+      const rem = st.at - pr.progressM;
+      if(st.rawType === 'depart') continue;
+      if(st.turn === 'arrive'){ next = {st:st, rem:Math.max(0, S.totalDist - pr.progressM)}; break; }
+      if(rem > 12){ next = {st:st, rem:rem}; break; }
+    }
+    const remainTotal = Math.max(0, S.totalDist - pr.progressM);
+    const vMs = Math.max(3, S.speedKmh / 3.6, S.totalDist / Math.max(30, S.totalDur) * 0.7);
+    eta = fmtTime(Date.now() + remainTotal / vMs * 1000);
+    if(next){
+      turn = next.st.turn;
+      dist = Math.max(0, Math.round(next.rem));
+      road = next.st.name || nearestRoadName() || (turn === 'arrive' ? '目的地' : '前方道路');
+    }
+  } else {
+    dist = 0; turn = 'straight'; road = nearestRoadName() || '周边道路';
+  }
+  return {turn: turn, dist: dist, road: road, eta: eta};
+}
+
+function buildPayload(){
+  const nav = buildNavFields();
+  const route = buildRoutePoints();
+  const roads = buildRoadLines();
+  const obj = {
+    turn: nav.turn, dist: nav.dist, road: nav.road, eta: nav.eta,
+    alt: S.alt != null ? Math.round(S.alt) : 0,
+    speed: Math.max(0, Math.round(S.speedKmh)),
+    hdg: Math.round(S.hdg) % 360,
+    mpp: S.mpp,
+    route: route,
+    roads: roads,
+    manual: false
+  };
+  if(S.temp != null) obj.temp = Math.round(S.temp);
+  return obj;
+}
+
+// ---------------- 位置来源：真实 GPS 与 模拟骑行 ----------------
+let prevFix = null;
+function handleGeoPos(pos){
+  if(S.demo) return; // 演示模式忽略真实 GPS
+  const c = pos.coords;
+  S.lat = c.latitude; S.lon = c.longitude; S.hasFix = true;
+  S.acc = c.accuracy;
+  if(c.altitude != null) S.alt = c.altitude;
+  if(c.speed != null && !isNaN(c.speed)) S.speedKmh = Math.max(0, c.speed * 3.6);
+  if(c.heading != null && !isNaN(c.heading) && S.speedKmh > 2){
+    S.hdg = c.heading;
+  } else if(prevFix){
+    const dm = distM([prevFix.lon, prevFix.lat], [S.lon, S.lat]);
+    if(dm > 4){ S.hdg = bearing([prevFix.lon, prevFix.lat], [S.lon, S.lat]); S.speedKmh = Math.max(S.speedKmh, dm / 2 * 3.6 * 0.5); }
+  }
+  prevFix = {lon: S.lon, lat: S.lat};
+  refreshDash();
+}
+
+function startWatch(){
+  if(!('geolocation' in navigator)){ log($('gpsLog'), '当前浏览器不支持定位。'); return; }
+  if(S.watchId != null){ navigator.geolocation.clearWatch(S.watchId); S.watchId = null; }
+  S.watchId = navigator.geolocation.watchPosition(handleGeoPos, (err)=>{
+    log($('gpsLog'), 'GPS 定位错误：' + err.message + '（室内无 GPS 信号可点「室内演示模式」先体验真地图）');
+  }, {enableHighAccuracy: true, maximumAge: 1500, timeout: 15000});
+}
+
+async function startLiveNav(){
+  if(S.demo){ stopDemoSim(); }
+  S.pushing = true;
+  $('btnStart').textContent = '推送中…（再点下方停止可退出）';
+  startWatch();
+  if($('ckWake').checked) requestWake();
+  clearInterval(S.pushTimer);
+  S.pushTimer = setInterval(()=>{ fetchRoads(false); pushNow(false); }, 2000);
+  log($('gpsLog'), '正在请求手机 GPS 定位权限（首次请点浏览器弹出的「允许」）…');
+  testBoard();
+}
+
+function startDemo(){
+  // 广州东山口 → 海珠广场，真实街道密集、中文路名齐全
+  stopDemoSim();
+  if(S.watchId != null){ navigator.geolocation.clearWatch(S.watchId); S.watchId = null; }
+  S.demo = true; S.pushing = true;
+  S.lon = 113.2870; S.lat = 23.1298; S.hasFix = true; S.alt = 14; S.hdg = 270; S.speedKmh = 28;
+  S.mpp = 3; $('selMpp').value = '3';
+  $('btnStart').textContent = '演示模式运行中…';
+  requestWake();
+  log($('gpsLog'), '室内演示模式：起点广州东山口，正拉取真实 OSM 道路并自动模拟骑行…');
+  testBoard();
+  (async ()=>{
+    await fetchRoads(true);
+    try {
+      await planRouteFromTo(113.2870, 23.1298, 113.2630, 23.1210, '广州中山一路演示路线');
+    } catch(e) {
+      // OSRM 不可达时，用周边道路拼一条模拟轨迹
+      log($('routeLog'), 'OSRM 暂不可达，使用周边道路拼接演示路线：' + e.message);
+      const p = [];
+      for(const w of S.roadsRaw.slice(0, 8)) for(const pt of w.pts) p.push(pt);
+      S.routeLL = p.length >= 2 ? p : [[113.2870,23.1298],[113.2800,23.1298],[113.2720,23.1250],[113.2630,23.1210]];
+      S.cum = [0];
+      for(let i=1;i<S.routeLL.length;i++) S.cum.push(S.cum[i-1]+distM(S.routeLL[i-1], S.routeLL[i]));
+      S.totalDist = S.cum[S.cum.length-1]; S.totalDur = S.totalDist / 8;
+      S.stepsMeta = [{turn:'right', at:S.totalDist*0.33, name:cleanRoadName('中山一路')},
+                     {turn:'left', at:S.totalDist*0.66, name:cleanRoadName('起义路')},
+                     {turn:'arrive', at:S.totalDist, name:'目的地', rawType:'arrive'}];
+      S.snapIdx = 0;
+    }
+    S.demoIdx = 0;
+    startDemoSim();
+    fetchRoads(true);
+    clearInterval(S.pushTimer);
+    pushNow(false);
+    S.pushTimer = setInterval(()=>{ fetchRoads(false); pushNow(false); }, 2000);
+  })();
+}
+
+let lastSimT = 0;
+function startDemoSim(){
+  clearInterval(S.simTimer);
+  lastSimT = Date.now();
+  S.simTimer = setInterval(()=>{
+    const now = Date.now(), dt = Math.min(1.0, (now - lastSimT)/1000); lastSimT = now;
+    if(S.routeLL.length < 2) return;
+    const speedMs = 7.8; // 约 28 km/h
+    let target = S.cum[Math.min(S.snapIdx+1, S.cum.length-1)] + speedMs * dt * 0.5;
+    // 用沿累计里程推进的位置插值
+    let curM = (S.demoProg != null ? S.demoProg : 0) + speedMs * dt;
+    if(curM >= S.totalDist - 5){ S.demoProg = 0; S.snapIdx = 0; return; }
+    S.demoProg = curM;
+    let i = 0;
+    while(i < S.cum.length-2 && S.cum[i+1] < curM) i++;
+    const segLen = Math.max(1e-6, S.cum[i+1] - S.cum[i]);
+    const t = (curM - S.cum[i]) / segLen;
+    const a = S.routeLL[i], b = S.routeLL[i+1];
+    S.lon = a[0] + (b[0]-a[0])*t;
+    S.lat = a[1] + (b[1]-a[1])*t;
+    S.hdg = bearing(a, b);
+    S.speedKmh = 28 + Math.sin(now/1700)*3;
+    S.alt = 12 + Math.sin(curM/300)*3;
+    refreshDash();
+  }, 500);
+  S.roadTimer = S.roadTimer || setInterval(()=>{ fetchRoads(false); }, 15000);
+}
+function stopDemoSim(){
+  clearInterval(S.simTimer); S.simTimer = null;
+  clearInterval(S.roadTimer); S.roadTimer = null;
+  S.demo = false; S.demoProg = 0; S.demoIdx = 0;
+}
+
+function refreshDash(){
+  $('vSpeed').textContent = Math.round(S.speedKmh);
+  $('vAlt').textContent = S.alt != null ? Math.round(S.alt) : '--';
+  $('vTemp').textContent = S.temp != null ? Math.round(S.temp) : '--';
+  $('vHdg').textContent = Math.round(S.hdg);
+  $('vRoads').textContent = S.roadsRaw.length;
+  if(S.hasFix){
+    log($('gpsLog'), (S.demo ? '【模拟位置】' : '【手机 GPS】') + ' ' + S.lat.toFixed(5) + ', ' + S.lon.toFixed(5) +
+      (S.acc ? ' (精度 ±' + Math.round(S.acc) + 'm)' : '') + '  航向 ' + Math.round(S.hdg) + '°');
+  }
+}
+setInterval(refreshDash, 1000);
+
+async function fetchTemp(){
+  if(!S.hasFix) return;
+  if(Date.now() - S.tempTime < 10*60*1000 && S.temp != null) return;
+  try {
+    const r = await fetchWithTimeout('https://api.open-meteo.com/v1/forecast?latitude=' + S.lat.toFixed(3) +
+      '&longitude=' + S.lon.toFixed(3) + '&current=temperature_2m', {method:'GET'}, 9000);
+    const j = await r.json();
+    if(j.current && typeof j.current.temperature_2m === 'number'){ S.temp = j.current.temperature_2m; S.tempTime = Date.now(); }
+  } catch(e){}
+}
+setInterval(fetchTemp, 60000);
+setTimeout(fetchTemp, 3000); // 首次快速拉一次
+
+// ---------------- 目的地搜索（Photon + Nominatim 兜底） ----------------
+function extractCoordFromText(s){
+  // 匹配 “经度,纬度” 或链接里的 position=lon,lat / to=lon,lat
+  const m = s.match(/(1\d{2}\.\d{3,7})[,%2C\s，]+(\d{2}\.\d{3,7})/i) || s.match(/([12]\d{2}\.\d{3,7})[,%2C\s，]+([1-5]\d\.\d{3,7})/);
+  if(m){ return {lon: +m[1], lat: +m[2]}; }
+  const m2 = s.match(/(\d{2,3}\.\d{3,7})\s*[,，]\s*(\d{2}\.\d{3,7})/);
+  if(m2) return {lon:+m2[1], lat:+m2[2]};
+  return null;
+}
+async function searchDest(){
+  const q = $('qDest').value.trim();
+  if(!q) return;
+  const coord = extractCoordFromText(q);
+  if(coord){
+    S.dest = {lon: coord.lon, lat: coord.lat}; S.destName = q.slice(0,12);
+    $('searchRes').innerHTML = '';
+    log($('routeLog'), '已识别坐标：' + coord.lon.toFixed(5) + ', ' + coord.lat.toFixed(5) + '，正在规划路线…');
+    await planRouteToDest();
+    return;
+  }
+  log($('routeLog'), '正在搜索「' + q + '」…');
+  const box = $('searchRes'); box.innerHTML = '';
+  let items = [];
+  try {
+    const r = await fetchWithTimeout('https://photon.komoot.io/api/?q=' + encodeURIComponent(q) + '&limit=5', {method:'GET'}, 10000);
+    const j = await r.json();
+    for(const f of (j.features || [])){
+      const p = f.properties || {}, c = f.geometry.coordinates;
+      const nm = [p.name, p.city, p.district].filter(Boolean).join(' ');
+      items.push({name: nm || q, lon: c[0], lat: c[1]});
+    }
+  } catch(e){}
+  if(!items.length){
+    try {
+      const r = await fetchWithTimeout('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&accept-language=zh-CN&q=' + encodeURIComponent(q), {method:'GET'}, 10000);
+      const j = await r.json();
+      for(const it of j){ items.push({name: it.display_name.slice(0,40), lon: +it.lon, lat: +it.lat}); }
+    } catch(e){}
+  }
+  if(!items.length){ log($('routeLog'), '未搜到该地名（公共搜索接口偶发不可达）。可直接粘贴“经度,纬度”或高德分享链接。'); return; }
+  for(const it of items){
+    const b = document.createElement('button');
+    b.className = 'res-item'; b.textContent = '📍 ' + it.name;
+    b.onclick = ()=>{ setPreset(it.name, it.lon, it.lat); box.innerHTML=''; };
+    box.appendChild(b);
+  }
+  log($('routeLog'), '找到 ' + items.length + ' 个结果，点选一个作为目的地。');
+}
+async function setPreset(name, lon, lat){
+  S.dest = {lon: lon, lat: lat}; S.destName = name;
+  if(!S.hasFix){
+    // 未定位时把起点也放在目的地附近，方便直接演示规划
+    S.lon = lon - 0.018; S.lat = lat - 0.008; S.hasFix = true;
+    log($('gpsLog'), '未开启 GPS，已把演示起点放在目的地附近（可开「模拟骑行」或手机 GPS 推送）。');
+  }
+  updateRouteLinks();
+  await planRouteToDest();
+}
+async function planRouteToDest(){
+  if(!S.dest){ log($('routeLog'), '请先输入并搜索目的地，或点击上方的目的地快捷按钮。'); return; }
+  try {
+    await planRouteFromTo(S.lon, S.lat, S.dest.lon, S.dest.lat, '目的地「' + S.destName + '」');
+    if(S.demo) S.demoProg = 0;
+  } catch(e){ log($('routeLog'), '规划失败：' + (e.message || e)); }
+}
+function clearRoute(){
+  S.routeLL = []; S.cum = []; S.stepsMeta = []; S.snapIdx = 0; S.dest = null;
+  log($('routeLog'), '已清除规划路线，副屏将继续显示周边真实道路与仪表数据。');
+}
+function updateRouteLinks(){
+  if(S.dest){
+    $('lnkGaode').href = 'https://uri.amap.com/navigation?to=' + S.dest.lon.toFixed(6) + ',' + S.dest.lat.toFixed(6) +
+      ',' + encodeURIComponent(S.destName) + '&mode=car&policy=1&src=nav&callnative=1';
+    $('lnkBaidu').href = 'https://api.map.baidu.com/direction?destination=' + S.dest.lat.toFixed(6) + ',' + S.dest.lon.toFixed(6) +
+      '&mode=driving&src=nav' + (S.destName ? '&destination_name=' + encodeURIComponent(S.destName) : '');
+  } else {
+    $('lnkGaode').href = 'https://uri.amap.com/navigation?callnative=1';
+    $('lnkBaidu').href = 'https://api.map.baidu.com/direction?mode=driving&src=nav';
+  }
+}
+
+// ---------------- 屏幕常亮 ----------------
+async function requestWake(){
+  if(!('wakeLock' in navigator)) return;
+  try { S.wakeLock = await navigator.wakeLock.request('screen'); } catch(e){}
+}
+function toggleWake(on){ if(on) requestWake(); else if(S.wakeLock){ S.wakeLock.release(); S.wakeLock = null; } }
+document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible' && $('ckWake').checked && S.pushing) requestWake(); });
+
+// ---------------- 手机本地预览（与副屏同款车头朝上投影） ----------------
+const cv = $('cv'), ctx = cv.getContext('2d');
+function drawPreview(){
+  const W = 296, H = 154;
+  ctx.fillStyle = '#101722'; ctx.fillRect(0, 0, W, H);
+  if(!S.hasFix){
+    ctx.fillStyle = '#7f8ea3'; ctx.font = '14px sans-serif'; ctx.textAlign='center';
+    ctx.fillText('开启 GPS 推送或演示模式后显示真实道路', W/2, H/2); return;
+  }
+  const radH = rad(S.hdg), ch = Math.cos(radH), sh = Math.sin(radH);
+  const ppm = (1/S.mpp);
+  const ox = W/2, oy = H*0.72;
+  const px = (dx, dy) => ox + (dx*ch - dy*sh)*ppm;
+  const py = (dx, dy) => oy - (dx*sh + dy*ch)*ppm;
+
+  // 道路
+  for(const r of buildRoadLines()){
+    ctx.beginPath();
+    ctx.lineWidth = r.c >= 4 ? 5 : r.c === 3 ? 4 : r.c === 2 ? 3 : 2;
+    ctx.strokeStyle = r.c >= 4 ? '#5b6e8c' : r.c === 3 ? '#4b5d7a' : '#384863';
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    for(let j=0;j<r.p.length;j++){
+      const X = px(r.p[j][0], r.p[j][1]), Y = py(r.p[j][0], r.p[j][1]);
+      if(j===0) ctx.moveTo(X,Y); else ctx.lineTo(X,Y);
+    }
+    ctx.stroke();
+  }
+  // 路线（白线 + 深底描边）
+  const rp = buildRoutePoints();
+  if(rp.length >= 2){
+    for(let pass=0; pass<2; pass++){
+      ctx.beginPath();
+      ctx.lineWidth = pass===0 ? 10 : 6;
+      ctx.strokeStyle = pass===0 ? '#0b0e14' : '#f5f7fa';
+      ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      for(let j=0;j<rp.length;j++){
+        const X = px(rp[j][0], rp[j][1]), Y = py(rp[j][0], rp[j][1]);
+        if(j===0) ctx.moveTo(X,Y); else ctx.lineTo(X,Y);
+      }
+      ctx.stroke();
+    }
+  }
+  // 骑手箭头
+  ctx.fillStyle = '#4da3ff';
+  ctx.beginPath(); ctx.moveTo(ox, oy-10); ctx.lineTo(ox-8, oy+8); ctx.lineTo(ox+8, oy+8); ctx.closePath(); ctx.fill();
+  // 北针与比例尺
+  ctx.save(); ctx.translate(W-22, 22); ctx.rotate(-radH);
+  ctx.fillStyle = '#f5f7fa'; ctx.font = 'bold 12px sans-serif'; ctx.textAlign='center'; ctx.fillText('北', 0, 4);
+  ctx.restore();
+  ctx.fillStyle = '#8b96a8'; ctx.font = '10px sans-serif'; ctx.textAlign='left';
+  const barM = 50, barPx = barM*ppm;
+  ctx.fillRect(10, H-12, Math.max(8, barPx), 2); ctx.fillText(barM+'m', 12+barPx, H-9);
+}
+setInterval(drawPreview, 600);
+updateRouteLinks();
+drawPreview();
+</script>
+</body>
+</html>
