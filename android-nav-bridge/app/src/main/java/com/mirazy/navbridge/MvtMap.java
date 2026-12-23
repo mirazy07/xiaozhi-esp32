@@ -457,7 +457,7 @@ public class MvtMap {
 
         if (bestNameD < 55 && bestName.length() > 0) lastNearbyRoadName = bestName;
 
-        final int[] quota = {0, 18, 24, 12, 10}; // index by cls
+        final int[] quota = {0, 12, 18, 10, 8}; // index by cls
         final int[] cntByCls = {0, 0, 0, 0, 0};
         List<RunItem> chosen = new ArrayList<>();
         for (int cls = 4; cls >= 1; cls--) {
@@ -473,7 +473,7 @@ public class MvtMap {
             @Override public int compare(RunItem a, RunItem b) { return Double.compare(a.d, b.d); }
         });
         for (RunItem r : rest) {
-            if (chosen.size() >= 64) break;
+            if (chosen.size() >= 40) break;
             chosen.add(r);
         }
 
@@ -481,19 +481,18 @@ public class MvtMap {
             try {
                 List<int[]> src = o.p;
                 List<int[]> dec = new ArrayList<>();
-                if (src.size() <= 28) {
+                if (src.size() <= 24) {
                     dec = src;
                 } else {
-                    int step = (int) Math.ceil(src.size() / 28.0);
+                    int step = (int) Math.ceil(src.size() / 24.0);
                     for (int i = 0; i < src.size(); i++) {
                         if (i % step == 0 || i == src.size() - 1) dec.add(src.get(i));
                     }
                 }
                 JSONArray pr = new JSONArray();
+                // 固件 parse_pairs 要求扁平数字数组 [x1,y1,x2,y2,...]
                 for (int[] q : dec) {
-                    JSONArray xy = new JSONArray();
-                    xy.put(q[0]); xy.put(q[1]);
-                    pr.put(xy);
+                    pr.put(q[0]); pr.put(q[1]);
                 }
                 JSONObject obj = new JSONObject();
                 obj.put("c", o.c);
