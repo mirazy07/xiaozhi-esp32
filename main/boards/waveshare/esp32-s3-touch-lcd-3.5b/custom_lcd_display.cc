@@ -76,22 +76,24 @@ void CustomLcdDisplay::lvgl_port_flush_callback(lv_display_t *drv, const lv_area
         int trans_count = 0;
 
         if (s_nav_portrait_mode) {
-            // LVGL 帧为 320x480（width=320, height=480），映射到面板 col[0..319], row[0..479]：
-            // panel_col = 319 - px, panel_row = 479 - py（把竖屏内容旋正）
+            // LVGL FULL 模式下 color_map 恒为整帧 draw_buf 起始地址（lv_refr.c: layer->draw_buf->data），
+            // 固定按 320x480 逻辑帧与 320 像素行距寻址，不受局部 area 尺寸影响。
+            const int PW = 320;
+            const int PH = 480;
             uint16_t* cur = trans_buf_1;
             bool first = true;
-            for (int py_hi = height; py_hi > 0; py_hi -= 10) {
+            for (int py_hi = PH; py_hi > 0; py_hi -= 10) {
                 int py_lo = py_hi - 10;
                 if (py_lo < 0) py_lo = 0;
                 int nb = py_hi - py_lo;
-                int y_start_p = height - py_hi;   // = 479 - (py_hi - 1)
+                int y_start_p = PH - py_hi;
                 cur = (cur == trans_buf_1) ? trans_buf_2 : trans_buf_1;
                 for (int r = 0; r < nb; r++) {
                     int src_y = py_hi - 1 - r;
-                    uint16_t* dst_row = cur + r * width;
-                    const uint16_t* src_row = from + src_y * width;
-                    for (int c = 0; c < width; c++) {
-                        dst_row[c] = src_row[width - 1 - c];
+                    uint16_t* dst_row = cur + r * PW;
+                    const uint16_t* src_row = from + src_y * PW;
+                    for (int col = 0; col < PW; col++) {
+                        dst_row[col] = src_row[PW - 1 - col];
                     }
                 }
                 if (first) {
@@ -99,7 +101,7 @@ void CustomLcdDisplay::lvgl_port_flush_callback(lv_display_t *drv, const lv_area
                     first = false;
                 }
                 xSemaphoreTake(trans_done_sem, portMAX_DELAY);
-                esp_lcd_panel_draw_bitmap(panel_handle, 0, y_start_p, width, y_start_p + nb, cur);
+                esp_lcd_panel_draw_bitmap(panel_handle, 0, y_start_p, PW, y_start_p + nb, cur);
             }
             lv_disp_flush_ready(drv);
             return;
