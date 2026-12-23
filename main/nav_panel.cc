@@ -13,6 +13,7 @@
 #include "nav_panel.h"
 #include "nav_ui_assets.h"
 #include "nav_web_html.h"
+#include "nav_ble.h"
 
 #include <lvgl.h>
 #include <esp_lvgl_port.h>
@@ -901,6 +902,7 @@ static void nav_poll(lv_timer_t* /*timer*/) {
 // HTTP 解析与处理
 // ---------------------------------------------------------------------------
 // 从 "key":[x1,y1,x2,y2,...] 解析整数对到米制偏移
+// 支持 "key":[x1,y1,x2,y2,...] 扁平数组与 "key":[[x1,y1],[x2,y2],...] 嵌套数组
 static int parse_pairs(const char* obj_start, const char* key,
                        int16_t* xs, int16_t* ys, int max_pts, const char* hard_end) {
     char pat[24];
@@ -910,24 +912,39 @@ static int parse_pairs(const char* obj_start, const char* key,
     p = strchr(p, '[');
     if (!p || (hard_end && p > hard_end)) return 0;
     ++p;
-    int cnt = 0;
-    while (*p && *p != ']' && (!hard_end || p < hard_end) && cnt < max_pts) {
-        while (*p && *p != ']' && *p != '-' && (*p < '0' || *p > '9') && (!hard_end || p < hard_end)) ++p;
-        if (*p == ']' || *p == '\0' || (hard_end && p >= hard_end)) break;
-        char* endp = nullptr;
-        long vx = strtol(p, &endp, 10);
-        p = endp;
-        while (*p && *p != ']' && *p != '-' && (*p < '0' || *p > '9') && (!hard_end || p < hard_end)) ++p;
-        if (*p == ']' || *p == '\0' || (hard_end && p >= hard_end)) break;
-        long vy = strtol(p, &endp, 10);
-        p = endp;
-                if (vx < -32000) vx = -32000;
-        if (vx > 32000) vx = 32000;
-                if (vy < -32000) vy = -32000;
-        if (vy > 32000) vy = 32000;
-        xs[cnt] = (int16_t)vx;
-        ys[cnt] = (int16_t)vy;
-        cnt++;
+    int depth = 1; // 外层 [ 深度为 1，内层点括号的 [ ] 使深度在 1..2 间变化
+    int cnt = 0, phase = 0;
+    long cur_x = 0, cur_y = 0;
+    while (*p && (!hard_end || p < hard_end) && cnt < max_pts) {
+        char c = *p;
+        if (c == '[') { depth++; ++p; continue; }
+        if (c == ']') {
+            depth--;
+            ++p;
+            if (depth <= 0) break; // 外层 ] 结束
+            continue;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            char* endp = nullptr;
+            long v = strtol(p, &endp, 10);
+            if (endp == p) { ++p; continue; }
+            if (hard_end && endp > hard_end) break;
+            p = endp;
+            if (phase == 0) { cur_x = v; phase = 1; }
+            else {
+                cur_y = v;
+                if (cur_x < -32000) cur_x = -32000;
+                if (cur_x > 32000) cur_x = 32000;
+                if (cur_y < -32000) cur_y = -32000;
+                if (cur_y > 32000) cur_y = 32000;
+                xs[cnt] = (int16_t)cur_x;
+                ys[cnt] = (int16_t)cur_y;
+                cnt++;
+                phase = 0;
+            }
+            continue;
+        }
+        ++p;
     }
     return cnt;
 }
@@ -1125,11 +1142,32 @@ static void process_request(int fd, const char* req) {
         return;
     }
 
-    if (strncmp(req, "GET /ping", 9) == 0 || strncmp(req, "GET /status", 11) == 0) {
+    if (strncmp(req, "GET /ping", 9) == 0) {
         char r[512];
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
             "{\"ok\":true,\"nav_portrait\":%d}", CORS_HDR, (int)g_portrait_on);
+        if (n < 0 || n > (int)sizeof(r)) n = (int)sizeof(r);
+        send_all_blocking(fd, r, n);
+        return;
+    }
+    if (strncmp(req, "GET /status", 11) == 0) {
+        int roads_n = -1, route_pts = -1;
+        if (g_map && g_map_mux && xSemaphoreTake(g_map_mux, pdMS_TO_TICKS(30)) == pdTRUE) {
+            roads_n = g_map->road_cnt;
+            route_pts = g_map->route_n;
+            xSemaphoreGive(g_map_mux);
+        }
+        int ble_conn = 0, ble_mtu = 23;
+        uint32_t ble_crc_err = 0, ble_msg_ok = 0, ble_rx_age = 0;
+        nav_ble_get_info(&ble_conn, &ble_mtu, &ble_crc_err, &ble_msg_ok, &ble_rx_age);
+        char r[512];
+        int n = snprintf(r, sizeof(r),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
+            "{\"ok\":true,\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu}",
+            CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
+            ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age);
         if (n < 0 || n > (int)sizeof(r)) n = (int)sizeof(r);
         send_all_blocking(fd, r, n);
         return;
@@ -1160,7 +1198,7 @@ static void process_request(int fd, const char* req) {
         clear_map_scene();
         nav_set(d);
         ESP_LOGI(TAG, "http GET /stop");
-    } else if (strncmp(req, "GET / ", 6) == 0 || strncmp(req, "GET /app", 8) == 0 || strncmp(req, "GET /index.html", 15) == 0) {
+    } else if (strncmp(req, "GET / ", 6) == 0 || strncmp(req, "GET /?", 7) == 0 || strncmp(req, "GET /app", 8) == 0 || strncmp(req, "GET /index.html", 15) == 0) {
         serve_web_page_impl(fd);
         return;
     } else if (strncmp(req, "POST ", 5) == 0) {
@@ -1253,6 +1291,80 @@ static void nav_tcp_task(void* /*arg*/) {
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// BLE 显示投影入口（由 nav_ble.cc 解码重组后调用，与 HTTP 共用同一套状态机）
+// ---------------------------------------------------------------------------
+void nav_panel_ble_snapshot(const char* turn, int dist, int speed, int alt, int temp,
+                            bool has_temp, float hdg, float mpp, const char* road, bool stop) {
+    if (g_map && g_map_mux && xSemaphoreTake(g_map_mux, pdMS_TO_TICKS(30)) == pdTRUE) {
+        if (hdg >= 0.0f && hdg < 360.0f) g_map->hdg = hdg;
+        if (mpp >= 0.3f && mpp <= 50.0f) g_map->mpp = mpp;
+        xSemaphoreGive(g_map_mux);
+    }
+    NavData d;
+    memset(&d, 0, sizeof(d));
+    strncpy(d.turn, turn ? turn : "straight", sizeof(d.turn) - 1);
+    strncpy(d.road, road ? road : "", sizeof(d.road) - 1);
+    d.dist = dist;
+    d.speed = speed < 0 ? 0 : speed;
+    d.alt = alt;
+    d.temp = temp;
+    d.has_temp = has_temp;
+    d.manual = false;
+    d.fresh = !stop;
+    d.stop = stop;
+    d.phone_data = !stop;
+    d.stamp_ms = now_ms();
+    if (stop) clear_map_scene();
+    nav_set(d);
+}
+
+void nav_panel_ble_route(const int16_t* xy_pairs, int n_pts, float hdg, float mpp) {
+    if (!g_map || !g_map_mux || !xy_pairs) return;
+    if (n_pts > MAP_MAX_ROUTE) n_pts = MAP_MAX_ROUTE;
+    if (n_pts < 0) n_pts = 0;
+    if (xSemaphoreTake(g_map_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+        for (int i = 0; i < n_pts; i++) {
+            g_map->rx[i] = xy_pairs[i * 2];
+            g_map->ry[i] = xy_pairs[i * 2 + 1];
+        }
+        g_map->route_n = (int16_t)n_pts;
+        if (hdg > 0.0f && hdg < 360.0f) g_map->hdg = hdg;
+        if (mpp >= 0.3f && mpp <= 50.0f) g_map->mpp = mpp;
+        g_map->has_data = (g_map->route_n >= 2 || g_map->road_cnt > 0);
+        g_map->rev++;
+        xSemaphoreGive(g_map_mux);
+        g_map_dirty = true;
+    }
+}
+
+void nav_panel_ble_roads(const NavBleRoad* roads, int road_cnt, float hdg, float mpp) {
+    if (!g_map || !g_map_mux || !roads) return;
+    if (road_cnt > MAP_MAX_ROADS) road_cnt = MAP_MAX_ROADS;
+    if (road_cnt < 0) road_cnt = 0;
+    if (xSemaphoreTake(g_map_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+        int cnt = 0;
+        for (int r = 0; r < road_cnt && cnt < MAP_MAX_ROADS; r++) {
+            int n = roads[r].n;
+            if (n < 2 || n > MAP_MAX_PTS) continue;
+            g_map->roads[cnt].cls = roads[r].cls;
+            g_map->roads[cnt].n = (uint8_t)n;
+            for (int j = 0; j < n; j++) {
+                g_map->roads[cnt].dx[j] = roads[r].dx[j];
+                g_map->roads[cnt].dy[j] = roads[r].dy[j];
+            }
+            cnt++;
+        }
+        g_map->road_cnt = (uint8_t)cnt;
+        if (hdg > 0.0f && hdg < 360.0f) g_map->hdg = hdg;
+        if (mpp >= 0.3f && mpp <= 50.0f) g_map->mpp = mpp;
+        g_map->has_data = (cnt > 0 || g_map->route_n >= 2);
+        g_map->rev++;
+        xSemaphoreGive(g_map_mux);
+        g_map_dirty = true;
+    }
+}
+
 // 对外入口
 // ---------------------------------------------------------------------------
 void nav_panel_init(void) {
@@ -1310,5 +1422,6 @@ void nav_panel_init(void) {
         });
 
     xTaskCreate(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr);
+    nav_ble_init();
     ESP_LOGI(TAG, "nav panel initialized");
 }

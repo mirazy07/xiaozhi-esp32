@@ -1,0 +1,30 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+// 副屏 BLE 导航桥（moto-gps 架构精简版）：
+// 手机负责定位/算路/偏航/地图窗口裁剪，通过 BLE GATT 下发紧凑二进制显示投影。
+// 外设名：Nav35B，自定义 128-bit GATT Service（RX 手机写，TX 板子 Notify）。
+
+#define NAV_BLE_SERVICE_UUID_STR "7e57b000-b50c-4b6a-9c57-40a54e8e1000"
+#define NAV_BLE_RX_UUID_STR      "7e57b001-b50c-4b6a-9c57-40a54e8e1000"
+#define NAV_BLE_TX_UUID_STR      "7e57b002-b50c-4b6a-9c57-40a54e8e1000"
+
+// 单条周边道路（dx 东正 / dy 北正，单位米，相对骑手当前位置）
+struct NavBleRoad {
+    uint8_t cls;
+    uint8_t n;
+    int16_t dx[56];
+    int16_t dy[56];
+};
+
+// 由 nav_panel.cc 实现的桥接接口（BLE 解码完成后原子写入现有导航/地图状态）
+void nav_panel_ble_snapshot(const char* turn, int dist, int speed, int alt, int temp,
+                            bool has_temp, float hdg, float mpp, const char* road, bool stop);
+void nav_panel_ble_route(const int16_t* xy_pairs, int n_pts, float hdg, float mpp);
+void nav_panel_ble_roads(const NavBleRoad* roads, int road_cnt, float hdg, float mpp);
+
+// BLE 生命周期与诊断
+void nav_ble_init(void);
+bool nav_ble_is_connected(void);
+void nav_ble_get_info(int* connected, int* mtu, uint32_t* crc_err, uint32_t* msg_ok, uint32_t* last_rx_age_ms);

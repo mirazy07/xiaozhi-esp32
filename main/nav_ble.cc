@@ -1,0 +1,468 @@
+#include "nav_ble.h"
+
+#include <string.h>
+#include <stdlib.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "nvs_flash.h"
+
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "host/ble_hs.h"
+#include "host/ble_hs_mbuf.h"
+#include "host/ble_hs_adv.h"
+#include "host/ble_att.h"
+#include "host/ble_uuid.h"
+#include "host/ble_gap.h"
+#include "host/ble_gatt.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+
+static const char* TAG = "nav_ble";
+
+#define BLE_DEV_NAME     "Nav35B"
+#define MAX_MSG_LEN      16384
+#define REASM_TIMEOUT_MS 1500
+
+// UUID 字节序为小端（BLE 线上格式），与字符串 7e57b000-b50c-4b6a-9c57-40a54e8e1000 对应
+static const ble_uuid128_t s_svc_uuid = BLE_UUID128_INIT(
+    0x00, 0x10, 0x8e, 0x4e, 0xa5, 0x40, 0x57, 0x9c, 0x6a, 0x4b, 0x0c, 0xb5, 0x00, 0xb0, 0x57, 0x7e);
+static const ble_uuid128_t s_rx_uuid = BLE_UUID128_INIT(
+    0x01, 0x10, 0x8e, 0x4e, 0xa5, 0x40, 0x57, 0x9c, 0x6a, 0x4b, 0x0c, 0xb5, 0x01, 0xb0, 0x57, 0x7e);
+static const ble_uuid128_t s_tx_uuid = BLE_UUID128_INIT(
+    0x02, 0x10, 0x8e, 0x4e, 0xa5, 0x40, 0x57, 0x9c, 0x6a, 0x4b, 0x0c, 0xb5, 0x02, 0xb0, 0x57, 0x7e);
+
+static volatile uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static volatile uint16_t s_mtu = 23;
+static volatile bool s_tx_subscribed = false;
+static volatile uint16_t s_session_id = 0;
+static uint16_t s_tx_val_handle = 0;
+static uint16_t s_tx_seq = 1;
+
+static uint8_t* s_rx_msg = nullptr;      // PSRAM 16KB 重组缓冲
+static NavBleRoad* s_ble_roads = nullptr; // PSRAM 64 条道路临时解码缓冲
+static int16_t s_route_xy[240];          // 120 点 x (dx,dy)，仅 BLE host task 写
+
+static bool s_rx_active = false;
+static uint8_t s_rx_type = 0;
+static uint16_t s_rx_seq = 0;
+static uint16_t s_rx_len = 0;
+static uint16_t s_rx_used = 0;
+static uint32_t s_rx_last_ms = 0;
+
+static volatile uint32_t s_crc_err = 0;
+static volatile uint32_t s_msg_ok = 0;
+static volatile uint32_t s_last_rx_ms = 0;
+
+static uint32_t now_ms_ble() {
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+static uint16_t rd_u16(const uint8_t* p) {
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+static void wr_u16(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)((v >> 8) & 0xff);
+}
+
+static uint16_t crc16_ccitt(const uint8_t* data, size_t len) {
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (int b = 0; b < 8; b++) {
+            if (crc & 0x8000) crc = (uint16_t)((crc << 1) ^ 0x1021);
+            else crc = (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+static void reset_reasm() {
+    s_rx_active = false;
+    s_rx_used = 0;
+    s_rx_len = 0;
+    s_rx_seq = 0;
+}
+
+// 单帧 Notify 发送（仅用于握手回执/心跳等小载荷）
+static void ble_send_small(uint8_t type, const uint8_t* payload, uint16_t plen) {
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || !s_tx_subscribed || plen > 64) return;
+    uint8_t frame[12 + 64 + 2];
+    int max_frame = (int)s_mtu - 3;
+    if (max_frame > 512) max_frame = 512;
+    if (max_frame < 20 || plen + 12 > (uint16_t)max_frame) return;
+
+    uint16_t seq = s_tx_seq++;
+    if (s_tx_seq == 0) s_tx_seq = 1;
+    frame[0] = 0xB7;
+    frame[1] = 1;
+    frame[2] = type;
+    frame[3] = 0x03; // START | END
+    wr_u16(frame + 4, seq);
+    wr_u16(frame + 6, 0);
+    wr_u16(frame + 8, plen);
+    if (plen) memcpy(frame + 10, payload, plen);
+    uint16_t crc = crc16_ccitt(frame, 10 + plen);
+    wr_u16(frame + 10 + plen, crc);
+
+    struct os_mbuf* om = ble_hs_mbuf_from_flat(frame, (uint16_t)(12 + plen));
+    if (!om) return;
+    int rc = ble_gatts_notify_custom(s_conn_handle, s_tx_val_handle, om);
+    if (rc != 0) ESP_LOGD(TAG, "notify rc=%d", rc);
+}
+
+static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
+    s_msg_ok++;
+    s_last_rx_ms = now_ms_ble();
+
+    if (type == 0x01) {
+        // 握手：手机发来 [rev, state, sess_lo, sess_hi]
+        uint16_t sess = (len >= 4) ? rd_u16(p + 2) : 0x1234;
+        s_session_id = sess;
+        uint8_t ack[4] = {1, 2, (uint8_t)(sess & 0xff), (uint8_t)((sess >> 8) & 0xff)};
+        ESP_LOGI(TAG, "BLE handshake session=0x%04x mtu=%d", sess, (int)s_mtu);
+        ble_send_small(0x01, ack, 4);
+        return;
+    }
+    if (type == 0x02) return; // 心跳帧已刷新 last_rx
+
+    if (type == 0x10) {
+        // Snapshot: 固定 16B 头 + road_len 字节 UTF-8
+        if (len < 16) return;
+        uint8_t turn_code = p[1];
+        uint8_t flags = p[2];
+        const char* turn = "straight";
+        if (turn_code == 1) turn = "left";
+        else if (turn_code == 2) turn = "right";
+        else if (turn_code == 3) turn = "uturn";
+        else if (turn_code == 4) turn = "arrive";
+
+        int dist = rd_u16(p + 3);
+        int speed = rd_u16(p + 5);
+        int alt = (int)(int16_t)rd_u16(p + 7);
+        int temp = (int)(int16_t)rd_u16(p + 9);
+        bool has_temp = (flags & 0x01) != 0;
+        bool stop = (flags & 0x02) != 0;
+        float hdg = (float)rd_u16(p + 11) / 100.0f;
+        float mpp = (float)rd_u16(p + 13) / 100.0f;
+
+        uint8_t rlen = p[15];
+        if (rlen > 63) rlen = 63;
+        if ((uint16_t)(16 + rlen) > len) rlen = (uint8_t)(len > 16 ? len - 16 : 0);
+        char road[64];
+        if (rlen) memcpy(road, p + 16, rlen);
+        road[rlen] = '\0';
+
+        nav_panel_ble_snapshot(turn, dist, speed, alt, temp, has_temp, hdg, mpp, road, stop);
+        return;
+    }
+
+    if (type == 0x11) {
+        // RouteGeometry: [rev, count, mpp_x100 u16, hdg_cdeg u16] + count 组 (i16 dx, i16 dy)
+        if (len < 6) return;
+        int count = p[1];
+        if (count > 120) count = 120;
+        if (6 + count * 4 > len) {
+            ESP_LOGW(TAG, "route len mismatch len=%d count=%d", len, count);
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            s_route_xy[i * 2] = (int16_t)rd_u16(p + 6 + i * 4);
+            s_route_xy[i * 2 + 1] = (int16_t)rd_u16(p + 8 + i * 4);
+        }
+        float mpp = (float)rd_u16(p + 2) / 100.0f;
+        float hdg = (float)rd_u16(p + 4) / 100.0f;
+        nav_panel_ble_route(s_route_xy, count, hdg, mpp);
+        return;
+    }
+
+    if (type == 0x14) {
+        // MapScene: [rev, road_cnt] + 每条 [cls u8, n u8, n 组 (i16 dx, i16 dy)]
+        if (len < 2 || !s_ble_roads) return;
+        int rcnt = p[1];
+        if (rcnt > 64) rcnt = 64;
+        int pos = 2;
+        int valid = 0;
+        for (int r = 0; r < rcnt; r++) {
+            if (pos + 2 > len) { valid = -1; break; }
+            uint8_t cls = p[pos];
+            uint8_t n = p[pos + 1];
+            pos += 2;
+            if (cls < 1 || cls > 4 || n < 2 || n > 56 || pos + n * 4 > len) {
+                valid = -1; break;
+            }
+            s_ble_roads[valid].cls = cls;
+            s_ble_roads[valid].n = n;
+            for (int j = 0; j < n; j++) {
+                s_ble_roads[valid].dx[j] = (int16_t)rd_u16(p + pos + j * 4);
+                s_ble_roads[valid].dy[j] = (int16_t)rd_u16(p + pos + j * 4 + 2);
+            }
+            pos += n * 4;
+            valid++;
+        }
+        if (valid < 0) {
+            ESP_LOGW(TAG, "MapScene malformed dropped");
+            return;
+        }
+        // 使用当前缓存航向/mpp（由 nav_panel 内部读取 g_map 现有值），这里传 0 表示沿用
+        nav_panel_ble_roads(s_ble_roads, valid, 0.0f, 0.0f);
+        return;
+    }
+}
+
+static void feed_frame(const uint8_t* data, size_t len) {
+    if (len < 12 || data[0] != 0xB7 || data[1] != 1) return;
+    uint16_t crc_rx = rd_u16(data + len - 2);
+    if (crc16_ccitt(data, len - 2) != crc_rx) {
+        s_crc_err++;
+        ESP_LOGW(TAG, "CRC mismatch dropped len=%d total_crc_err=%u", (int)len, (unsigned)s_crc_err);
+        return;
+    }
+    uint8_t type = data[2], flags = data[3];
+    uint16_t seq = rd_u16(data + 4), off = rd_u16(data + 6), total = rd_u16(data + 8);
+    size_t n = len - 12;
+    uint32_t now = now_ms_ble();
+    s_last_rx_ms = now;
+
+    if (s_rx_active && (now - s_rx_last_ms) > REASM_TIMEOUT_MS) reset_reasm();
+    s_rx_last_ms = now;
+
+    if (flags & 0x01) {
+        reset_reasm();
+        if (total > MAX_MSG_LEN || total < n) return;
+        s_rx_len = total;
+        s_rx_type = type;
+        s_rx_seq = seq;
+        s_rx_used = 0;
+        s_rx_active = true;
+    }
+    if (!s_rx_active || !s_rx_msg) return;
+    if (type != s_rx_type || seq != s_rx_seq || off != s_rx_used || (int)(off + n) > (int)s_rx_len) {
+        reset_reasm();
+        return;
+    }
+    memcpy(s_rx_msg + off, data + 10, n);
+    s_rx_used = (uint16_t)(s_rx_used + n);
+    if (((flags & 0x02) && s_rx_used == s_rx_len) || s_rx_used == s_rx_len) {
+        uint16_t msg_len = s_rx_len;
+        uint8_t msg_type = s_rx_type;
+        uint8_t* msg_buf = s_rx_msg;
+        // 先清理重组状态再分发（分发内部不调用 feed，安全）
+        s_rx_active = false;
+        s_rx_used = 0;
+        s_rx_len = 0;
+        dispatch_msg(msg_type, msg_buf, msg_len);
+    }
+}
+
+static int gatt_rx_cb(uint16_t conn_handle, uint16_t attr_handle,
+                      struct ble_gatt_access_ctxt* ctxt, void* arg) {
+    (void)conn_handle; (void)attr_handle; (void)arg;
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_INVALID_OPCODE;
+    uint8_t data[520];
+    uint16_t out_len = 0;
+    int rc = ble_hs_mbuf_to_flat(ctxt->om, data, sizeof(data), &out_len);
+    if (rc != 0) return BLE_ATT_ERR_INVALID_VALUE;
+    feed_frame(data, out_len);
+    return 0;
+}
+
+static int gatt_tx_cb(uint16_t conn_handle, uint16_t attr_handle,
+                      struct ble_gatt_access_ctxt* ctxt, void* arg) {
+    (void)conn_handle; (void)attr_handle; (void)arg; (void)ctxt;
+    return 0;
+}
+
+static const struct ble_gatt_chr_def s_chr_defs[] = {
+    {
+        .uuid = &s_rx_uuid.u,
+        .access_cb = gatt_rx_cb,
+        .arg = nullptr,
+        .descriptors = nullptr,
+        .flags = (ble_gatt_chr_flags)(BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP),
+        .min_key_size = 0,
+        .val_handle = nullptr,
+    },
+    {
+        .uuid = &s_tx_uuid.u,
+        .access_cb = gatt_tx_cb,
+        .arg = nullptr,
+        .descriptors = nullptr,
+        .flags = (ble_gatt_chr_flags)BLE_GATT_CHR_F_NOTIFY,
+        .min_key_size = 0,
+        .val_handle = &s_tx_val_handle,
+    },
+    {}
+};
+
+static struct ble_gatt_svc_def s_gatt_svcs[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &s_svc_uuid.u,
+        .includes = nullptr,
+        .characteristics = s_chr_defs,
+    },
+    {}
+};
+
+static int start_advertising(void);
+
+static int gap_event_cb(struct ble_gap_event* event, void* arg) {
+    (void)arg;
+    switch (event->type) {
+        case BLE_GAP_EVENT_CONNECT:
+            if (event->connect.status == 0) {
+                s_conn_handle = event->connect.conn_handle;
+                ESP_LOGI(TAG, "BLE connected handle=%d", (int)s_conn_handle);
+                // 主动更新连接参数，保证导航小包低延迟
+                struct ble_gap_upd_params params;
+                memset(&params, 0, sizeof(params));
+                params.itvl_min = 12; // 15ms
+                params.itvl_max = 24; // 30ms
+                params.latency = 0;
+                params.supervision_timeout = 400; // 4s
+                ble_gap_update_params(s_conn_handle, &params);
+            } else {
+                start_advertising();
+            }
+            break;
+        case BLE_GAP_EVENT_DISCONNECT:
+            ESP_LOGI(TAG, "BLE disconnected reason=%d", event->disconnect.reason);
+            s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+            s_tx_subscribed = false;
+            s_session_id = 0;
+            reset_reasm();
+            start_advertising();
+            break;
+        case BLE_GAP_EVENT_ADV_COMPLETE:
+            start_advertising();
+            break;
+        case BLE_GAP_EVENT_MTU:
+            s_mtu = event->mtu.value;
+            ESP_LOGI(TAG, "BLE MTU updated = %d", (int)s_mtu);
+            break;
+        case BLE_GAP_EVENT_SUBSCRIBE:
+            if (event->subscribe.attr_handle == s_tx_val_handle) {
+                s_tx_subscribed = event->subscribe.cur_notify != 0;
+                ESP_LOGI(TAG, "TX notify subscribed=%d", (int)s_tx_subscribed);
+                if (s_tx_subscribed) {
+                    uint8_t hb[3] = {1, (uint8_t)(s_conn_handle != BLE_HS_CONN_HANDLE_NONE), 2};
+                    ble_send_small(0x02, hb, 3);
+                }
+            }
+            break;
+        default:
+            break;
+    }
+    return 0;
+}
+
+static int start_advertising(void) {
+    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) return 0;
+    struct ble_hs_adv_fields fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.uuids128 = (ble_uuid128_t*)&s_svc_uuid;
+    fields.num_uuids128 = 1;
+    fields.uuids128_is_complete = 1;
+    fields.name = (uint8_t*)BLE_DEV_NAME;
+    fields.name_len = strlen(BLE_DEV_NAME);
+    fields.name_is_complete = 1;
+
+    int rc = ble_gap_adv_set_fields(&fields);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "adv_set_fields failed rc=%d", rc);
+        return rc;
+    }
+    struct ble_gap_adv_params adv_params;
+    memset(&adv_params, 0, sizeof(adv_params));
+    adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
+    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    adv_params.itvl_min = BLE_GAP_ADV_ITVL_MS(200);
+    adv_params.itvl_max = BLE_GAP_ADV_ITVL_MS(300);
+
+    rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, nullptr, BLE_HS_FOREVER, &adv_params,
+                          gap_event_cb, nullptr);
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        ESP_LOGE(TAG, "adv_start failed rc=%d", rc);
+        return rc;
+    }
+    ESP_LOGI(TAG, "advertising as %s", BLE_DEV_NAME);
+    return 0;
+}
+
+static void on_reset(int reason) {
+    ESP_LOGW(TAG, "BLE host reset reason=%d", reason);
+}
+
+static void on_sync(void) {
+    ble_svc_gap_device_name_set(BLE_DEV_NAME);
+    ble_att_set_preferred_mtu(247);
+    start_advertising();
+}
+
+static void nimble_host_task(void* param) {
+    (void)param;
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+static void heartbeat_task(void* arg) {
+    (void)arg;
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && s_tx_subscribed) {
+            // 心跳载荷：[rev, conn_ok, 是否正在竖屏] 由 nav_panel 提供轻量查询（这里简单填 1）
+            uint8_t hb[3] = {1, 1, 2};
+            ble_send_small(0x02, hb, 3);
+        }
+    }
+}
+
+void nav_ble_init(void) {
+    if (!s_rx_msg) s_rx_msg = (uint8_t*)heap_caps_malloc(MAX_MSG_LEN, MALLOC_CAP_SPIRAM);
+    if (!s_ble_roads) s_ble_roads = (NavBleRoad*)heap_caps_malloc(sizeof(NavBleRoad) * 64, MALLOC_CAP_SPIRAM);
+
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err != ESP_OK && nvs_err != ESP_ERR_NVS_NO_FREE_PAGES && nvs_err != ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_LOGE(TAG, "nvs_flash_init err=0x%x", nvs_err);
+    }
+
+    ble_hs_cfg.reset_cb = on_reset;
+    ble_hs_cfg.sync_cb = on_sync;
+
+    int rc = nimble_port_init();
+    if (rc != 0) {
+        ESP_LOGE(TAG, "nimble_port_init failed rc=%d", rc);
+        return;
+    }
+    ble_svc_gap_init();
+    ble_svc_gatt_init();
+
+    rc = ble_gatts_count_cfg(s_gatt_svcs);
+    if (rc != 0) { ESP_LOGE(TAG, "count_cfg rc=%d", rc); return; }
+    rc = ble_gatts_add_svcs(s_gatt_svcs);
+    if (rc != 0) { ESP_LOGE(TAG, "add_svcs rc=%d", rc); return; }
+    ble_gatts_start();
+
+    nimble_port_freertos_init(nimble_host_task);
+    xTaskCreate(heartbeat_task, "nav_ble_hb", 3072, nullptr, 3, nullptr);
+    ESP_LOGI(TAG, "BLE GATT server initialized (service " NAV_BLE_SERVICE_UUID_STR ")");
+}
+
+bool nav_ble_is_connected(void) {
+    return s_conn_handle != BLE_HS_CONN_HANDLE_NONE;
+}
+
+void nav_ble_get_info(int* connected, int* mtu, uint32_t* crc_err, uint32_t* msg_ok, uint32_t* last_rx_age_ms) {
+    if (connected) *connected = s_conn_handle != BLE_HS_CONN_HANDLE_NONE ? 1 : 0;
+    if (mtu) *mtu = (int)s_mtu;
+    if (crc_err) *crc_err = s_crc_err;
+    if (msg_ok) *msg_ok = s_msg_ok;
+    if (last_rx_age_ms) {
+        *last_rx_age_ms = s_last_rx_ms ? (now_ms_ble() - s_last_rx_ms) : 0;
+    }
+}
