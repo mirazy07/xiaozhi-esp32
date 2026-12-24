@@ -173,6 +173,8 @@ static bool      g_music_open    = false;
 static bool      g_music_playing = false;
 static bool      g_music_has_cover = false;
 static bool      g_music_dirty = false;
+static volatile bool     g_music_auto = false;
+static volatile uint32_t g_music_last_ms = 0;
 static char      g_music_title[81] = "";
 static char      g_music_artist[61] = "";
 static char      g_music_lyric[121] = "";
@@ -1089,23 +1091,6 @@ static void nav_poll(lv_timer_t* /*timer*/) {
 
     if (!g_ready || !g_layer) return;
 
-    // 音乐页显隐与内容重绘（全部在 LVGL 定时器线程内执行）
-    if (g_music_layer) {
-        if (g_music_open) {
-            if (lv_obj_has_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN)) {
-                lv_obj_remove_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_move_to_index(g_music_layer, -1);
-                g_music_dirty = true;
-            }
-        } else if (!lv_obj_has_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN)) {
-            lv_obj_add_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
-        }
-        if (g_music_dirty) {
-            g_music_dirty = false;
-            if (g_music_open) music_redraw();
-        }
-    }
-
     NavData d;
     if (xSemaphoreTake(g_nav_mux, 0) == pdTRUE) {
         d = g_nav;
@@ -1119,21 +1104,40 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     bool timeout = (now - d.stamp_ms) > limit_ms;
     bool show = d.fresh && !timeout && !d.stop;
 
-    if (!show) {
+    bool music_auto_live = g_music_auto && g_music_title[0] != '\0';
+
+    if (!show && !music_auto_live) {
+        if (g_music_auto) { g_music_auto = false; g_music_open = false; }
         if (g_portrait_on) leave_portrait();
         else apply_home_wallpaper(lv_screen_active());
         return;
     }
 
     if (!g_portrait_on) enter_portrait();
+    if (music_auto_live) g_music_open = true;
 
-    // 小智若切了屏幕，把覆盖层带回当前屏
-    lv_obj_t* scr = lv_screen_active();
-    if (lv_obj_get_parent(g_layer) != scr) lv_obj_set_parent(g_layer, scr);
-    lv_obj_remove_flag(g_layer, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_move_to_index(g_layer, -1);
+    // 音乐页显隐与内容重绘（全部在 LVGL 定时器线程内执行，且置于导航层之上）
+    if (g_music_layer) {
+        if (g_music_open) {
+            lv_obj_remove_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_to_index(g_music_layer, -1);
+            if (g_music_dirty) { g_music_dirty = false; music_redraw(); }
+        } else {
+            lv_obj_add_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
+            g_music_dirty = false;
+        }
+    }
 
-    update_nav_widgets(d);
+    if (show) {
+        // 小智若切了屏幕，把覆盖层带回当前屏
+        lv_obj_t* scr = lv_screen_active();
+        if (lv_obj_get_parent(g_layer) != scr) lv_obj_set_parent(g_layer, scr);
+        lv_obj_remove_flag(g_layer, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_to_index(g_layer, -1);
+        if (g_music_open && g_music_layer) lv_obj_move_to_index(g_music_layer, -1);
+
+        update_nav_widgets(d);
+    }
 
 // 地图重绘（原生 LVGL 矢量绘制，由 LVGL 自己完成抗锯齿光栅化；限频避免手势拖动时任务堆积）
     if (g_map_obj && g_map_mux) {
@@ -1599,6 +1603,9 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
     g_music_has_cover = cover565 != nullptr;
     if (cover565) memcpy(g_music_cover565, cover565, sizeof(g_music_cover565));
     g_music_dirty = true;
+    g_music_last_ms = now_ms();
+    if (playing && g_music_title[0]) g_music_auto = true;
+    else if (!playing) g_music_auto = false;
     ESP_LOGI(TAG, "music: %s - %s playing=%d cover=%d",
              g_music_title, g_music_artist, (int)g_music_playing, (int)g_music_has_cover);
 }
@@ -1607,7 +1614,14 @@ bool nav_music_toggle(void) {
     if (!g_ready || !g_music_layer) return false;
     if (!g_portrait_on && !g_music_open) return false;
     g_music_open = !g_music_open;
+    if (!g_music_open) g_music_auto = false;
     return true;
+}
+
+void nav_music_close_auto(void) {
+    g_music_auto = false;
+    g_music_open = false;
+    g_music_dirty = true;
 }
 
 bool nav_music_is_open(void) {

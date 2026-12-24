@@ -27,6 +27,7 @@ void nav_panel_ble_snapshot_ex(const char* turn, int dist, int speed, int alt, i
                                uint8_t progress, uint8_t eta_h, uint8_t eta_m);
 void nav_panel_ble_route(const int16_t* xy_pairs, int n_pts, float hdg, float mpp);
 void nav_panel_ble_roads(const NavBleRoad* roads, int road_cnt, float hdg, float mpp);
+void nav_music_close_auto(void);
 void nav_panel_ble_music(const char* title, const char* artist, const char* lyric,
                          bool playing, const uint16_t* cover565);
 void nav_ble_send_music_cmd(uint8_t cmd);

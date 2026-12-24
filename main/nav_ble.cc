@@ -167,6 +167,7 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
         if (rlen) memcpy(road, p + hdr, rlen);
         road[rlen] = '\0';
 
+        if (stop) nav_music_close_auto();
         nav_panel_ble_snapshot_ex(turn, dist, speed, alt, temp, has_temp, hdg, mpp, road, stop,
                                   rem_m, rem_s, progress, eta_h, eta_m);
         return;
@@ -373,6 +374,7 @@ static int gap_event_cb(struct ble_gap_event* event, void* arg) {
             s_tx_subscribed = false;
             s_session_id = 0;
             reset_reasm();
+            nav_music_close_auto();
             start_advertising();
             break;
         case BLE_GAP_EVENT_ADV_COMPLETE:
