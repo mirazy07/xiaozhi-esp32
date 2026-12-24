@@ -123,6 +123,11 @@ static lv_draw_buf_t* g_road_db = nullptr;
 static int       g_road_stride_px = 296;
 static lv_obj_t* g_dist_label  = nullptr;
 static lv_obj_t* g_telem_label = nullptr;
+static lv_obj_t* g_telem_canvas = nullptr;
+static uint8_t*  g_telem_buf = nullptr;
+static int       g_telem_stride = 216;
+static lv_obj_t* g_dist_prefix = nullptr;
+static uint8_t*  g_dist_prefix_buf = nullptr;
 static lv_obj_t* g_map_card    = nullptr;
 static lv_obj_t* g_map_obj     = nullptr;
 static lv_obj_t* g_tip_pill    = nullptr;
@@ -645,7 +650,18 @@ static void build_layer(lv_timer_t* /*timer*/) {
     lv_obj_remove_flag(badge, LV_OBJ_FLAG_CLICKABLE);
 
     g_arrow = make_img(badge, NAV_BMP_ARROW_SM[2], 7, 6);
-    g_dist_label = make_label(badge, "--", 50, 5, 64, 22, 0xFFFFFF, &font_noto_sans_basic_16_4);
+    g_dist_prefix_buf = (uint8_t*)heap_caps_aligned_alloc(64, 32 * 2 * 24 + 4096, MALLOC_CAP_SPIRAM);
+    g_dist_prefix = lv_canvas_create(badge);
+    if (g_dist_prefix_buf && g_dist_prefix) {
+        lv_canvas_set_buffer(g_dist_prefix, g_dist_prefix_buf, 16, 20, LV_COLOR_FORMAT_RGB565);
+        uint16_t* d = (uint16_t*)g_dist_prefix_buf;
+        for (int yy = 0; yy < 20; yy++)
+            for (int xx = 0; xx < 16; xx++) d[yy * 16 + xx] = g_col_bg;
+        draw_cjk_text(d, 16, 16, 20, 0, 0, "距", rgb565(255, 255, 255), true);
+        lv_obj_set_pos(g_dist_prefix, 46, 6);
+        lv_obj_remove_flag(g_dist_prefix, LV_OBJ_FLAG_CLICKABLE);
+    }
+    g_dist_label = make_label(badge, "--", 64, 5, 52, 22, 0xFFFFFF, &font_noto_sans_basic_16_4);
     lv_label_set_long_mode(g_dist_label, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_letter_space(g_dist_label, 0, 0);
     lv_obj_set_style_text_align(g_dist_label, LV_TEXT_ALIGN_LEFT, 0);
@@ -675,15 +691,22 @@ static void build_layer(lv_timer_t* /*timer*/) {
     g_dot = make_rect(g_layer, 252, 44, 8, 8, 0xE6C84F, 4);
     lv_obj_remove_flag(g_dot, LV_OBJ_FLAG_CLICKABLE);
 
-    // 4) 紧贴左上角迷你卡正下方的微仪表条：118x22，只占 1 行高度（车速/海拔/温度）
-    lv_obj_t* tp = make_rect(g_layer, 6, 72, 126, 22, 0x000000, 6);
+    // 4) 紧贴左上角迷你卡正下方的微仪表条：220x22，只占 1 行高度（车速/海拔/温度带中文标签）
+    lv_obj_t* tp = make_rect(g_layer, 6, 72, 220, 22, 0x000000, 6);
     lv_obj_set_style_border_width(tp, 1, 0);
     lv_obj_set_style_border_color(tp, lv_color_hex(0x2E3A4E), 0);
     lv_obj_remove_flag(tp, LV_OBJ_FLAG_CLICKABLE);
-    g_telem_label = make_label(tp, "-- -- --", 5, 0, 118, 22, 0xFFFFFF, &font_noto_sans_basic_16_4);
-    lv_label_set_long_mode(g_telem_label, LV_LABEL_LONG_CLIP);
-    lv_obj_set_style_text_letter_space(g_telem_label, 0, 0);
-    lv_obj_set_style_text_align(g_telem_label, LV_TEXT_ALIGN_LEFT, 0);
+    g_telem_buf = (uint8_t*)heap_caps_aligned_alloc(64, 240 * 2 * 24 + 8192, MALLOC_CAP_SPIRAM);
+    g_telem_canvas = lv_canvas_create(tp);
+    if (g_telem_buf && g_telem_canvas) {
+        lv_canvas_set_buffer(g_telem_canvas, g_telem_buf, 216, 20, LV_COLOR_FORMAT_RGB565);
+        lv_draw_buf_t* db = lv_canvas_get_draw_buf(g_telem_canvas);
+        if (db && db->header.stride) g_telem_stride = (int)(db->header.stride / 2);
+        if (db) g_telem_buf = (uint8_t*)db->data;
+        lv_obj_set_pos(g_telem_canvas, 2, 0);
+        lv_obj_remove_flag(g_telem_canvas, LV_OBJ_FLAG_CLICKABLE);
+    }
+    g_telem_label = nullptr;
 
     // 5) 提示卡：仅未收到手机数据时悬浮在地图下方空白处
     g_tip_pill = make_rect(g_layer, 40, 398, 240, 28, 0x141E2E, 14);
@@ -777,21 +800,27 @@ static void update_nav_widgets(const NavData& d) {
         else lv_obj_add_flag(g_tip_pill, LV_OBJ_FLAG_HIDDEN);
     }
 
-    // 底部左下角细长数据行（纯 ASCII）
-    static char last_telem[64] = "";
-    char tb[64];
+    // 底部左下角细长数据行（中文标签 + 数值）
+    static char last_telem[96] = "";
+    char tb[96];
     if (d.phone_data) {
-        char ts[8];
+        char ts[12];
         if (d.has_temp) snprintf(ts, sizeof(ts), "%dC", d.temp);
         else strcpy(ts, "--C");
-        snprintf(tb, sizeof(tb), "%dkm %dm %s", d.speed, d.alt, ts);
+        snprintf(tb, sizeof(tb), "车速%dkm/h 海拔%dm 温度%s", d.speed, d.alt, ts);
     } else {
-        strcpy(tb, "-- -- --");
+        strcpy(tb, "车速-- 海拔-- 温度--");
     }
-    if (strcmp(tb, last_telem) != 0) {
+    if (strcmp(tb, last_telem) != 0 && g_telem_canvas && g_telem_buf) {
         strncpy(last_telem, tb, sizeof(last_telem) - 1);
         last_telem[sizeof(last_telem) - 1] = '\0';
-        set_label_if_changed(g_telem_label, tb);
+        uint16_t* dst = (uint16_t*)g_telem_buf;
+        for (int yy = 0; yy < 20; yy++) {
+            uint16_t* row = dst + yy * g_telem_stride;
+            for (int xx = 0; xx < 216; xx++) row[xx] = g_col_bg;
+        }
+        draw_cjk_text(dst, g_telem_stride, 214, 20, 1, 0, tb, rgb565(255, 255, 255), true);
+        lv_obj_invalidate(g_telem_canvas);
     }
 }
 
