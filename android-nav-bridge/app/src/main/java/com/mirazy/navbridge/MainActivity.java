@@ -121,12 +121,7 @@ public class MainActivity extends Activity {
         root.addView(btRow);
 
         bScan.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                requestPermissionsIfNeeded();
-                if (!ensureBluetoothOn()) return;
-                setTransport("ble");
-                sendServiceAction(BridgeService.ACTION_SCAN_BT, null, false);
-            }
+            @Override public void onClick(View v) { startBleFlow(); }
         });
         bDisc.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { sendServiceAction(BridgeService.ACTION_DISCONNECT_BT, null, false); }
@@ -324,6 +319,67 @@ public class MainActivity extends Activity {
 
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private boolean pendingBleScan = false;
+
+    private boolean blePermsGranted() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            return checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+                    && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+        }
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void startBleFlow() {
+        Toast.makeText(this, "正在准备蓝牙连接…", Toast.LENGTH_SHORT).show();
+        if (!blePermsGranted()) {
+            pendingBleScan = true;
+            NavStore.bleStatus = "等待蓝牙权限授予（请在弹窗点「允许」）…";
+            refreshStatus();
+            if (Build.VERSION.SDK_INT >= 31) {
+                requestPermissions(new String[]{Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT}, 42);
+            } else {
+                requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION}, 42);
+            }
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            try { requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 43); } catch (Throwable ignored) {}
+        }
+        startBleScanNow();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != 42) return;
+        boolean ok = blePermsGranted();
+        if (pendingBleScan) {
+            pendingBleScan = false;
+            if (ok) {
+                startBleScanNow();
+            } else {
+                NavStore.bleStatus = "蓝牙权限被拒绝：请到 系统设置 → 应用 → 副屏导航 → 权限 中开启「附近的设备/蓝牙」后重试";
+                refreshStatus();
+                Toast.makeText(this, "蓝牙权限未允许，无法扫描", Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void startBleScanNow() {
+        if (!ensureBluetoothOn()) return;
+        setTransport("ble");
+        NavStore.bleStatus = "正在启动扫描 Nav35B（若搜不到请确认副屏已通电）…";
+        refreshStatus();
+        sendServiceAction(BridgeService.ACTION_SCAN_BT, "ble", true);
+        try {
+            if (BridgeService.activeInstance != null) BridgeService.activeInstance.kickBleScan();
+        } catch (Throwable t) {
+            Toast.makeText(this, "启动扫描异常: " + t.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this, "已开始扫描副屏蓝牙 Nav35B，看下方【蓝牙状态】", Toast.LENGTH_SHORT).show();
     }
 
     private void requestPermissionsIfNeeded() {
