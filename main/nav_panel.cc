@@ -68,7 +68,7 @@ static uint16_t rgb565(int r, int g, int b) {
 static uint16_t g_col_bg;
 
 static void init_colors() {
-    g_col_bg = rgb565(11, 14, 20);   // 0B0E14 与字幕画布/层底色完全一致
+    g_col_bg = rgb565(0, 0, 0);   // 000000 纯黑底，配纯白字最大化对比度
 }
 
 // ---------------------------------------------------------------------------
@@ -512,6 +512,7 @@ static lv_obj_t* make_label(lv_obj_t* parent, const char* text,
     lv_obj_set_pos(lab, x, y);
     lv_obj_set_size(lab, w, h);
     lv_obj_set_style_text_color(lab, lv_color_hex(hex_color), 0);
+    lv_obj_set_style_text_opa(lab, LV_OPA_COVER, 0);
     lv_obj_set_style_text_font(lab, font, 0);
     lv_obj_set_style_pad_all(lab, 0, 0);
     return lab;
@@ -553,12 +554,12 @@ static void on_zoom_btn(lv_event_t* e) {
 }
 
 static lv_obj_t* make_zoom_btn(lv_obj_t* parent, int x, int y, const char* txt, int dir) {
-    lv_obj_t* b = make_rect(parent, x, y, 30, 30, 0x182230, 8);
+    lv_obj_t* b = make_rect(parent, x, y, 30, 30, 0x000000, 8);
     lv_obj_set_style_border_width(b, 1, 0);
     lv_obj_set_style_border_color(b, lv_color_hex(0x36465E), 0);
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(b, on_zoom_btn, LV_EVENT_CLICKED, (void*)(intptr_t)dir);
-    lv_obj_t* l = make_label(b, txt, 0, 2, 30, 26, 0xF5F7FA, &font_noto_sans_basic_16_4);
+    lv_obj_t* l = make_label(b, txt, 0, 2, 30, 26, 0xFFFFFF, &font_noto_sans_basic_16_4);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     return b;
 }
@@ -598,13 +599,13 @@ static void build_layer(lv_timer_t* /*timer*/) {
     lv_obj_add_event_cb(g_map_obj, on_map_double_click, LV_EVENT_DOUBLE_CLICKED, nullptr);
 
     // 2) 左上角迷你方向浮层：118x62 像素（仅占屏幕面积约 4.8%，远小于六分之一）
-    lv_obj_t* badge = make_rect(g_layer, 6, 6, 118, 62, 0x0B0E14, 8);
+    lv_obj_t* badge = make_rect(g_layer, 6, 6, 118, 62, 0x000000, 8);
     lv_obj_set_style_border_width(badge, 1, 0);
     lv_obj_set_style_border_color(badge, lv_color_hex(0x2E3A4E), 0);
     lv_obj_remove_flag(badge, LV_OBJ_FLAG_CLICKABLE);
 
     g_arrow = make_img(badge, NAV_BMP_ARROW_SM[2], 7, 6);
-    g_dist_label = make_label(badge, "--", 50, 5, 64, 22, 0xF3F4EF, &font_noto_sans_basic_16_4);
+    g_dist_label = make_label(badge, "--", 50, 5, 64, 22, 0xFFFFFF, &font_noto_sans_basic_16_4);
     lv_label_set_long_mode(g_dist_label, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_letter_space(g_dist_label, 0, 0);
     lv_obj_set_style_text_align(g_dist_label, LV_TEXT_ALIGN_LEFT, 0);
@@ -628,11 +629,11 @@ static void build_layer(lv_timer_t* /*timer*/) {
     lv_obj_remove_flag(g_dot, LV_OBJ_FLAG_CLICKABLE);
 
     // 4) 紧贴左上角迷你卡正下方的微仪表条：118x22，只占 1 行高度（车速/海拔/温度）
-    lv_obj_t* tp = make_rect(g_layer, 6, 72, 126, 22, 0x0B0E14, 6);
+    lv_obj_t* tp = make_rect(g_layer, 6, 72, 126, 22, 0x000000, 6);
     lv_obj_set_style_border_width(tp, 1, 0);
     lv_obj_set_style_border_color(tp, lv_color_hex(0x2E3A4E), 0);
     lv_obj_remove_flag(tp, LV_OBJ_FLAG_CLICKABLE);
-    g_telem_label = make_label(tp, "-- -- --", 5, 0, 118, 22, 0xE6EEF8, &font_noto_sans_basic_16_4);
+    g_telem_label = make_label(tp, "-- -- --", 5, 0, 118, 22, 0xFFFFFF, &font_noto_sans_basic_16_4);
     lv_label_set_long_mode(g_telem_label, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_letter_space(g_telem_label, 0, 0);
     lv_obj_set_style_text_align(g_telem_label, LV_TEXT_ALIGN_LEFT, 0);
@@ -701,7 +702,7 @@ static void update_nav_widgets(const NavData& d) {
                 uint16_t* row = dst + yy * g_road_stride_px;
                 for (int xx = 0; xx < 102; xx++) row[xx] = g_col_bg;
             }
-            draw_cjk_text(dst, g_road_stride_px, 100, 20, 2, 0, line_utf8, rgb565(222, 232, 244), true);
+            draw_cjk_text(dst, g_road_stride_px, 100, 20, 2, 0, line_utf8, rgb565(255, 255, 255), true);
             lv_canvas_set_buffer(g_road_canvas, g_road_buf, 102, 20, LV_COLOR_FORMAT_RGB565);
             lv_obj_invalidate(g_road_canvas);
         }
