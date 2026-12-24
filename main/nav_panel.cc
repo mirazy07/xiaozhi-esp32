@@ -1239,8 +1239,8 @@ static void draw_sw_big_num(uint8_t* buf, int stride_px, int w, int h, const cha
         int bw = gd.box_w, bh = gd.box_h;
         if (bw > 40 || bh > 40 || bw <= 0 || bh <= 0) { pen_x += (float)dsc_adv(gd) * scale + 2; continue; }
 
-        uint8_t alpha[1600];
-        memset(alpha, 0, sizeof(alpha));
+        static uint8_t s_alpha[1600];
+        memset(s_alpha, 0, sizeof(s_alpha));
         const uint8_t* src = fdsc->glyph_bitmap + fgd->bitmap_index;
         int rb_bytes = (gd.stride > 0) ? gd.stride : ((fdsc->stride > 0) ? fdsc->stride : ((bw + 1) / 2));
         if (rb_bytes * bh > 1200) { pen_x += (float)dsc_adv(gd) * scale + 2; continue; }
@@ -1249,7 +1249,7 @@ static void draw_sw_big_num(uint8_t* buf, int stride_px, int w, int h, const cha
             for (int xx = 0; xx < bw; xx++) {
                 uint8_t byte_v = srow[xx >> 1];
                 uint8_t v = ((xx & 1) == 0) ? ((byte_v >> 4) & 0x0F) : (byte_v & 0x0F);
-                alpha[yy * bw + xx] = (uint8_t)(v * 17);
+                s_alpha[yy * bw + xx] = (uint8_t)(v * 17);
             }
         }
         int dst_x0 = (int)(pen_x + (float)gd.ofs_x * scale);
@@ -1271,8 +1271,8 @@ static void draw_sw_big_num(uint8_t* buf, int stride_px, int w, int h, const cha
                 if (sx > bw - 1) sx = (float)(bw - 1);
                 int xlo = (int)sx, xhi = xlo + 1 < bw ? xlo + 1 : xlo;
                 float fx = sx - xlo;
-                float v0 = alpha[ylo * bw + xlo] + (alpha[ylo * bw + xhi] - alpha[ylo * bw + xlo]) * fx;
-                float v1 = alpha[yhi * bw + xlo] + (alpha[yhi * bw + xhi] - alpha[yhi * bw + xlo]) * fx;
+                float v0 = s_alpha[ylo * bw + xlo] + (s_alpha[ylo * bw + xhi] - s_alpha[ylo * bw + xlo]) * fx;
+                float v1 = s_alpha[yhi * bw + xlo] + (s_alpha[yhi * bw + xhi] - s_alpha[yhi * bw + xlo]) * fx;
                 float a = v0 + (v1 - v0) * fy;
                 float t = (a - 70.0f) / (190.0f - 70.0f);
                 if (t < 0.0f) t = 0.0f;
@@ -1543,7 +1543,8 @@ static void update_nav_widgets(const NavData& d) {
     }
     static int last_tpw = -1;
     int tpw = (d.phone_data && ti != 2 && ti != 4) ? (int)(276.0f * (1.0f - (float)(d.dist > 1000 ? 1000 : (d.dist < 0 ? 0 : d.dist)) / 1000.0f)) : 0;
-    if (tpw < 0) tpw = 0; if (tpw > 276) tpw = 276;
+    if (tpw < 0) { tpw = 0; }
+    if (tpw > 276) { tpw = 276; }
     if (tpw != last_tpw && g_turn_prog_fill) {
         last_tpw = tpw;
         lv_obj_set_width(g_turn_prog_fill, tpw);
