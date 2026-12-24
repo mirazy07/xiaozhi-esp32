@@ -952,10 +952,10 @@ static void update_nav_widgets(const NavData& d) {
             char ts[12];
             if (d.has_temp) snprintf(ts, sizeof(ts), "%dC", d.temp);
             else strcpy(ts, "--C");
-            snprintf(tb, sizeof(tb), "车速%dkm/h 海拔%dm 温度%s", d.speed, d.alt, ts);
+            snprintf(tb, sizeof(tb), "海拔%dm 温度%s", d.alt, ts);
         }
     } else {
-        strcpy(tb, "车速-- 海拔-- 温度--");
+        strcpy(tb, "海拔-- 温度--");
     }
     if (strcmp(tb, last_telem) != 0 && g_telem_canvas && g_telem_buf) {
         strncpy(last_telem, tb, sizeof(last_telem) - 1);
