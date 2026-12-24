@@ -33,6 +33,8 @@
 #include <lvgl.h>
 #include "esp_video.h"
 
+extern "C" void nav_notify_boot_xiaozhi(void);
+
 #define TAG "waveshare_lcd_3_5b"
 
 static i2c_master_dev_handle_t s_tp_raw_dev = nullptr;
@@ -328,7 +330,6 @@ private:
         boot_button_.OnPressUp([]() { s_b_raw_down = false; });
         // 不注册 OnLongPress / OnClick / OnDoubleClick，全部由 20ms esp_timer 上的自定义状态机判定
         s_b_single_action = [this]() {
-            extern "C" void nav_notify_boot_xiaozhi(void);
             nav_notify_boot_xiaozhi();
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
