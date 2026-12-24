@@ -4,6 +4,7 @@
 #include "system_reset.h"
 #include "application.h"
 #include "button.h"
+#include "nav_panel.h"
 #include "config.h"
 
 #include <esp_log.h>
@@ -267,6 +268,7 @@ private:
     }
 
     void InitializeButtons() {
+        boot_button_.OnLongPress([]() { nav_settings_toggle(); });
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
@@ -312,7 +314,7 @@ private:
 
 public:
     CustomBoard() :
-        boot_button_(BOOT_BUTTON_GPIO) {
+        boot_button_(BOOT_BUTTON_GPIO, false, 1000) {
         
         InitializeI2c();
         InitializeTca9554();

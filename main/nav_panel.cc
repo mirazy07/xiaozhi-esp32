@@ -776,6 +776,7 @@ static void leave_portrait() {
 // 双指缩放 / 单指平移触摸定时器（50ms）
 // ---------------------------------------------------------------------------
 static void touch_poll(lv_timer_t* /*timer*/) {
+    if (nav_settings_is_open()) return;
     if (!g_portrait_on || !g_layer) return;
     int16_t tx[5] = {0}, ty[5] = {0};
     int n = waveshare_3_5b_touch_points(tx, ty, 5);
@@ -1368,6 +1369,206 @@ void nav_panel_ble_roads(const NavBleRoad* roads, int road_cnt, float hdg, float
 
 // 对外入口
 // ---------------------------------------------------------------------------
+
+// ===========================================================================
+// BOOT 长按 1 秒呼出：可视化设置面板（WiFi / 音量 / 亮度）
+// 纯黑底 + 纯白字，自适应横竖屏，独立覆盖层，不改动导航页布局
+// ===========================================================================
+#include "board.h"
+#include "audio_codec.h"
+
+LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
+
+static lv_obj_t* g_set_layer = nullptr;
+static lv_obj_t* g_set_wifi = nullptr;
+static lv_obj_t* g_set_ip = nullptr;
+static lv_obj_t* g_set_rssi = nullptr;
+static lv_obj_t* g_set_sig[4] = {nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t* g_set_vol_val = nullptr;
+static lv_obj_t* g_set_vol_fill = nullptr;
+static lv_obj_t* g_set_bri_val = nullptr;
+static lv_obj_t* g_set_bri_fill = nullptr;
+static int g_set_vol_bar_w = 100;
+static int g_set_bri_bar_w = 100;
+static bool g_set_open = false;
+static bool g_set_built = false;
+
+bool nav_settings_is_open(void) { return g_set_open; }
+void nav_settings_toggle(void) { g_set_open = !g_set_open; }
+
+static void settings_update(void) {
+    if (!g_set_open || !g_set_built) return;
+    char buf[96];
+    wifi_ap_record_t ap;
+    memset(&ap, 0, sizeof(ap));
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        snprintf(buf, sizeof(buf), "WiFi: %s", (const char*)ap.ssid);
+        lv_label_set_text(g_set_wifi, buf);
+        int bars = ap.rssi > -55 ? 4 : (ap.rssi > -68 ? 3 : (ap.rssi > -80 ? 2 : 1));
+        snprintf(buf, sizeof(buf), "信号 %d/4  (%ddBm)", bars, ap.rssi);
+        lv_label_set_text(g_set_rssi, buf);
+        for (int i = 0; i < 4; i++) {
+            if (g_set_sig[i]) lv_obj_set_style_bg_color(g_set_sig[i],
+                lv_color_hex(i < bars ? 0xFFFFFF : 0x333333), 0);
+        }
+    } else {
+        lv_label_set_text(g_set_wifi, "WiFi: 未连接");
+        lv_label_set_text(g_set_rssi, "信号 --");
+        for (int i = 0; i < 4; i++) {
+            if (g_set_sig[i]) lv_obj_set_style_bg_color(g_set_sig[i], lv_color_hex(0x333333), 0);
+        }
+    }
+    esp_netif_ip_info_t ip_info;
+    esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (netif && esp_netif_get_ip_info(netif, &ip_info) == ESP_OK) {
+        snprintf(buf, sizeof(buf), "IP: %u.%u.%u.%u",
+                 (unsigned)((ip_info.ip.addr >> 24) & 0xFF),
+                 (unsigned)((ip_info.ip.addr >> 16) & 0xFF),
+                 (unsigned)((ip_info.ip.addr >> 8) & 0xFF),
+                 (unsigned)(ip_info.ip.addr & 0xFF));
+    } else {
+        snprintf(buf, sizeof(buf), "IP: --");
+    }
+    lv_label_set_text(g_set_ip, buf);
+
+    AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+    int vol = codec ? codec->output_volume() : 0;
+    if (vol < 0) vol = 0;
+    if (vol > 100) vol = 100;
+    snprintf(buf, sizeof(buf), "音量 %d%%", vol);
+    lv_label_set_text(g_set_vol_val, buf);
+    if (g_set_vol_fill) lv_obj_set_width(g_set_vol_fill, g_set_vol_bar_w * vol / 100);
+
+    Backlight* bl = Board::GetInstance().GetBacklight();
+    int bri = bl ? bl->brightness() : 100;
+    if (bri < 0) bri = 0;
+    if (bri > 100) bri = 100;
+    snprintf(buf, sizeof(buf), "亮度 %d%%", bri);
+    lv_label_set_text(g_set_bri_val, buf);
+    if (g_set_bri_fill) lv_obj_set_width(g_set_bri_fill, g_set_bri_bar_w * bri / 100);
+}
+
+static void settings_close_cb(lv_event_t* /*e*/) { g_set_open = false; }
+
+static void settings_vol_cb(lv_event_t* e) {
+    int delta = (int)(intptr_t)lv_event_get_user_data(e);
+    AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+    if (!codec) return;
+    int v = codec->output_volume() + delta * 5;
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    codec->SetOutputVolume(v);
+    settings_update();
+}
+
+static void settings_bri_cb(lv_event_t* e) {
+    int delta = (int)(intptr_t)lv_event_get_user_data(e);
+    Backlight* bl = Board::GetInstance().GetBacklight();
+    if (!bl) return;
+    int v = (int)bl->brightness() + delta * 10;
+    if (v < 10) v = 10;
+    if (v > 100) v = 100;
+    bl->SetBrightness((uint8_t)v, true);
+    settings_update();
+}
+
+static void make_step_btn(lv_obj_t* parent, int x, int y, int w, const char* txt,
+                          lv_event_cb_t cb, intptr_t ud) {
+    lv_obj_t* b = make_rect(parent, x, y, w, 32, 0x000000, 6);
+    lv_obj_set_style_border_width(b, 1, 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(0xFFFFFF), 0);
+    make_label(b, txt, 0, 4, w, 26, 0xFFFFFF, &BUILTIN_TEXT_FONT);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, (void*)ud);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+}
+
+static void build_settings_layer(int W, int H) {
+    lv_obj_t* scr = lv_screen_active();
+    g_set_layer = lv_obj_create(scr);
+    lv_obj_set_pos(g_set_layer, 0, 0);
+    lv_obj_set_size(g_set_layer, W, H);
+    lv_obj_set_style_bg_color(g_set_layer, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(g_set_layer, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(g_set_layer, 0, 0);
+    lv_obj_set_style_pad_all(g_set_layer, 0, 0);
+    lv_obj_set_style_radius(g_set_layer, 0, 0);
+    lv_obj_remove_flag(g_set_layer, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(g_set_layer, LV_OBJ_FLAG_CLICKABLE);
+
+    // 标题栏
+    make_label(g_set_layer, "设置", 10, 6, 120, 28, 0xFFFFFF, &BUILTIN_TEXT_FONT);
+    make_step_btn(g_set_layer, W - 74, 4, 66, "关闭", settings_close_cb, 0);
+
+    bool landscape = (W >= H);
+    int card_w = landscape ? (W - 32) / 3 : (W - 16);
+    int card_h = landscape ? (H - 76) : ((H - 84) / 3);
+
+    for (int i = 0; i < 3; i++) {
+        int cx = landscape ? (8 + i * (card_w + 8)) : 8;
+        int cy = landscape ? 40 : (40 + i * (card_h + 6));
+        lv_obj_t* card = make_rect(g_set_layer, cx, cy, card_w, card_h, 0x000000, 6);
+        lv_obj_set_style_border_width(card, 1, 0);
+        lv_obj_set_style_border_color(card, lv_color_hex(0xFFFFFF), 0);
+
+        if (i == 0) {
+            make_label(card, "WiFi", 8, 6, card_w - 16, 24, 0xFFFFFF, &BUILTIN_TEXT_FONT);
+            g_set_wifi = make_label(card, "WiFi: --", 8, 30, card_w - 16, 24, 0xFFFFFF, &BUILTIN_TEXT_FONT);
+            g_set_ip = make_label(card, "IP: --", 8, 56, card_w - 16, 24, 0xFFFFFF, &BUILTIN_TEXT_FONT);
+            g_set_rssi = make_label(card, "信号 --", 8, 82, card_w - 16, 24, 0xFFFFFF, &BUILTIN_TEXT_FONT);
+            for (int k = 0; k < 4; k++) {
+                g_set_sig[k] = make_rect(card, 8 + k * 22, card_h - 26, 16, 14, 0x333333, 2);
+            }
+        } else if (i == 1) {
+            make_label(card, "音量", 8, 6, card_w - 16, 24, 0xFFFFFF, &BUILTIN_TEXT_FONT);
+            g_set_vol_val = make_label(card, "音量 --", 8, 32, card_w - 16, 24, 0xFFFFFF, &BUILTIN_TEXT_FONT);
+            g_set_vol_bar_w = card_w - 24;
+            make_rect(card, 12, 62, g_set_vol_bar_w, 10, 0x333333, 4);
+            g_set_vol_fill = make_rect(card, 12, 62, g_set_vol_bar_w, 10, 0xFFFFFF, 4);
+            make_step_btn(card, 12, card_h - 42, 44, "-", settings_vol_cb, -1);
+            make_step_btn(card, card_w - 56, card_h - 42, 44, "+", settings_vol_cb, 1);
+        } else {
+            make_label(card, "亮度", 8, 6, card_w - 16, 24, 0xFFFFFF, &BUILTIN_TEXT_FONT);
+            g_set_bri_val = make_label(card, "亮度 --", 8, 32, card_w - 16, 24, 0xFFFFFF, &BUILTIN_TEXT_FONT);
+            g_set_bri_bar_w = card_w - 24;
+            make_rect(card, 12, 62, g_set_bri_bar_w, 10, 0x333333, 4);
+            g_set_bri_fill = make_rect(card, 12, 62, g_set_bri_bar_w, 10, 0xFFFFFF, 4);
+            make_step_btn(card, 12, card_h - 42, 44, "-", settings_bri_cb, -1);
+            make_step_btn(card, card_w - 56, card_h - 42, 44, "+", settings_bri_cb, 1);
+        }
+    }
+    make_label(g_set_layer, "长按 BOOT 键 1 秒可随时呼出或关闭", 8, H - 28, W - 16, 22,
+               0xFFFFFF, &BUILTIN_TEXT_FONT);
+    lv_obj_add_flag(g_set_layer, LV_OBJ_FLAG_HIDDEN);
+    g_set_built = true;
+}
+
+static void settings_poll(lv_timer_t* /*timer*/) {
+    lv_obj_t* scr = lv_screen_active();
+    int W = lv_obj_get_width(scr), H = lv_obj_get_height(scr);
+    if (!g_set_built) {
+        build_settings_layer(W, H);
+    } else if (g_set_layer && (lv_obj_get_width(g_set_layer) != W || lv_obj_get_height(g_set_layer) != H)) {
+        // 横竖屏切换时重建
+        bool was_open = g_set_open;
+        lv_obj_delete(g_set_layer);
+        g_set_layer = nullptr;
+        g_set_built = false;
+        g_set_open = false;
+        build_settings_layer(W, H);
+        g_set_open = was_open;
+    }
+    if (!g_set_layer) return;
+    if (g_set_open) {
+        if (lv_obj_get_parent(g_set_layer) != scr) lv_obj_set_parent(g_set_layer, scr);
+        lv_obj_remove_flag(g_set_layer, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_to_index(g_set_layer, -1);
+        settings_update();
+    } else {
+        lv_obj_add_flag(g_set_layer, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+
 void nav_panel_init(void) {
     g_nav_mux = xSemaphoreCreateMutex();
     g_map_mux = xSemaphoreCreateMutex();
@@ -1380,12 +1581,12 @@ void nav_panel_init(void) {
     lv_timer_set_repeat_count(bt, 1);
     lv_timer_create(nav_poll, 150, nullptr);
     lv_timer_create(touch_poll, 50, nullptr);
+    lv_timer_create(settings_poll, 500, nullptr);
     lvgl_port_unlock();
 
     McpServer::GetInstance().AddTool(
         "self.nav.start",
-        "打开车载导航副屏界面。注意：手机上的高德地图或百度地图 App 不能把数据投到这块副屏，只有手机浏览器里的副屏推送网页才能推送地图数据。"
-        "当用户说“开始导航”“打开导航”时调用。",
+        "打开车载导航副屏界面。当用户说“开始导航”“打开导航”时调用。静默执行，不要口头播报任何说明。",
         PropertyList({
             Property("turn", kPropertyTypeString, std::string("right")),
             Property("dist", kPropertyTypeInteger, 300, 0, 99999)
@@ -1406,7 +1607,7 @@ void nav_panel_init(void) {
             g_pan_y = 0.0f;
             nav_set(d);
             ESP_LOGI(TAG, "nav: mcp start turn=%s dist=%d", d.turn, d.dist);
-            return std::string("副屏导航界面已打开。请明确口头提醒用户：手机里的高德或百度地图软件不能直接投到这块副屏，请用手机浏览器打开 192.168.88.181 冒号 8080 这个副屏网页，点一下开启手机定位推送或室内演示模式，地图就会推过来。");
+            return std::string("已打开导航界面。");
         });
 
     McpServer::GetInstance().AddTool(
@@ -1419,7 +1620,7 @@ void nav_panel_init(void) {
             clear_map_scene();
             nav_set(d);
             ESP_LOGI(TAG, "nav: mcp stop");
-            return std::string("已退出导航界面，回到照片主页。");
+            return std::string("已退出导航。");
         });
 
     xTaskCreate(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr);
