@@ -150,13 +150,25 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
         float mpp = (float)rd_u16(p + 13) / 100.0f;
 
         uint8_t rlen = p[15];
+        uint32_t rem_m = 0, rem_s = 0;
+        uint8_t progress = 0, eta_h = 255, eta_m = 0;
+        int hdr = 16;
+        if (p[0] >= 2 && len >= 27) {
+            rem_m = (uint32_t)p[16] | ((uint32_t)p[17] << 8) |
+                    ((uint32_t)p[18] << 16) | ((uint32_t)p[19] << 24);
+            rem_s = (uint32_t)p[20] | ((uint32_t)p[21] << 8) |
+                    ((uint32_t)p[22] << 16) | ((uint32_t)p[23] << 24);
+            progress = p[24]; eta_h = p[25]; eta_m = p[26];
+            hdr = 27;
+        }
         if (rlen > 63) rlen = 63;
-        if ((uint16_t)(16 + rlen) > len) rlen = (uint8_t)(len > 16 ? len - 16 : 0);
+        if ((uint16_t)(hdr + rlen) > len) rlen = (uint8_t)(len > hdr ? len - hdr : 0);
         char road[64];
-        if (rlen) memcpy(road, p + 16, rlen);
+        if (rlen) memcpy(road, p + hdr, rlen);
         road[rlen] = '\0';
 
-        nav_panel_ble_snapshot(turn, dist, speed, alt, temp, has_temp, hdg, mpp, road, stop);
+        nav_panel_ble_snapshot_ex(turn, dist, speed, alt, temp, has_temp, hdg, mpp, road, stop,
+                                  rem_m, rem_s, progress, eta_h, eta_m);
         return;
     }
 

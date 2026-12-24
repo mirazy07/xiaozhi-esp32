@@ -88,6 +88,11 @@ struct NavData {
     bool fresh;
     bool manual;
     bool phone_data;    // 是否收到过手机推送数据（用于隐藏“请打开手机导航”提示卡）
+    uint32_t rem_m;     // 剩余里程（米）
+    uint32_t rem_s;     // 剩余时间（秒）
+    uint8_t progress;   // 行程进度 0..100
+    uint8_t eta_h;      // 预计到达时（255=无）
+    uint8_t eta_m;      // 预计到达分
 };
 
 struct RoadLine {
@@ -800,14 +805,28 @@ static void update_nav_widgets(const NavData& d) {
         else lv_obj_add_flag(g_tip_pill, LV_OBJ_FLAG_HIDDEN);
     }
 
-    // 底部左下角细长数据行（中文标签 + 数值）
+    // 底部左下角细长数据行（中文标签 + 数值）；有 Snap v2 行程数据时每 3 秒轮播
     static char last_telem[96] = "";
+    static uint32_t s_telem_page_ms = 0;
+    static int s_telem_page = 0;
+    uint32_t tnow = now_ms();
+    if (tnow - s_telem_page_ms >= 3000) {
+        s_telem_page_ms = tnow;
+        s_telem_page = 1 - s_telem_page;
+    }
     char tb[96];
     if (d.phone_data) {
-        char ts[12];
-        if (d.has_temp) snprintf(ts, sizeof(ts), "%dC", d.temp);
-        else strcpy(ts, "--C");
-        snprintf(tb, sizeof(tb), "车速%dkm/h 海拔%dm 温度%s", d.speed, d.alt, ts);
+        if (s_telem_page == 1 && d.rem_m > 0) {
+            int km10 = (int)((d.rem_m + 50) / 100);
+            int mins = (int)((d.rem_s + 30) / 60);
+            snprintf(tb, sizeof(tb), "余%d.%dkm 约%d分 进度%d%%",
+                     km10 / 10, km10 % 10, mins, (int)d.progress);
+        } else {
+            char ts[12];
+            if (d.has_temp) snprintf(ts, sizeof(ts), "%dC", d.temp);
+            else strcpy(ts, "--C");
+            snprintf(tb, sizeof(tb), "车速%dkm/h 海拔%dm 温度%s", d.speed, d.alt, ts);
+        }
     } else {
         strcpy(tb, "车速-- 海拔-- 温度--");
     }
@@ -1386,8 +1405,10 @@ static void nav_tcp_task(void* /*arg*/) {
 // ---------------------------------------------------------------------------
 // BLE 显示投影入口（由 nav_ble.cc 解码重组后调用，与 HTTP 共用同一套状态机）
 // ---------------------------------------------------------------------------
-void nav_panel_ble_snapshot(const char* turn, int dist, int speed, int alt, int temp,
-                            bool has_temp, float hdg, float mpp, const char* road, bool stop) {
+void nav_panel_ble_snapshot_ex(const char* turn, int dist, int speed, int alt, int temp,
+                               bool has_temp, float hdg, float mpp, const char* road, bool stop,
+                               uint32_t rem_m, uint32_t rem_s, uint8_t progress,
+                               uint8_t eta_h, uint8_t eta_m) {
     if (g_map && g_map_mux && xSemaphoreTake(g_map_mux, pdMS_TO_TICKS(30)) == pdTRUE) {
         if (hdg >= 0.0f && hdg < 360.0f) g_map->hdg = hdg;
         if (mpp >= 0.3f && mpp <= 50.0f) g_map->mpp = mpp;
@@ -1406,9 +1427,20 @@ void nav_panel_ble_snapshot(const char* turn, int dist, int speed, int alt, int 
     d.fresh = !stop;
     d.stop = stop;
     d.phone_data = !stop;
+    d.rem_m = rem_m;
+    d.rem_s = rem_s;
+    d.progress = progress;
+    d.eta_h = eta_h;
+    d.eta_m = eta_m;
     d.stamp_ms = now_ms();
     if (stop) clear_map_scene();
     nav_set(d);
+}
+
+void nav_panel_ble_snapshot(const char* turn, int dist, int speed, int alt, int temp,
+                            bool has_temp, float hdg, float mpp, const char* road, bool stop) {
+    nav_panel_ble_snapshot_ex(turn, dist, speed, alt, temp, has_temp, hdg, mpp, road, stop,
+                              0, 0, 0, 255, 0);
 }
 
 void nav_panel_ble_route(const int16_t* xy_pairs, int n_pts, float hdg, float mpp) {

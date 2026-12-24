@@ -7,5 +7,9 @@
 void nav_panel_init(void);
 void nav_settings_toggle(void);
 bool nav_settings_is_open(void);
+void nav_panel_ble_snapshot_ex(const char* turn, int dist, int speed, int alt, int temp,
+                               bool has_temp, float hdg, float mpp, const char* road, bool stop,
+                               unsigned int rem_m, unsigned int rem_s,
+                               unsigned char progress, unsigned char eta_h, unsigned char eta_m);
 
 #endif
