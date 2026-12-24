@@ -31,6 +31,7 @@ void nav_music_close_auto(void);
 void nav_panel_ble_music(const char* title, const char* artist, const char* lyric,
                          bool playing, const uint16_t* cover565);
 void nav_ble_send_music_cmd(uint8_t cmd);
+void nav_settings_set(bool open);
 
 // BLE 生命周期与诊断
 void nav_ble_init(void);

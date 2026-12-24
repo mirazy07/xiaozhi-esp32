@@ -268,9 +268,21 @@ private:
     }
 
     void InitializeButtons() {
-        boot_button_.OnLongPress([]() { nav_settings_toggle(); });
+        static volatile bool s_boot_long_fired = false;
+        boot_button_.OnPressDown([]() { s_boot_long_fired = false; });
+        // 长按 BOOT（1 秒）= 只切我们的设置面板，绝不触发小智
+        boot_button_.OnLongPress([]() {
+            s_boot_long_fired = true;
+            ESP_LOGI("CustomBoard", "BOOT long press -> settings toggle");
+            nav_settings_toggle();
+        });
+        // 短按 BOOT = 小智原快捷键，与设置面板完全分开；若刚发生过长按则忽略松手单击
         boot_button_.OnClick([this]() {
-            if (nav_music_toggle()) return;
+            if (s_boot_long_fired) {
+                s_boot_long_fired = false;
+                ESP_LOGI("CustomBoard", "ignore click right after long press");
+                return;
+            }
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();

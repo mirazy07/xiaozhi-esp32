@@ -173,6 +173,9 @@ static bool      g_music_open    = false;
 static bool      g_music_playing = false;
 static bool      g_music_has_cover = false;
 static bool      g_music_dirty = false;
+static lv_obj_t* g_set_layer = nullptr;
+static bool      g_set_open = false;
+static bool      g_set_built = false;
 static volatile bool     g_music_auto = false;
 static volatile uint32_t g_music_last_ms = 0;
 static char      g_music_title[81] = "";
@@ -1116,11 +1119,16 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     if (!g_portrait_on) enter_portrait();
     if (music_auto_live) g_music_open = true;
 
-    // 音乐页显隐与内容重绘（全部在 LVGL 定时器线程内执行，且置于导航层之上）
+    // 设置面板打开时，禁止导航/音乐层抢置顶，并始终保证设置层在最上面
+    if (g_set_open && g_set_layer) {
+        lv_obj_move_to_index(g_set_layer, -1);
+    }
+
+    // 音乐页显隐与内容重绘（全部在 LVGL 定时器线程内执行，且置于导航层之上、设置层之下）
     if (g_music_layer) {
         if (g_music_open) {
             lv_obj_remove_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_move_to_index(g_music_layer, -1);
+            if (!g_set_open) lv_obj_move_to_index(g_music_layer, -1);
             if (g_music_dirty) { g_music_dirty = false; music_redraw(); }
         } else {
             lv_obj_add_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
@@ -1133,8 +1141,11 @@ static void nav_poll(lv_timer_t* /*timer*/) {
         lv_obj_t* scr = lv_screen_active();
         if (lv_obj_get_parent(g_layer) != scr) lv_obj_set_parent(g_layer, scr);
         lv_obj_remove_flag(g_layer, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_to_index(g_layer, -1);
-        if (g_music_open && g_music_layer) lv_obj_move_to_index(g_music_layer, -1);
+        if (!g_set_open) {
+            lv_obj_move_to_index(g_layer, -1);
+            if (g_music_open && g_music_layer) lv_obj_move_to_index(g_music_layer, -1);
+        }
+        if (g_set_open && g_set_layer) lv_obj_move_to_index(g_set_layer, -1);
 
         update_nav_widgets(d);
     }
@@ -1410,6 +1421,15 @@ static void process_request(int fd, const char* req) {
         send_all_blocking(fd, r, n);
         return;
     }
+    if (strncmp(req, "GET /settings", 13) == 0) {
+        if (strstr(req, "open=1")) nav_settings_set(true);
+        else if (strstr(req, "open=0")) nav_settings_set(false);
+        else nav_settings_toggle();
+        const char* ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true}";
+        send_all_blocking(fd, ok, (int)strlen(ok));
+        return;
+    }
+
     if (strncmp(req, "GET /status", 11) == 0) {
         int roads_n = -1, route_pts = -1;
         if (g_map && g_map_mux && xSemaphoreTake(g_map_mux, pdMS_TO_TICKS(30)) == pdTRUE) {
@@ -1424,9 +1444,11 @@ static void process_request(int fd, const char* req) {
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
             "{\"ok\":true,\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
-            "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu}",
+            "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
+            "\"settings_open\":%d}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
-            ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age);
+            ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
+            (int)g_set_open);
         if (n < 0 || n > (int)sizeof(r)) n = (int)sizeof(r);
         send_all_blocking(fd, r, n);
         return;
@@ -1686,7 +1708,6 @@ void nav_panel_ble_roads(const NavBleRoad* roads, int road_cnt, float hdg, float
 
 LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 
-static lv_obj_t* g_set_layer = nullptr;
 static lv_obj_t* g_set_wifi = nullptr;
 static lv_obj_t* g_set_ip = nullptr;
 static lv_obj_t* g_set_rssi = nullptr;
@@ -1697,11 +1718,10 @@ static lv_obj_t* g_set_bri_val = nullptr;
 static lv_obj_t* g_set_bri_fill = nullptr;
 static int g_set_vol_bar_w = 100;
 static int g_set_bri_bar_w = 100;
-static bool g_set_open = false;
-static bool g_set_built = false;
 
 bool nav_settings_is_open(void) { return g_set_open; }
-void nav_settings_toggle(void) { g_set_open = !g_set_open; }
+void nav_settings_toggle(void) { g_set_open = !g_set_open; ESP_LOGI(TAG, "nav settings toggle -> %d", (int)g_set_open); }
+void nav_settings_set(bool open) { g_set_open = open; ESP_LOGI(TAG, "nav settings set -> %d", (int)g_set_open); }
 
 static void settings_update(void) {
     if (!g_set_open || !g_set_built) return;
@@ -1851,7 +1871,13 @@ static void build_settings_layer(int W, int H) {
 
 static void settings_poll(lv_timer_t* /*timer*/) {
     lv_obj_t* scr = lv_screen_active();
-    int W = lv_obj_get_width(scr), H = lv_obj_get_height(scr);
+    lv_display_t* disp = lv_display_get_default();
+    int W = (int)lv_display_get_horizontal_resolution(disp);
+    int H = (int)lv_display_get_vertical_resolution(disp);
+    if (W < 100 || H < 100) { W = lv_obj_get_width(scr); H = lv_obj_get_height(scr); }
+    if (lv_obj_get_width(scr) != W || lv_obj_get_height(scr) != H) {
+        lv_obj_set_size(scr, W, H);
+    }
     if (!g_set_built) {
         build_settings_layer(W, H);
     } else if (g_set_layer && (lv_obj_get_width(g_set_layer) != W || lv_obj_get_height(g_set_layer) != H)) {
@@ -1865,14 +1891,25 @@ static void settings_poll(lv_timer_t* /*timer*/) {
         g_set_open = was_open;
     }
     if (!g_set_layer) return;
+    static bool s_last_logged_open = false;
     if (g_set_open) {
         if (lv_obj_get_parent(g_set_layer) != scr) lv_obj_set_parent(g_set_layer, scr);
+        lv_obj_set_pos(g_set_layer, 0, 0);
+        lv_obj_set_size(g_set_layer, W, H);
         lv_obj_remove_flag(g_set_layer, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_to_index(g_set_layer, -1);
         settings_update();
+        if (!s_last_logged_open) {
+            ESP_LOGI(TAG, "settings layer SHOWN %dx%d index=%d child_cnt=%d",
+                     W, H, (int)lv_obj_get_index(g_set_layer), (int)lv_obj_get_child_count(scr));
+        }
+    } else if (s_last_logged_open) {
+        lv_obj_add_flag(g_set_layer, LV_OBJ_FLAG_HIDDEN);
+        ESP_LOGI(TAG, "settings layer hidden");
     } else {
         lv_obj_add_flag(g_set_layer, LV_OBJ_FLAG_HIDDEN);
     }
+    s_last_logged_open = g_set_open;
 }
 
 

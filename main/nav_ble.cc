@@ -246,6 +246,14 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
         nav_panel_ble_music(title, artist, lyric, (flags & 0x01) != 0, cov);
         return;
     }
+    if (type == 0x16) {
+        // 设置面板远程开关：[cmd] 0=关闭 1=打开 2=切换
+        if (len < 1) return;
+        if (p[0] == 1) nav_settings_set(true);
+        else if (p[0] == 0) nav_settings_set(false);
+        else nav_settings_toggle();
+        return;
+    }
 }
 
 void nav_ble_send_music_cmd(uint8_t cmd) {
