@@ -2,7 +2,7 @@ package com.mirazy.navbridge;
 
 /** 跨服务共享的最新状态（内存 volatile） */
 public class NavStore {
-    public static final String APP_VER = "2.0";
+    public static final String APP_VER = "2.1";
 
     // 保留兼容字段（旧解析类引用，v2.0 主流程不依赖通知）
     public static volatile NavParser.Result latestNav = null;
