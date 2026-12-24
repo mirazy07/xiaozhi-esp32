@@ -1084,7 +1084,7 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                 for (int i = 0; i < s_set_btn_cnt; i++) {
                     if (tap_obj_at(s_set_btns[i], lx, ly)) break;
                 }
-            } else if (g_music_open && (g_music_manual || !g_portrait_on || !g_layer || lv_obj_has_flag(g_layer, LV_OBJ_FLAG_HIDDEN))) {
+            } else if (g_music_open) {
                 bool hit = false;
                 for (int i = 0; i < 3; i++) if (tap_obj_at(s_music_btns[i], lx, ly)) { hit = true; break; }
                 // 点音乐页顶部标题条 = 关闭音乐页返回
@@ -1703,8 +1703,8 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
     }
     g_music_dirty = true;
     g_music_last_ms = now_ms();
-    if (playing && g_music_title[0]) g_music_auto = true;
-    else if (!playing) g_music_auto = false;
+    // 暂停时保留音乐页（g_music_auto 由歌名是否为空决定），只有歌单清空/断开蓝牙才自动退出
+    g_music_auto = (g_music_title[0] != '\0');
     ESP_LOGI(TAG, "music: %s - %s playing=%d cover=%d",
              g_music_title, g_music_artist, (int)g_music_playing, (int)g_music_has_cover);
 }
