@@ -130,6 +130,7 @@ static lv_obj_t* g_road_canvas = nullptr;
 static uint8_t*  g_road_buf    = nullptr;
 static lv_draw_buf_t* g_road_db = nullptr;
 static int       g_road_stride_px = 296;
+static int       g_road_w      = 186;
 static lv_obj_t* g_dist_label  = nullptr;
 static lv_obj_t* g_telem_label = nullptr;
 static lv_obj_t* g_telem_canvas = nullptr;
@@ -148,6 +149,10 @@ static bool      g_overview     = false;
 static bool      g_ready       = false;
 static bool      g_portrait_on = false;
 static int       g_last_arrow  = -1;
+static lv_obj_t* g_turn_icon   = nullptr;
+static bool      g_overview_dirty = true;
+static uint8_t*  g_ov_buf      = nullptr;
+static int       g_ov_stride   = 66;
 static int       g_last_dot_state = -1;
 
 // 地图缩放/平移状态
@@ -470,8 +475,8 @@ static void on_map_draw(lv_event_t* e) {
             if (y < miny) miny = y;
             if (y > maxy) maxy = y;
         }
-        const float sx0 = 14.0f, sx1 = lw - 14.0f;
-        const float sy0 = 104.0f, sy1 = lh - 10.0f;
+        const float sx0 = 22.0f, sx1 = lw - 22.0f;
+        const float sy0 = 156.0f, sy1 = lh - 56.0f;
         float bw = maxx - minx, bh = maxy - miny;
         if (bw > 1.0f || bh > 1.0f) {
             float fit = fminf((sx1 - sx0) / (bw > 1.0f ? bw : 1.0f),
@@ -484,11 +489,11 @@ static void on_map_draw(lv_event_t* e) {
 
     // 1) 周边道路：按等级从小路到大路分 4 遍画，大路干净地压在小路上方（moto-gps 路宽分级思路）
     for (int pass_cls = 1; pass_cls <= 4; pass_cls++) {
-        lv_color_t col = lv_color_hex(0x3A4350);
+        lv_color_t col = lv_color_hex(0x2B3033);
         int32_t wpx = 2;
-        if (pass_cls == 2)      { col = lv_color_hex(0x4A5566); wpx = 2; }
-        else if (pass_cls == 3) { col = lv_color_hex(0x626F80); wpx = 3; }
-        else if (pass_cls == 4) { col = lv_color_hex(0x7C8898); wpx = 4; }
+        if (pass_cls == 2)      { col = lv_color_hex(0x3E454B); wpx = 2; }
+        else if (pass_cls == 3) { col = lv_color_hex(0x565F66); wpx = 3; }
+        else if (pass_cls == 4) { col = lv_color_hex(0x6E787F); wpx = 4; }
         for (int i = 0; i < g_map->road_cnt && i < MAP_MAX_ROADS; i++) {
             const RoadLine& r = g_map->roads[i];
             if (r.n < 2) continue;
@@ -501,12 +506,12 @@ static void on_map_draw(lv_event_t* e) {
         }
     }
 
-    // 2) 规划路线：深色描边底（10px）+ 亮白主路线（5px），moto-gps 经典双遍画法
+    // 2) 规划路线：MOTO 原版 12px kGraphite 底影 + 6px kWhite 主芯
     if (g_map->route_n >= 2) {
         draw_poly_native(layer, g_map->rx, g_map->ry, g_map->route_n, ox, oy, ch, sh, ppm,
-                         area.x1, area.y1, lw, lh, lv_color_hex(0x1B2432), 10);
+                         area.x1, area.y1, lw, lh, lv_color_hex(0x303539), 12);
         draw_poly_native(layer, g_map->rx, g_map->ry, g_map->route_n, ox, oy, ch, sh, ppm,
-                         area.x1, area.y1, lw, lh, lv_color_hex(0xF3F4EF), 5);
+                         area.x1, area.y1, lw, lh, lv_color_hex(0xF3F4EF), 6);
 
         // 终点小菱形标记（2 个三角形拼合）
         float east = (float)g_map->rx[g_map->route_n - 1];
@@ -518,6 +523,15 @@ static void on_map_draw(lv_event_t* e) {
             lv_draw_triangle_dsc_t tri;
             lv_draw_triangle_dsc_init(&tri);
             tri.opa = LV_OPA_COVER;
+            tri.color = lv_color_hex(0x050607);
+            tri.p[0].x = (lv_value_precise_t)ex; tri.p[0].y = (lv_value_precise_t)(ey - 10);
+            tri.p[1].x = (lv_value_precise_t)(ex - 8); tri.p[1].y = (lv_value_precise_t)ey;
+            tri.p[2].x = (lv_value_precise_t)ex; tri.p[2].y = (lv_value_precise_t)(ey + 10);
+            lv_draw_triangle(layer, &tri);
+            tri.p[0].y = (lv_value_precise_t)(ey - 10);
+            tri.p[1].x = (lv_value_precise_t)(ex + 8);
+            tri.p[2].y = (lv_value_precise_t)(ey + 10);
+            lv_draw_triangle(layer, &tri);
             tri.color = lv_color_hex(0xFF4B43);
             tri.p[0].x = (lv_value_precise_t)ex;
             tri.p[0].y = (lv_value_precise_t)(ey - 7);
@@ -536,19 +550,30 @@ static void on_map_draw(lv_event_t* e) {
         }
     }
 
-    // 3) 指北针（左上角，随航向旋转，红色指向正北）
+    // 3) 指北针：右下角石墨细环 + 红北极针/灰南极针（避开左上与右上 HUD）
     {
-        float ncx = (float)area.x1 + 294.0f;
-        float ncy = (float)area.y1 + 86.0f;
+        float ncx = (float)area.x1 + 292.0f;
+        float ncy = (float)area.y1 + 446.0f;
         float nx = -sh;
         float ny = -ch;
+        lv_draw_rect_dsc_t rd;
+        lv_draw_rect_dsc_init(&rd);
+        rd.radius = LV_RADIUS_CIRCLE;
+        rd.bg_color = lv_color_hex(0x303539);
+        rd.bg_opa = LV_OPA_COVER;
+        rd.border_opa = LV_OPA_TRANSP;
+        lv_area_t ra = {(int32_t)(ncx - 14), (int32_t)(ncy - 14), (int32_t)(ncx + 14), (int32_t)(ncy + 14)};
+        lv_draw_rect(layer, &rd, &ra);
+        rd.bg_color = lv_color_hex(0x0B0E10);
+        lv_area_t ra2 = {(int32_t)(ncx - 11), (int32_t)(ncy - 11), (int32_t)(ncx + 11), (int32_t)(ncy + 11)};
+        lv_draw_rect(layer, &rd, &ra2);
         lv_draw_line_dsc_t cl;
         lv_draw_line_dsc_init(&cl);
         cl.opa = LV_OPA_COVER;
         cl.round_start = 1;
         cl.round_end = 1;
-        cl.width = 2;
-        cl.color = lv_color_hex(0x687078);
+        cl.width = 3;
+        cl.color = lv_color_hex(0x787E7F);
         cl.p1.x = (lv_value_precise_t)ncx;
         cl.p1.y = (lv_value_precise_t)ncy;
         cl.p2.x = (lv_value_precise_t)(ncx - nx * 8.0f);
@@ -556,8 +581,8 @@ static void on_map_draw(lv_event_t* e) {
         lv_draw_line(layer, &cl);
         cl.width = 3;
         cl.color = lv_color_hex(0xFF4B43);
-        cl.p2.x = (lv_value_precise_t)(ncx + nx * 11.0f);
-        cl.p2.y = (lv_value_precise_t)(ncy + ny * 11.0f);
+        cl.p2.x = (lv_value_precise_t)(ncx + nx * 10.0f);
+        cl.p2.y = (lv_value_precise_t)(ncy + ny * 10.0f);
         lv_draw_line(layer, &cl);
     }
 
@@ -568,16 +593,16 @@ static void on_map_draw(lv_event_t* e) {
         lv_draw_triangle_dsc_t tri;
         lv_draw_triangle_dsc_init(&tri);
         tri.opa = LV_OPA_COVER;
-        tri.color = lv_color_hex(0x07090C);
+        tri.color = lv_color_hex(0x050607);
         tri.p[0].x = (lv_value_precise_t)cx;
-        tri.p[0].y = (lv_value_precise_t)(cy - 15);
-        tri.p[1].x = (lv_value_precise_t)(cx - 12);
-        tri.p[1].y = (lv_value_precise_t)(cy + 11);
-        tri.p[2].x = (lv_value_precise_t)(cx + 12);
-        tri.p[2].y = (lv_value_precise_t)(cy + 11);
+        tri.p[0].y = (lv_value_precise_t)(cy - 16);
+        tri.p[1].x = (lv_value_precise_t)(cx - 13);
+        tri.p[1].y = (lv_value_precise_t)(cy + 12);
+        tri.p[2].x = (lv_value_precise_t)(cx + 13);
+        tri.p[2].y = (lv_value_precise_t)(cy + 12);
         lv_draw_triangle(layer, &tri);
 
-        tri.color = lv_color_hex(0x4DA3FF);
+        tri.color = lv_color_hex(0xF3F4EF);
         tri.p[0].x = (lv_value_precise_t)cx;
         tri.p[0].y = (lv_value_precise_t)(cy - 11);
         tri.p[1].x = (lv_value_precise_t)(cx - 8);
@@ -597,7 +622,7 @@ static void set_overview(bool on) {
         g_pan_x = 0.0f;
         g_pan_y = 0.0f;
     }
-    if (g_overview_lab) lv_label_set_text(g_overview_lab, on ? "跟随" : "全览");
+    g_overview_dirty = true;
     g_map_dirty = true;
 }
 
@@ -675,14 +700,23 @@ static void on_zoom_btn(lv_event_t* e) {
 }
 
 static lv_obj_t* make_zoom_btn(lv_obj_t* parent, int x, int y, const char* txt, int dir) {
-    lv_obj_t* b = make_rect(parent, x, y, 30, 30, 0x000000, 8);
-    lv_obj_set_style_border_width(b, 1, 0);
-    lv_obj_set_style_border_color(b, lv_color_hex(0x36465E), 0);
+    (void)txt;
+    lv_obj_t* b = make_rect(parent, x, y, 34, 34, 0x1E2327, LV_RADIUS_CIRCLE);
+    lv_obj_set_style_border_width(b, 2, 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(0x303539), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x1E2327), LV_STATE_PRESSED);
+    lv_obj_set_style_recolor_opa(b, LV_OPA_TRANSP, LV_STATE_PRESSED);
+    lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(b, on_zoom_btn, LV_EVENT_CLICKED, (void*)(intptr_t)dir);
     if (dir > 0) s_zoom_in_btn = b; else s_zoom_out_btn = b;
-    lv_obj_t* l = make_label(b, txt, 0, 2, 30, 26, 0xFFFFFF, &font_noto_sans_basic_16_4);
-    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    // 矢量 + / - 符号（圆角小矩形拼合，不依赖字体字模）
+    lv_obj_t* hb = make_rect(b, 9, 15, 16, 4, 0xF3F4EF, 2);
+    lv_obj_remove_flag(hb, LV_OBJ_FLAG_CLICKABLE);
+    if (dir > 0) {
+        lv_obj_t* vb = make_rect(b, 15, 9, 4, 16, 0xF3F4EF, 2);
+        lv_obj_remove_flag(vb, LV_OBJ_FLAG_CLICKABLE);
+    }
     return b;
 }
 
@@ -991,6 +1025,53 @@ static lv_obj_t* make_vec_icon(lv_obj_t* parent, int x, int y, int w, int h,
     return o;
 }
 
+static int s_turn_icon_ti = 2;
+static void on_turn_icon_draw(lv_event_t* e) {
+    if (lv_event_get_code(e) != LV_EVENT_DRAW_MAIN) return;
+    lv_obj_t* obj = lv_event_get_target_obj(e);
+    lv_layer_t* layer = lv_event_get_layer(e);
+    if (!obj || !layer) return;
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    float cx = (float)a.x1 + (float)lv_area_get_width(&a) * 0.5f;
+    float cy = (float)a.y1 + (float)lv_area_get_height(&a) * 0.5f;
+    float s = (float)lv_area_get_width(&a) / 48.0f;
+    lv_color_t col = lv_color_hex(0xB8EDF5); // kIce 主色
+    int w = (int)(5.5f * s + 0.5f);
+    int ti = s_turn_icon_ti;
+    if (ti == 0) { // 右转
+        vline_seg(layer, col, w, cx - 14 * s, cy + 16 * s, cx - 14 * s, cy - 5 * s);
+        vline_seg(layer, col, w, cx - 14 * s, cy - 5 * s, cx + 8 * s, cy - 5 * s);
+        vtri(layer, col, cx + 6 * s, cy - 15 * s, cx + 20 * s, cy - 5 * s, cx + 6 * s, cy + 5 * s);
+    } else if (ti == 1) { // 左转
+        vline_seg(layer, col, w, cx + 14 * s, cy + 16 * s, cx + 14 * s, cy - 5 * s);
+        vline_seg(layer, col, w, cx + 14 * s, cy - 5 * s, cx - 8 * s, cy - 5 * s);
+        vtri(layer, col, cx - 6 * s, cy - 15 * s, cx - 20 * s, cy - 5 * s, cx - 6 * s, cy + 5 * s);
+    } else if (ti == 3) { // 掉头（左 U 型圆头）
+        vline_seg(layer, col, w, cx + 11 * s, cy + 16 * s, cx + 11 * s, cy - 4 * s);
+        vline_seg(layer, col, w, cx + 11 * s, cy - 4 * s, cx + 8 * s, cy - 13 * s);
+        vline_seg(layer, col, w, cx + 8 * s, cy - 13 * s, cx, cy - 16 * s);
+        vline_seg(layer, col, w, cx, cy - 16 * s, cx - 8 * s, cy - 13 * s);
+        vline_seg(layer, col, w, cx - 8 * s, cy - 13 * s, cx - 11 * s, cy - 4 * s);
+        vline_seg(layer, col, w, cx - 11 * s, cy - 4 * s, cx - 11 * s, cy + 2 * s);
+        vtri(layer, col, cx - 20 * s, cy - 1 * s, cx - 2 * s, cy - 1 * s, cx - 11 * s, cy + 12 * s);
+    } else if (ti == 4) { // 到达旗
+        vline_seg(layer, col, (int)(3.5f * s + 0.5f), cx - 10 * s, cy - 17 * s, cx - 10 * s, cy + 16 * s);
+        vtri(layer, col, cx - 6 * s, cy - 15 * s, cx + 15 * s, cy - 7 * s, cx - 6 * s, cy + 1 * s);
+    } else { // 直行
+        vline_seg(layer, col, w, cx, cy + 16 * s, cx, cy - 6 * s);
+        vtri(layer, col, cx - 11 * s, cy - 5 * s, cx, cy - 18 * s, cx + 11 * s, cy - 5 * s);
+    }
+}
+
+static lv_obj_t* make_turn_icon(lv_obj_t* parent, int x, int y, int w, int h) {
+    lv_obj_t* o = make_rect(parent, x, y, w, h, 0x13171A, 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(o, on_turn_icon_draw, LV_EVENT_DRAW_MAIN, nullptr);
+    return o;
+}
+
 static lv_obj_t* moto_round_btn(lv_obj_t* parent, int x, int y, int d,
                                 uint32_t bg, uint32_t border, int bw) {
     lv_obj_t* b = make_rect(parent, x, y, d, d, bg, LV_RADIUS_CIRCLE);
@@ -1118,7 +1199,7 @@ static void build_layer(lv_timer_t* /*timer*/) {
     g_layer = lv_obj_create(scr);
     lv_obj_set_size(g_layer, NAV_W, NAV_H);
     lv_obj_set_pos(g_layer, 0, 0);
-    lv_obj_set_style_bg_color(g_layer, lv_color_hex(0x090D14), 0);
+    lv_obj_set_style_bg_color(g_layer, lv_color_hex(MC_BG), 0);
     lv_obj_set_style_bg_opa(g_layer, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(g_layer, 0, 0);
     lv_obj_set_style_pad_all(g_layer, 0, 0);
@@ -1126,8 +1207,8 @@ static void build_layer(lv_timer_t* /*timer*/) {
     lv_obj_remove_flag(g_layer, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(g_layer, LV_OBJ_FLAG_CLICKABLE);
 
-    // 1) 全屏地图底层：320x480 铺满整块屏幕，所有提示卡悬浮于地图之上
-    g_map_card = make_rect(g_layer, 0, 0, NAV_W, NAV_H, 0x090D14, 0);
+    // 1) 全屏地图底层：320x480 纯黑地图底，所有提示卡悬浮于地图之上
+    g_map_card = make_rect(g_layer, 0, 0, NAV_W, NAV_H, MC_BG, 0);
     lv_obj_set_style_border_width(g_map_card, 0, 0);
     lv_obj_remove_flag(g_map_card, LV_OBJ_FLAG_CLICKABLE);
 
@@ -1140,84 +1221,59 @@ static void build_layer(lv_timer_t* /*timer*/) {
     lv_obj_add_event_cb(g_map_obj, on_map_draw, LV_EVENT_DRAW_MAIN, nullptr);
     lv_obj_add_event_cb(g_map_obj, on_map_double_click, LV_EVENT_DOUBLE_CLICKED, nullptr);
 
-    // 2) 左上角迷你方向浮层：118x62 像素（仅占屏幕面积约 4.8%，远小于六分之一）
-    lv_obj_t* badge = make_rect(g_layer, 6, 6, 118, 62, 0x000000, 8);
-    lv_obj_set_style_border_width(badge, 1, 0);
-    lv_obj_set_style_border_color(badge, lv_color_hex(0x2E3A4E), 0);
-    lv_obj_remove_flag(badge, LV_OBJ_FLAG_CLICKABLE);
+    // 2) 左上 MOTO 矢量转向卡：206x92 石墨圆角卡，纯矢量冰青转向图标 + 大号距离 + 路名
+    lv_obj_t* badge = make_rect(g_layer, 10, 10, 206, 92, MC_CARD, 16);
+    moto_style_obj(badge, MC_CARD, MC_GRAF, 2, 16);
 
-    g_arrow = make_img(badge, NAV_BMP_ARROW_SM[2], 7, 6);
-    g_dist_prefix_buf = (uint8_t*)heap_caps_aligned_alloc(64, 32 * 2 * 24 + 4096, MALLOC_CAP_SPIRAM);
-    g_dist_prefix = lv_canvas_create(badge);
-    if (g_dist_prefix_buf && g_dist_prefix) {
-        lv_canvas_set_buffer(g_dist_prefix, g_dist_prefix_buf, 16, 20, LV_COLOR_FORMAT_RGB565);
-        uint16_t* d = (uint16_t*)g_dist_prefix_buf;
-        for (int yy = 0; yy < 20; yy++)
-            for (int xx = 0; xx < 16; xx++) d[yy * 16 + xx] = g_col_bg;
-        draw_cjk_text(d, 16, 16, 20, 0, 0, "距", rgb565(255, 255, 255), true);
-        lv_obj_set_pos(g_dist_prefix, 46, 6);
-        lv_obj_remove_flag(g_dist_prefix, LV_OBJ_FLAG_CLICKABLE);
-    }
-    g_dist_label = make_label(badge, "--", 64, 5, 52, 22, 0xFFFFFF, &font_noto_sans_basic_16_4);
+    s_turn_icon_ti = 2;
+    g_turn_icon = make_turn_icon(badge, 10, 10, 48, 48);
+
+    g_dist_label = make_label(badge, "--", 68, 24, 132, 24, MC_WHITE, &font_noto_sans_basic_16_4);
     lv_label_set_long_mode(g_dist_label, LV_LABEL_LONG_CLIP);
-    lv_obj_set_style_text_letter_space(g_dist_label, 0, 0);
+    lv_obj_set_style_text_letter_space(g_dist_label, 1, 0);
     lv_obj_set_style_text_align(g_dist_label, LV_TEXT_ALIGN_LEFT, 0);
+    g_dist_prefix = nullptr;
 
-    // 迷你字幕行画布 112x20（位于 badge 内 (3,34)，优先显示中文路名）
-    g_road_buf = (uint8_t*)heap_caps_aligned_alloc(64, 160 * 2 * 24 + 8192, MALLOC_CAP_SPIRAM);
-    g_road_canvas = lv_canvas_create(badge);
-    if (g_road_buf && g_road_canvas) {
-        lv_canvas_set_buffer(g_road_canvas, g_road_buf, 112, 20, LV_COLOR_FORMAT_RGB565);
-        g_road_db = lv_canvas_get_draw_buf(g_road_canvas);
-        if (g_road_db && g_road_db->header.stride) g_road_stride_px = (int)(g_road_db->header.stride / 2);
-        if (g_road_db) g_road_buf = (uint8_t*)g_road_db->data;
-        lv_obj_set_pos(g_road_canvas, 3, 34);
-        lv_obj_remove_flag(g_road_canvas, LV_OBJ_FLAG_CLICKABLE);
-    }
+    // 字幕行画布 186x24（转向词冰青 + 中文路名暖白，底色与卡片 MC_CARD 完全一致）
+    g_road_buf = nullptr;
+    g_road_canvas = moto_make_cjk(badge, 10, 62, 186, 24, "请推送",
+                                  MC_WHITE, MC_CARD, false, true, &g_road_buf, &g_road_stride_px);
+    g_road_db = g_road_canvas ? lv_canvas_get_draw_buf(g_road_canvas) : nullptr;
+    g_road_w = 186;
 
-    // 3) 右上角缩放按钮 + 链路状态点（浮在地图上，不阻挡其余区域手势）
-    g_overview_btn = make_rect(g_layer, 164, 8, 70, 30, 0x000000, 8);
-    lv_obj_set_style_border_width(g_overview_btn, 1, 0);
-    lv_obj_set_style_border_color(g_overview_btn, lv_color_hex(0x4A7CC8), 0);
+    // 3) 右上角 MOTO 石墨圆钮（缩放）+ 全览/跟随胶囊（CJK 点阵，修复中文字库缺字）
+    make_zoom_btn(g_layer, 232, 12, "+", 1);
+    make_zoom_btn(g_layer, 274, 12, "-", -1);
+    g_overview_btn = make_rect(g_layer, 234, 52, 74, 32, MC_PANEL, 16);
+    moto_style_obj(g_overview_btn, MC_PANEL, MC_GRAF, 2, 16);
     lv_obj_add_flag(g_overview_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(g_overview_btn, on_overview_btn, LV_EVENT_CLICKED, nullptr);
-    g_overview_lab = make_label(g_overview_btn, "全览", 0, 2, 70, 26, 0xFFFFFF, &font_noto_sans_basic_16_4);
-    lv_obj_set_style_text_align(g_overview_lab, LV_TEXT_ALIGN_CENTER, 0);
-    make_zoom_btn(g_layer, 242, 8, "+", 1);
-    make_zoom_btn(g_layer, 278, 8, "-", -1);
-    g_dot = make_rect(g_layer, 252, 44, 8, 8, 0xE6C84F, 4);
+    g_overview_lab = moto_make_cjk(g_overview_btn, 4, 4, 66, 24, "全览",
+                                   MC_WHITE, MC_PANEL, true, true, &g_ov_buf, &g_ov_stride);
+    g_overview_dirty = true;
+
+    // 4) 紧贴左上转向卡下方的胶囊仪表条：206x28，左端内嵌链路状态点，右侧中文数据
+    lv_obj_t* tp = make_rect(g_layer, 10, 108, 206, 28, MC_CARD, 14);
+    moto_style_obj(tp, MC_CARD, MC_GRAF, 1, 14);
+    g_dot = make_rect(tp, 10, 10, 8, 8, MC_AMBER, LV_RADIUS_CIRCLE);
     lv_obj_remove_flag(g_dot, LV_OBJ_FLAG_CLICKABLE);
 
-    // 4) 紧贴左上角迷你卡正下方的微仪表条：220x22，只占 1 行高度（车速/海拔/温度带中文标签）
-    lv_obj_t* tp = make_rect(g_layer, 6, 72, 220, 22, 0x000000, 6);
-    lv_obj_set_style_border_width(tp, 1, 0);
-    lv_obj_set_style_border_color(tp, lv_color_hex(0x2E3A4E), 0);
-    lv_obj_remove_flag(tp, LV_OBJ_FLAG_CLICKABLE);
-    g_telem_buf = (uint8_t*)heap_caps_aligned_alloc(64, 240 * 2 * 24 + 8192, MALLOC_CAP_SPIRAM);
-    g_telem_canvas = lv_canvas_create(tp);
-    if (g_telem_buf && g_telem_canvas) {
-        lv_canvas_set_buffer(g_telem_canvas, g_telem_buf, 216, 20, LV_COLOR_FORMAT_RGB565);
-        lv_draw_buf_t* db = lv_canvas_get_draw_buf(g_telem_canvas);
-        if (db && db->header.stride) g_telem_stride = (int)(db->header.stride / 2);
-        if (db) g_telem_buf = (uint8_t*)db->data;
-        lv_obj_set_pos(g_telem_canvas, 2, 0);
-        lv_obj_remove_flag(g_telem_canvas, LV_OBJ_FLAG_CLICKABLE);
-    }
+    g_telem_buf = nullptr;
+    g_telem_canvas = moto_make_cjk(tp, 24, 3, 176, 22, "等待手机连接",
+                                   MC_SOFT, MC_CARD, false, false, &g_telem_buf, &g_telem_stride);
     g_telem_label = nullptr;
 
     // 5) 提示卡：仅未收到手机数据时悬浮在地图下方空白处
-    g_tip_pill = make_rect(g_layer, 40, 398, 240, 28, 0x141E2E, 14);
-    lv_obj_set_style_border_width(g_tip_pill, 1, 0);
-    lv_obj_set_style_border_color(g_tip_pill, lv_color_hex(0x3D7BE0), 0);
-    lv_obj_remove_flag(g_tip_pill, LV_OBJ_FLAG_CLICKABLE);
-    make_img(g_tip_pill, NAV_BMP_TIP, (240 - NAV_BMP_TIP.w) / 2, (28 - NAV_BMP_TIP.h) / 2);
+    g_tip_pill = make_rect(g_layer, 24, 396, 236, 28, MC_CARD, 14);
+    moto_style_obj(g_tip_pill, MC_CARD, MC_GRAF, 1, 14);
+    make_img(g_tip_pill, NAV_BMP_TIP, (236 - NAV_BMP_TIP.w) / 2, (28 - NAV_BMP_TIP.h) / 2);
     lv_obj_add_flag(g_tip_pill, LV_OBJ_FLAG_HIDDEN);
 
     build_music_layer(scr);
     lv_obj_add_flag(g_layer, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_to_index(g_layer, -1);
     g_ready = true;
-    ESP_LOGI(TAG, "nav layer built (full-screen map + 118x62 mini HUD, stride px=%d)", g_road_stride_px);
+    ESP_LOGI(TAG, "nav layer built (MOTO vector HUD + graphite roads, stride px=%d)", g_road_stride_px);
 }
 
 // ---------------------------------------------------------------------------
@@ -1230,11 +1286,22 @@ static void set_label_if_changed(lv_obj_t* lab, const char* s) {
 static void update_nav_widgets(const NavData& d) {
     int ti = turn_index(d.turn);
     if (ti != g_last_arrow) {
-        lv_image_set_src(g_arrow, NAV_BMP_ARROW_SM[ti].dsc);
         g_last_arrow = ti;
+        s_turn_icon_ti = ti;
+        if (g_turn_icon) lv_obj_invalidate(g_turn_icon);
     }
 
-    // 迷你距离文本（纯 ASCII，16px 内置字体）
+    if (g_overview_dirty) {
+        g_overview_dirty = false;
+        moto_canvas_text(g_overview_lab, g_ov_buf, g_ov_stride, 66, 24, MC_PANEL,
+                         g_overview ? "跟随" : "全览", g_overview ? MC_ICE : MC_WHITE, true, true);
+        if (g_overview_btn) {
+            lv_obj_set_style_border_color(g_overview_btn,
+                lv_color_hex(g_overview ? MC_ICE : MC_GRAF), 0);
+        }
+    }
+
+    // 距离读数（纯 ASCII 16px 内置字体，暖白）
     static char last_dist_s[24] = "";
     char ds[24];
     if (!d.phone_data) {
@@ -1250,37 +1317,28 @@ static void update_nav_widgets(const NavData& d) {
         lv_label_set_text(g_dist_label, ds);
     }
 
-    // 迷你字幕行：转向中文 + 空格 + 中文路名（全部走修好的 16px 汉字字库）
-    static char last_line[128] = "";
+    // 转向副行：冰青转向词 + 暖白中文路名（全部落在 MC_CARD 同色底上，无色块）
+    static char last_tc[16] = "";
+    static char last_road[96] = "";
     static const char* const kTurnCn[5] = {"右转", "左转", "直行", "掉头", "到达"};
-    const char* tc = kTurnCn[(ti >= 0 && ti < 5) ? ti : 2];
-    char line_utf8[128];
-    if (d.phone_data) {
-        if (d.road[0]) {
-            // 优先保证路名完整：短路名带转向，长路名只显示路名
-            int road_px = 0;
-            for (const char* p = d.road; *p; ) {
-                uint32_t cp = utf8_next(&p);
-                const NavGlyph* g = find_glyph((uint16_t)cp);
-                road_px += g ? g->adv : 10;
-            }
-            if (road_px <= 76) snprintf(line_utf8, sizeof(line_utf8), "%s %s", tc, d.road);
-            else snprintf(line_utf8, sizeof(line_utf8), "%s", d.road);
-        } else snprintf(line_utf8, sizeof(line_utf8), "%s", tc);
-    } else {
-        strcpy(line_utf8, "请推送");
-    }
-    if (strcmp(line_utf8, last_line) != 0) {
-        strncpy(last_line, line_utf8, sizeof(last_line) - 1);
-        last_line[sizeof(last_line) - 1] = '\0';
+    const char* tc = d.phone_data ? kTurnCn[(ti >= 0 && ti < 5) ? ti : 2] : "";
+    const char* road = (d.phone_data && d.road[0]) ? d.road : (d.phone_data ? "" : "请推送");
+    if (strcmp(tc, last_tc) != 0 || strcmp(road, last_road) != 0) {
+        strncpy(last_tc, tc, sizeof(last_tc) - 1);
+        strncpy(last_road, road, sizeof(last_road) - 1);
         if (g_road_canvas && g_road_buf) {
+            int w = g_road_w;
+            int h = 24;
+            moto_fill_buf(g_road_buf, g_road_stride_px, w, h, mc565(MC_CARD));
             uint16_t* dst = (uint16_t*)g_road_buf;
-            for (int yy = 0; yy < 20; yy++) {
-                uint16_t* row = dst + yy * g_road_stride_px;
-                for (int xx = 0; xx < 112; xx++) row[xx] = g_col_bg;
+            int x = 0;
+            if (tc[0]) {
+                draw_cjk_text(dst, g_road_stride_px, w, h, 0, 0, tc, mc565(MC_ICE), true);
+                x = draw_cjk_text(dst, g_road_stride_px, w, h, 0, 0, tc, mc565(MC_ICE), false) + 8;
             }
-            draw_cjk_text(dst, g_road_stride_px, 110, 20, 1, 0, line_utf8, rgb565(255, 255, 255), true);
-            lv_canvas_set_buffer(g_road_canvas, g_road_buf, 112, 20, LV_COLOR_FORMAT_RGB565);
+            if (road[0] && x < w - 12) {
+                draw_cjk_text(dst, g_road_stride_px, w, h, x, 0, road, mc565(MC_WHITE), true);
+            }
             lv_obj_invalidate(g_road_canvas);
         }
     }
@@ -1289,7 +1347,7 @@ static void update_nav_widgets(const NavData& d) {
     int dot_state = d.phone_data ? 1 : 0;
     if (dot_state != g_last_dot_state && g_dot) {
         g_last_dot_state = dot_state;
-        lv_obj_set_style_bg_color(g_dot, lv_color_hex(dot_state ? 0x69D494 : 0xE6C84F), 0);
+        lv_obj_set_style_bg_color(g_dot, lv_color_hex(dot_state ? MC_GREEN : MC_AMBER), 0);
     }
 
     // 提示卡：未收到手机数据时显示，手机数据一到立即隐藏
@@ -1298,7 +1356,7 @@ static void update_nav_widgets(const NavData& d) {
         else lv_obj_add_flag(g_tip_pill, LV_OBJ_FLAG_HIDDEN);
     }
 
-    // 底部左下角细长数据行（中文标签 + 数值）；有 Snap v2 行程数据时每 3 秒轮播
+    // 胶囊仪表行（MC_SOFT 软白）：轮播精简为不溢出的两行
     static char last_telem[96] = "";
     static uint32_t s_telem_page_ms = 0;
     static int s_telem_page = 0;
@@ -1312,8 +1370,7 @@ static void update_nav_widgets(const NavData& d) {
         if (s_telem_page == 1 && d.rem_m > 0) {
             int km10 = (int)((d.rem_m + 50) / 100);
             int mins = (int)((d.rem_s + 30) / 60);
-            snprintf(tb, sizeof(tb), "余%d.%dkm 约%d分 进度%d%%",
-                     km10 / 10, km10 % 10, mins, (int)d.progress);
+            snprintf(tb, sizeof(tb), "余%d.%dkm 约%d分", km10 / 10, km10 % 10, mins);
         } else {
             char ts[12];
             if (d.has_temp) snprintf(ts, sizeof(ts), "%dC", d.temp);
@@ -1321,18 +1378,13 @@ static void update_nav_widgets(const NavData& d) {
             snprintf(tb, sizeof(tb), "海拔%dm 温度%s", d.alt, ts);
         }
     } else {
-        strcpy(tb, "海拔-- 温度--");
+        strcpy(tb, "等待手机连接");
     }
     if (strcmp(tb, last_telem) != 0 && g_telem_canvas && g_telem_buf) {
         strncpy(last_telem, tb, sizeof(last_telem) - 1);
         last_telem[sizeof(last_telem) - 1] = '\0';
-        uint16_t* dst = (uint16_t*)g_telem_buf;
-        for (int yy = 0; yy < 20; yy++) {
-            uint16_t* row = dst + yy * g_telem_stride;
-            for (int xx = 0; xx < 216; xx++) row[xx] = g_col_bg;
-        }
-        draw_cjk_text(dst, g_telem_stride, 214, 20, 1, 0, tb, rgb565(255, 255, 255), true);
-        lv_obj_invalidate(g_telem_canvas);
+        moto_canvas_text(g_telem_canvas, g_telem_buf, g_telem_stride, 176, 22,
+                         MC_CARD, tb, MC_SOFT, false, false);
     }
 }
 
@@ -1538,7 +1590,7 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                         adjust_zoom(g_zoom * 1.25f);
                     } else if (obj_hit(s_zoom_out_btn, s_sx, s_sy, 4)) {
                         adjust_zoom(g_zoom * 0.8f);
-                    } else if (s_sy > 60) {
+                    } else if (s_sy > 146) {
                         uint32_t nowt = now_ms();
                         if (nowt - last_map_tap_ms < 380) {
                             set_overview(false); // 双击地图回跟随
