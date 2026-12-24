@@ -2,6 +2,7 @@
 #include "config.h"
 #include "custom_lcd_display.h"
 #include "nav_tf.h"
+extern "C" void nav_diag_mark(int step, uint32_t arg);
 #include "lcd_display.h"
 #include "assets/lang_config.h"
 #include "settings.h"
@@ -518,6 +519,12 @@ bool CustomLcdDisplay::SetEmotion(const char* emotion) {
 }
 
 void CustomLcdDisplay::SetStatus(const char* status) {
+    if (status) {
+        uint32_t h = 2166136261u;
+        for (const char* p = status; *p && (p - status) < 24; p++) h = (h ^ (uint8_t)(*p)) * 16777619u;
+        nav_diag_mark(60, h);
+    }
+
     {
         std::lock_guard<std::mutex> lk(s_gb.mtx);
         strncpy(s_gb.req_status, status ? status : "idle", sizeof(s_gb.req_status) - 1);
