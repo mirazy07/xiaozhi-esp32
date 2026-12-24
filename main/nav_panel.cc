@@ -127,6 +127,9 @@ static lv_obj_t* g_map_card    = nullptr;
 static lv_obj_t* g_map_obj     = nullptr;
 static lv_obj_t* g_tip_pill    = nullptr;
 static lv_obj_t* g_dot         = nullptr;
+static lv_obj_t* g_overview_btn = nullptr;
+static lv_obj_t* g_overview_lab = nullptr;
+static bool      g_overview     = false;
 
 static bool      g_ready       = false;
 static bool      g_portrait_on = false;
@@ -373,6 +376,31 @@ static void on_map_draw(lv_event_t* e) {
     float ox = lw * 0.5f + g_pan_x;
     float oy = lh * 0.62f + g_pan_y;
 
+    // 全览模式：按当前航向把整条规划路线缩放平移进可视区（避开顶部 HUD），
+    // 只缩小不放大，路线随新位置实时重算；点「跟随」或双击地图即恢复车头朝上跟车视角。
+    if (g_overview && g_map->route_n >= 2) {
+        float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
+        for (int i = 0; i < g_map->route_n && i < MAP_MAX_ROUTE; i++) {
+            float e = (float)g_map->rx[i], n = (float)g_map->ry[i];
+            float x = e * ch - n * sh;
+            float y = -(e * sh + n * ch);
+            if (x < minx) minx = x;
+            if (x > maxx) maxx = x;
+            if (y < miny) miny = y;
+            if (y > maxy) maxy = y;
+        }
+        const float sx0 = 14.0f, sx1 = lw - 14.0f;
+        const float sy0 = 104.0f, sy1 = lh - 10.0f;
+        float bw = maxx - minx, bh = maxy - miny;
+        if (bw > 1.0f || bh > 1.0f) {
+            float fit = fminf((sx1 - sx0) / (bw > 1.0f ? bw : 1.0f),
+                              (sy1 - sy0) / (bh > 1.0f ? bh : 1.0f));
+            if (fit < ppm) ppm = fit;
+            ox = (sx0 + sx1) * 0.5f - ((minx + maxx) * 0.5f) * ppm;
+            oy = (sy0 + sy1) * 0.5f - ((miny + maxy) * 0.5f) * ppm;
+        }
+    }
+
     // 1) 周边道路：按等级从小路到大路分 4 遍画，大路干净地压在小路上方（moto-gps 路宽分级思路）
     for (int pass_cls = 1; pass_cls <= 4; pass_cls++) {
         lv_color_t col = lv_color_hex(0x3A4350);
@@ -481,11 +509,23 @@ static void on_map_draw(lv_event_t* e) {
     xSemaphoreGive(g_map_mux);
 }
 
-static void on_map_double_click(lv_event_t* /*e*/) {
-    g_zoom = 1.0f;
-    g_pan_x = 0.0f;
-    g_pan_y = 0.0f;
+static void set_overview(bool on) {
+    g_overview = on;
+    if (!on) {
+        g_zoom = 1.0f;
+        g_pan_x = 0.0f;
+        g_pan_y = 0.0f;
+    }
+    if (g_overview_lab) lv_label_set_text(g_overview_lab, on ? "跟随" : "全览");
     g_map_dirty = true;
+}
+
+static void on_overview_btn(lv_event_t* /*e*/) {
+    set_overview(!g_overview);
+}
+
+static void on_map_double_click(lv_event_t* /*e*/) {
+    set_overview(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -610,19 +650,26 @@ static void build_layer(lv_timer_t* /*timer*/) {
     lv_obj_set_style_text_letter_space(g_dist_label, 0, 0);
     lv_obj_set_style_text_align(g_dist_label, LV_TEXT_ALIGN_LEFT, 0);
 
-    // 迷你字幕行画布 102x20（位于 badge 内 (7,34)，绘制转向短语+中文路名）
+    // 迷你字幕行画布 112x20（位于 badge 内 (3,34)，优先显示中文路名）
     g_road_buf = (uint8_t*)heap_caps_aligned_alloc(64, 160 * 2 * 24 + 8192, MALLOC_CAP_SPIRAM);
     g_road_canvas = lv_canvas_create(badge);
     if (g_road_buf && g_road_canvas) {
-        lv_canvas_set_buffer(g_road_canvas, g_road_buf, 102, 20, LV_COLOR_FORMAT_RGB565);
+        lv_canvas_set_buffer(g_road_canvas, g_road_buf, 112, 20, LV_COLOR_FORMAT_RGB565);
         g_road_db = lv_canvas_get_draw_buf(g_road_canvas);
         if (g_road_db && g_road_db->header.stride) g_road_stride_px = (int)(g_road_db->header.stride / 2);
         if (g_road_db) g_road_buf = (uint8_t*)g_road_db->data;
-        lv_obj_set_pos(g_road_canvas, 7, 34);
+        lv_obj_set_pos(g_road_canvas, 3, 34);
         lv_obj_remove_flag(g_road_canvas, LV_OBJ_FLAG_CLICKABLE);
     }
 
     // 3) 右上角缩放按钮 + 链路状态点（浮在地图上，不阻挡其余区域手势）
+    g_overview_btn = make_rect(g_layer, 164, 8, 70, 30, 0x000000, 8);
+    lv_obj_set_style_border_width(g_overview_btn, 1, 0);
+    lv_obj_set_style_border_color(g_overview_btn, lv_color_hex(0x4A7CC8), 0);
+    lv_obj_add_flag(g_overview_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(g_overview_btn, on_overview_btn, LV_EVENT_CLICKED, nullptr);
+    g_overview_lab = make_label(g_overview_btn, "全览", 0, 2, 70, 26, 0xFFFFFF, &font_noto_sans_basic_16_4);
+    lv_obj_set_style_text_align(g_overview_lab, LV_TEXT_ALIGN_CENTER, 0);
     make_zoom_btn(g_layer, 242, 8, "+", 1);
     make_zoom_btn(g_layer, 278, 8, "-", -1);
     g_dot = make_rect(g_layer, 252, 44, 8, 8, 0xE6C84F, 4);
@@ -688,8 +735,17 @@ static void update_nav_widgets(const NavData& d) {
     const char* tc = kTurnCn[(ti >= 0 && ti < 5) ? ti : 2];
     char line_utf8[128];
     if (d.phone_data) {
-        if (d.road[0]) snprintf(line_utf8, sizeof(line_utf8), "%s %s", tc, d.road);
-        else snprintf(line_utf8, sizeof(line_utf8), "%s", tc);
+        if (d.road[0]) {
+            // 优先保证路名完整：短路名带转向，长路名只显示路名
+            int road_px = 0;
+            for (const char* p = d.road; *p; ) {
+                uint32_t cp = utf8_next(&p);
+                const NavGlyph* g = find_glyph((uint16_t)cp);
+                road_px += g ? g->adv : 10;
+            }
+            if (road_px <= 76) snprintf(line_utf8, sizeof(line_utf8), "%s %s", tc, d.road);
+            else snprintf(line_utf8, sizeof(line_utf8), "%s", d.road);
+        } else snprintf(line_utf8, sizeof(line_utf8), "%s", tc);
     } else {
         strcpy(line_utf8, "请推送");
     }
@@ -700,10 +756,10 @@ static void update_nav_widgets(const NavData& d) {
             uint16_t* dst = (uint16_t*)g_road_buf;
             for (int yy = 0; yy < 20; yy++) {
                 uint16_t* row = dst + yy * g_road_stride_px;
-                for (int xx = 0; xx < 102; xx++) row[xx] = g_col_bg;
+                for (int xx = 0; xx < 112; xx++) row[xx] = g_col_bg;
             }
-            draw_cjk_text(dst, g_road_stride_px, 100, 20, 2, 0, line_utf8, rgb565(255, 255, 255), true);
-            lv_canvas_set_buffer(g_road_canvas, g_road_buf, 102, 20, LV_COLOR_FORMAT_RGB565);
+            draw_cjk_text(dst, g_road_stride_px, 110, 20, 1, 0, line_utf8, rgb565(255, 255, 255), true);
+            lv_canvas_set_buffer(g_road_canvas, g_road_buf, 112, 20, LV_COLOR_FORMAT_RGB565);
             lv_obj_invalidate(g_road_canvas);
         }
     }
@@ -811,7 +867,7 @@ static void touch_poll(lv_timer_t* /*timer*/) {
         }
         drag_active = false;
     } else if (n == 1) {
-        bool on_btn = (px[0] >= 236 && px[0] <= 314 && py[0] >= 4 && py[0] <= 44);
+        bool on_btn = (px[0] >= 158 && px[0] <= 314 && py[0] >= 4 && py[0] <= 56);
         bool in_map = !on_btn;
         if (in_map && !on_btn) {
             if (last_count == 1 && drag_active) {
