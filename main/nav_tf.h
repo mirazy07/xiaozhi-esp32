@@ -55,6 +55,7 @@ bool nav_music_phone_connected_bridge(void);
 // ---- 由 nav_panel.cc 实现、custom_lcd_display.cc 调用的主页模式接口 ----
 bool nav_is_launcher_visible(void);
 void nav_notify_xiaozhi_chat_event(void);
+void nav_notify_boot_xiaozhi(void);
 
 #ifdef __cplusplus
 }

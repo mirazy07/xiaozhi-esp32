@@ -3445,7 +3445,7 @@ void nav_notify_xiaozhi_chat_event(void) {
     g_req_chat_ev.store(true);
 }
 
-void nav_notify_boot_xiaozhi(void) {
+extern "C" void nav_notify_boot_xiaozhi(void) {
     g_req_lch_cmd.store(2);
 }
 
