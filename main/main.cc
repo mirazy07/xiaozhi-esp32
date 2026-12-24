@@ -50,8 +50,9 @@ static void nav_diag_flush(void) {
     for (int i = 0; i < 32; i++) {
         uint32_t idx = start + (uint32_t)i;
         if (idx >= sn.seq) break;
-        sn.rec[i * 2] = s_diag_rec[idx * 2];
-        sn.rec[i * 2 + 1] = s_diag_rec[idx * 2 + 1];
+        uint32_t slot = idx % 32u;
+        sn.rec[i * 2] = s_diag_rec[slot * 2];
+        sn.rec[i * 2 + 1] = s_diag_rec[slot * 2 + 1];
     }
     if (esp_partition_erase_range(s_diag_part, 0x4C0000, 0x1000) == ESP_OK) {
         esp_partition_write(s_diag_part, 0x4C0000, &sn, sizeof(sn));
@@ -62,8 +63,6 @@ extern "C" void nav_diag_mark(int step, uint32_t arg) {
     if (s_diag_magic != 0xD1A60000u) {
         s_diag_magic = 0xD1A60000u;
         s_diag_seq = 0;
-        s_diag_rec[126] = 0;
-        s_diag_rec[127] = 0;
     }
     if (s_diag_seq < 0xFFFFFFF0u) {
         uint32_t slot = s_diag_seq % 32u;
