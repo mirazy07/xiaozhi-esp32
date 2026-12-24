@@ -223,6 +223,32 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
         nav_panel_ble_roads(s_ble_roads, valid, 0.0f, 0.0f);
         return;
     }
+
+    if (type == 0x15) {
+        // 音乐信息：[ver, flags, title_len u16, artist_len u16, lyric_len u16] + 文本 + 可选 64x64 RGB565 封面
+        if (len < 8) return;
+        uint8_t flags = p[1];
+        int tl = rd_u16(p + 2), al = rd_u16(p + 4), ll = rd_u16(p + 6);
+        if (tl > 80 || al > 60 || ll > 120) return;
+        int pos = 8;
+        if (pos + tl + al + ll > len) return;
+        char title[81], artist[61], lyric[121];
+        memcpy(title, p + pos, tl); title[tl] = '\0'; pos += tl;
+        memcpy(artist, p + pos, al); artist[al] = '\0'; pos += al;
+        memcpy(lyric, p + pos, ll); lyric[ll] = '\0'; pos += ll;
+        static uint16_t cover[64 * 64];
+        const uint16_t* cov = nullptr;
+        if ((flags & 0x02) && pos + 64 * 64 * 2 <= len) {
+            for (int i = 0; i < 64 * 64; i++) cover[i] = rd_u16(p + pos + i * 2);
+            cov = cover;
+        }
+        nav_panel_ble_music(title, artist, lyric, (flags & 0x01) != 0, cov);
+        return;
+    }
+}
+
+void nav_ble_send_music_cmd(uint8_t cmd) {
+    ble_send_small(0x15, &cmd, 1);
 }
 
 static void feed_frame(const uint8_t* data, size_t len) {

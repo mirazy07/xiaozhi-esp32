@@ -152,6 +152,32 @@ static float     g_pan_x       = 0.0f;
 static float     g_pan_y       = 0.0f;
 static bool      g_map_dirty   = true;
 
+// 音乐页（BOOT 短按在导航/音乐页间切换；长按仍为设置面板）
+static lv_obj_t* g_music_layer = nullptr;
+static lv_obj_t* g_music_cover = nullptr;
+static lv_obj_t* g_music_title_c = nullptr;
+static lv_obj_t* g_music_artist_c = nullptr;
+static lv_obj_t* g_music_lyric_c = nullptr;
+static lv_obj_t* g_music_state_c = nullptr;
+static uint8_t*  g_music_cover_buf = nullptr;
+static uint8_t*  g_music_title_buf = nullptr;
+static uint8_t*  g_music_artist_buf = nullptr;
+static uint8_t*  g_music_lyric_buf = nullptr;
+static uint8_t*  g_music_state_buf = nullptr;
+static int       g_music_cover_stride = 160;
+static int       g_music_title_stride = 300;
+static int       g_music_artist_stride = 300;
+static int       g_music_lyric_stride = 300;
+static int       g_music_state_stride = 110;
+static bool      g_music_open    = false;
+static bool      g_music_playing = false;
+static bool      g_music_has_cover = false;
+static bool      g_music_dirty = false;
+static char      g_music_title[81] = "";
+static char      g_music_artist[61] = "";
+static char      g_music_lyric[121] = "";
+static uint16_t  g_music_cover565[64 * 64];
+
 // ---------------------------------------------------------------------------
 // 极简 JSON 取字段（扁平字段，零堆分配）
 // ---------------------------------------------------------------------------
@@ -614,6 +640,104 @@ static lv_obj_t* make_zoom_btn(lv_obj_t* parent, int x, int y, const char* txt, 
     return b;
 }
 
+// ---------------------------------------------------------------------------
+// 音乐页（手机 MediaSession -> 歌名/歌手/歌词/64x64 封面 + 触摸播放控制）
+// ---------------------------------------------------------------------------
+static void music_canvas_text(lv_obj_t* cv, uint8_t* buf, int stride, int w, int h, const char* txt) {
+    if (!cv || !buf) return;
+    uint16_t* dst = (uint16_t*)buf;
+    for (int yy = 0; yy < h; yy++) {
+        uint16_t* row = dst + yy * stride;
+        for (int xx = 0; xx < w; xx++) row[xx] = rgb565(10, 14, 22);
+    }
+    draw_cjk_text(dst, stride, w, h, 1, 0, txt, rgb565(255, 255, 255), true);
+    lv_obj_invalidate(cv);
+}
+
+static void music_redraw(void) {
+    if (g_music_cover && g_music_cover_buf) {
+        uint16_t* dst = (uint16_t*)g_music_cover_buf;
+        for (int y = 0; y < 160; y++) {
+            int sy = y * 64 / 160;
+            for (int x = 0; x < 160; x++) {
+                int sx = x * 64 / 160;
+                dst[y * g_music_cover_stride + x] = g_music_has_cover
+                        ? g_music_cover565[sy * 64 + sx] : rgb565(24, 30, 42);
+            }
+        }
+        lv_obj_invalidate(g_music_cover);
+    }
+    music_canvas_text(g_music_title_c, g_music_title_buf, g_music_title_stride, 300, 24,
+                      g_music_title[0] ? g_music_title : "未播放音乐");
+    music_canvas_text(g_music_artist_c, g_music_artist_buf, g_music_artist_stride, 300, 22,
+                      g_music_artist[0] ? g_music_artist : "用手机播放歌曲后自动显示");
+    music_canvas_text(g_music_lyric_c, g_music_lyric_buf, g_music_lyric_stride, 300, 40,
+                      g_music_lyric);
+    music_canvas_text(g_music_state_c, g_music_state_buf, g_music_state_stride, 110, 22,
+                      g_music_playing ? "播放中" : "已暂停");
+}
+
+static void on_music_cmd(lv_event_t* e) {
+    int cmd = (int)(intptr_t)lv_event_get_user_data(e);
+    if (cmd >= 1 && cmd <= 3) nav_ble_send_music_cmd((uint8_t)cmd);
+}
+
+static lv_obj_t* make_music_canvas(lv_obj_t* parent, uint8_t** buf, int* stride,
+                                   int x, int y, int w, int h) {
+    lv_obj_t* cv = lv_canvas_create(parent);
+    if (!cv) return nullptr;
+    *buf = (uint8_t*)heap_caps_aligned_alloc(64, w * 2 * h + 4096, MALLOC_CAP_SPIRAM);
+    if (!*buf) return cv;
+    lv_canvas_set_buffer(cv, *buf, w, h, LV_COLOR_FORMAT_RGB565);
+    lv_draw_buf_t* db = lv_canvas_get_draw_buf(cv);
+    if (db && db->header.stride) *stride = (int)(db->header.stride / 2);
+    if (db) *buf = (uint8_t*)db->data;
+    lv_obj_set_pos(cv, x, y);
+    lv_obj_remove_flag(cv, LV_OBJ_FLAG_CLICKABLE);
+    return cv;
+}
+
+static void build_music_layer(lv_obj_t* scr) {
+    if (g_music_layer || !scr) return;
+    g_music_layer = make_rect(scr, 0, 0, NAV_W, NAV_H, 0x05080F, 0);
+    lv_obj_set_style_border_width(g_music_layer, 0, 0);
+    lv_obj_move_to_index(g_music_layer, -1);
+    lv_obj_add_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t* head = make_rect(g_music_layer, 6, 6, 308, 32, 0x0B1220, 8);
+    lv_obj_remove_flag(head, LV_OBJ_FLAG_CLICKABLE);
+    g_music_state_c = make_music_canvas(head, &g_music_state_buf, &g_music_state_stride, 2, 4, 110, 22);
+
+    g_music_cover = make_music_canvas(g_music_layer, &g_music_cover_buf, &g_music_cover_stride,
+                                      80, 56, 160, 160);
+    g_music_title_c = make_music_canvas(g_music_layer, &g_music_title_buf, &g_music_title_stride,
+                                        10, 232, 300, 24);
+    g_music_artist_c = make_music_canvas(g_music_layer, &g_music_artist_buf, &g_music_artist_stride,
+                                         10, 262, 300, 22);
+    g_music_lyric_c = make_music_canvas(g_music_layer, &g_music_lyric_buf, &g_music_lyric_stride,
+                                        10, 298, 300, 40);
+
+    const char* labels[3] = {"上一曲", "播放暂停", "下一曲"};
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t* b = make_rect(g_music_layer, 15 + i * 100, 396, 90, 44, 0x101B2E, 8);
+        lv_obj_set_style_border_width(b, 1, 0);
+        lv_obj_set_style_border_color(b, lv_color_hex(0x4A7CC8), 0);
+        lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(b, on_music_cmd, LV_EVENT_CLICKED, (void*)(intptr_t)(i + 1));
+        uint8_t* bb = nullptr;
+        int st = 88;
+        lv_obj_t* cv = make_music_canvas(b, &bb, &st, 1, 10, 88, 22);
+        if (cv && bb) {
+            uint16_t* dst = (uint16_t*)bb;
+            for (int yy = 0; yy < 22; yy++)
+                for (int xx = 0; xx < 88; xx++) dst[yy * st + xx] = rgb565(16, 27, 46);
+            draw_cjk_text(dst, st, 88, 22, 1, 0, labels[i], rgb565(255, 255, 255), true);
+            lv_obj_invalidate(cv);
+        }
+    }
+    music_redraw();
+}
+
 // 方形 320x480 竖屏不重叠网格布局（已按真实位图尺寸逐行核算 y 区间）：
 // 顶栏 10..36 | 箭头 42..142 | 大数字 146..208 | 字幕 212..236 | 地图 240..372 | 提示 376..404 | 卡片 410..456 | 底栏 460..477
 static void build_layer(lv_timer_t* /*timer*/) {
@@ -721,6 +845,7 @@ static void build_layer(lv_timer_t* /*timer*/) {
     make_img(g_tip_pill, NAV_BMP_TIP, (240 - NAV_BMP_TIP.w) / 2, (28 - NAV_BMP_TIP.h) / 2);
     lv_obj_add_flag(g_tip_pill, LV_OBJ_FLAG_HIDDEN);
 
+    build_music_layer(scr);
     lv_obj_add_flag(g_layer, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_to_index(g_layer, -1);
     g_ready = true;
@@ -869,6 +994,8 @@ static void enter_portrait() {
 
 static void leave_portrait() {
     lv_display_t* disp = lv_display_get_default();
+    if (g_music_layer) lv_obj_add_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
+    g_music_open = false;
     if (g_layer) lv_obj_add_flag(g_layer, LV_OBJ_FLAG_HIDDEN);
     custom_lcd_set_nav_portrait(false);
     lv_display_set_resolution(disp, HOME_W, HOME_H);
@@ -961,6 +1088,23 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     }
 
     if (!g_ready || !g_layer) return;
+
+    // 音乐页显隐与内容重绘（全部在 LVGL 定时器线程内执行）
+    if (g_music_layer) {
+        if (g_music_open) {
+            if (lv_obj_has_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_remove_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_move_to_index(g_music_layer, -1);
+                g_music_dirty = true;
+            }
+        } else if (!lv_obj_has_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (g_music_dirty) {
+            g_music_dirty = false;
+            if (g_music_open) music_redraw();
+        }
+    }
 
     NavData d;
     if (xSemaphoreTake(g_nav_mux, 0) == pdTRUE) {
@@ -1441,6 +1585,33 @@ void nav_panel_ble_snapshot(const char* turn, int dist, int speed, int alt, int 
                             bool has_temp, float hdg, float mpp, const char* road, bool stop) {
     nav_panel_ble_snapshot_ex(turn, dist, speed, alt, temp, has_temp, hdg, mpp, road, stop,
                               0, 0, 0, 255, 0);
+}
+
+void nav_panel_ble_music(const char* title, const char* artist, const char* lyric,
+                         bool playing, const uint16_t* cover565) {
+    strncpy(g_music_title, title ? title : "", sizeof(g_music_title) - 1);
+    g_music_title[sizeof(g_music_title) - 1] = '\0';
+    strncpy(g_music_artist, artist ? artist : "", sizeof(g_music_artist) - 1);
+    g_music_artist[sizeof(g_music_artist) - 1] = '\0';
+    strncpy(g_music_lyric, lyric ? lyric : "", sizeof(g_music_lyric) - 1);
+    g_music_lyric[sizeof(g_music_lyric) - 1] = '\0';
+    g_music_playing = playing;
+    g_music_has_cover = cover565 != nullptr;
+    if (cover565) memcpy(g_music_cover565, cover565, sizeof(g_music_cover565));
+    g_music_dirty = true;
+    ESP_LOGI(TAG, "music: %s - %s playing=%d cover=%d",
+             g_music_title, g_music_artist, (int)g_music_playing, (int)g_music_has_cover);
+}
+
+bool nav_music_toggle(void) {
+    if (!g_ready || !g_music_layer) return false;
+    if (!g_portrait_on && !g_music_open) return false;
+    g_music_open = !g_music_open;
+    return true;
+}
+
+bool nav_music_is_open(void) {
+    return g_music_open;
 }
 
 void nav_panel_ble_route(const int16_t* xy_pairs, int n_pts, float hdg, float mpp) {

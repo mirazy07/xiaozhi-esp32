@@ -21,8 +21,15 @@ struct NavBleRoad {
 // 由 nav_panel.cc 实现的桥接接口（BLE 解码完成后原子写入现有导航/地图状态）
 void nav_panel_ble_snapshot(const char* turn, int dist, int speed, int alt, int temp,
                             bool has_temp, float hdg, float mpp, const char* road, bool stop);
+void nav_panel_ble_snapshot_ex(const char* turn, int dist, int speed, int alt, int temp,
+                               bool has_temp, float hdg, float mpp, const char* road, bool stop,
+                               uint32_t rem_m, uint32_t rem_s,
+                               uint8_t progress, uint8_t eta_h, uint8_t eta_m);
 void nav_panel_ble_route(const int16_t* xy_pairs, int n_pts, float hdg, float mpp);
 void nav_panel_ble_roads(const NavBleRoad* roads, int road_cnt, float hdg, float mpp);
+void nav_panel_ble_music(const char* title, const char* artist, const char* lyric,
+                         bool playing, const uint16_t* cover565);
+void nav_ble_send_music_cmd(uint8_t cmd);
 
 // BLE 生命周期与诊断
 void nav_ble_init(void);

@@ -270,6 +270,7 @@ private:
     void InitializeButtons() {
         boot_button_.OnLongPress([]() { nav_settings_toggle(); });
         boot_button_.OnClick([this]() {
+            if (nav_music_toggle()) return;
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
