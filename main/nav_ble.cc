@@ -21,7 +21,13 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 
-extern "C" void nav_diag_mark(int step, unsigned int arg);
+extern "C" {
+int g_nav_ble_init_rc = -999;
+int g_nav_ble_adv_rc = -999;
+int g_nav_ble_sync_cnt = 0;
+int g_nav_ble_int_free = 0;
+int g_nav_ble_int_blk = 0;
+}
 
 static const char* TAG = "nav_ble";
 
@@ -424,7 +430,7 @@ static int start_advertising(void) {
     fields.name_is_complete = 1;
 
     int rc = ble_gap_adv_set_fields(&fields);
-    nav_diag_mark(65, (unsigned int)rc);
+    g_nav_ble_adv_rc = rc;
     if (rc != 0) {
         // 兜底：广播包只放服务 UUID，设备名放到扫描应答包，确保 31 字节限制内总能广播
         struct ble_hs_adv_fields af;
@@ -440,7 +446,7 @@ static int start_advertising(void) {
         rf.name_len = strlen(BLE_DEV_NAME);
         rf.name_is_complete = 1;
         int rc3 = ble_gap_adv_rsp_set_fields(&rf);
-        nav_diag_mark(67, (unsigned int)((rc2 & 0xFF) | ((rc3 & 0xFF) << 8)));
+        g_nav_ble_adv_rc = (rc2 << 16) | (rc3 & 0xFFFF);
         if (rc2 != 0) return rc2;
     }
     struct ble_gap_adv_params adv_params;
@@ -452,7 +458,7 @@ static int start_advertising(void) {
 
     rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, nullptr, BLE_HS_FOREVER, &adv_params,
                           gap_event_cb, nullptr);
-    nav_diag_mark(66, (unsigned int)rc);
+    g_nav_ble_adv_rc = rc;
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         ESP_LOGE(TAG, "adv_start failed rc=%d", rc);
         return rc;
@@ -462,12 +468,12 @@ static int start_advertising(void) {
 }
 
 static void on_reset(int reason) {
-    nav_diag_mark(67, (unsigned int)(0xFF00 | (reason & 0xFF)));
+    
     ESP_LOGW(TAG, "BLE host reset reason=%d", reason);
 }
 
 static void on_sync(void) {
-    nav_diag_mark(64, (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    g_nav_ble_sync_cnt++;
     ble_svc_gap_device_name_set(BLE_DEV_NAME);
     ble_att_set_preferred_mtu(247);
     start_advertising();
@@ -501,11 +507,11 @@ void nav_ble_init(void) {
     }
 
     esp_err_t rel_rc = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
-    nav_diag_mark(68, (unsigned int)rel_rc);
+    g_nav_ble_adv_rc = (int)rel_rc;
     int rc = nimble_port_init();
-    nav_diag_mark(61, (unsigned int)rc);
-    nav_diag_mark(62, (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-    nav_diag_mark(63, (unsigned int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    g_nav_ble_init_rc = rc;
+    g_nav_ble_int_free = (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    g_nav_ble_int_blk = (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     if (rc != 0) {
         ESP_LOGE(TAG, "nimble_port_init failed rc=%d", rc);
         return;

@@ -43,17 +43,16 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
-    // 在 WiFi/音频/显示抢占内部连续 RAM 之前先初始化 BLE（NimBLE 控制器+mempool 需大块内部 RAM）
-    nav_diag_mark(22, 0);
-    nav_ble_init();
-    nav_diag_mark(23, 0);
-
 
     // Initialize and run the application
     auto& app = Application::GetInstance();
     nav_diag_mark(11, 0);
     app.Initialize();
     nav_diag_mark(12, 0);
+    // BLE 在 WiFi/Assets/音频初始化完成后启动，避免与启动期 flash mmap/cache 操作冲突
+    nav_diag_mark(22, 0);
+    nav_ble_init();
+    nav_diag_mark(23, 0);
     nav_panel_init();   // 导航覆盖层：8080 接收手机推送 + LVGL 导航页
     nav_diag_mark(13, 0);
     nav_diag_mark(16, 0);

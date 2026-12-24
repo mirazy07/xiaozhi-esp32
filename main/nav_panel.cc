@@ -14,6 +14,11 @@
 #include "nav_ui_assets.h"
 #include "nav_web_html.h"
 #include "nav_ble.h"
+extern "C" {
+extern int g_nav_ble_init_rc;
+extern int g_nav_ble_adv_rc;
+extern int g_nav_ble_sync_cnt;
+}
 #include "nav_tf.h"
 extern "C" void nav_diag_mark(int step, uint32_t arg);
 #include <atomic>
@@ -2657,7 +2662,7 @@ static void process_request(int fd, const char* req, int req_len) {
             Backlight* sb = Board::GetInstance().GetBacklight();
             g_bri_target_ui = sb ? (int)sb->brightness() : -1;
         }
-        char r[980];
+        char r[1280];
         char tf_f[160];
         nav_tf_status_fields(tf_f, sizeof(tf_f));
         int n = snprintf(r, sizeof(r),
@@ -2665,11 +2670,11 @@ static void process_request(int fd, const char* req, int req_len) {
             "{\"ok\":true,\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
-            "\"lch_mode\":%d%s}",
+            "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d%s}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
             (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
-            (unsigned long)t_ok, (unsigned long)t_err, (unsigned long)t_fr, t_lx, t_ly, (int)g_slider_drag_act, (int)g_music_open, (int)g_music_manual, (int)g_north_up, (unsigned long)g_music_rx_cnt, (int)strlen(g_music_title), (int)g_home_lch_mode, tf_f);
+            (unsigned long)t_ok, (unsigned long)t_err, (unsigned long)t_fr, t_lx, t_ly, (int)g_slider_drag_act, (int)g_music_open, (int)g_music_manual, (int)g_north_up, (unsigned long)g_music_rx_cnt, (int)strlen(g_music_title), (int)g_home_lch_mode, g_nav_ble_init_rc, g_nav_ble_adv_rc, g_nav_ble_sync_cnt, tf_f);
         if (n < 0 || n > (int)sizeof(r)) n = (int)sizeof(r);
         send_all_blocking(fd, r, n);
         return;
