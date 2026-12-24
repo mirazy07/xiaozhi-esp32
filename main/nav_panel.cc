@@ -729,15 +729,18 @@ static void go_launcher_home(void);
 static void launch_app_by_index(int id);
 
 static void apply_home_wallpaper(lv_obj_t* scr) {
-    nav_diag_mark(32, (uint32_t)(g_home_lch_mode ? 1 : 0));
     if (!scr) return;
+    static int s_applied_lch = -1;
+    int want = g_home_lch_mode ? 1 : 0;
+    bool need_switch = (s_applied_lch != want);
+    if (need_switch) nav_diag_mark(32, (uint32_t)want);
     lv_obj_set_style_bg_color(scr, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_image_src(scr, nullptr, 0);
     ensure_xz_back_btn(scr);
     if (g_home_lch_mode) {
         if (g_xz_back_btn) lv_obj_add_flag(g_xz_back_btn, LV_OBJ_FLAG_HIDDEN);
-        build_launcher_layer(scr);
+        if (need_switch || !g_lch_layer) build_launcher_layer(scr);
         if (g_lch_layer) {
             if (lv_obj_get_parent(g_lch_layer) != scr) lv_obj_set_parent(g_lch_layer, scr);
             if (lv_obj_has_flag(g_lch_layer, LV_OBJ_FLAG_HIDDEN)) {
@@ -749,13 +752,15 @@ static void apply_home_wallpaper(lv_obj_t* scr) {
             launcher_refresh_status();
         }
     } else {
-        if (g_lch_layer) lv_obj_add_flag(g_lch_layer, LV_OBJ_FLAG_HIDDEN);
-        custom_lcd_apply_stopwatch_home();
+        if (g_lch_layer && !lv_obj_has_flag(g_lch_layer, LV_OBJ_FLAG_HIDDEN))
+            lv_obj_add_flag(g_lch_layer, LV_OBJ_FLAG_HIDDEN);
+        if (need_switch || s_applied_lch == -1) custom_lcd_apply_stopwatch_home();
         if (g_xz_back_btn) {
             if (lv_obj_has_flag(g_xz_back_btn, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(g_xz_back_btn, LV_OBJ_FLAG_HIDDEN);
             if (!g_set_open) lv_obj_move_to_index(g_xz_back_btn, -1);
         }
     }
+    s_applied_lch = want;
 }
 
 // ---------------------------------------------------------------------------
@@ -3452,7 +3457,15 @@ extern "C" void nav_notify_boot_xiaozhi(void) {
     g_req_lch_cmd.store(2);
 }
 
+static void reset_manual_nav_for_home(void) {
+    NavData z;
+    memset(&z, 0, sizeof(z));
+    clear_map_scene();
+    nav_set(z);
+}
+
 static void go_xiaozhi_chat_now(void) {
+    reset_manual_nav_for_home();
     nav_settings_set(false);
     close_info_panel();
     nav_tf_close_gallery();
@@ -3464,6 +3477,7 @@ static void go_xiaozhi_chat_now(void) {
 }
 
 static void go_launcher_home(void) {
+    reset_manual_nav_for_home();
     nav_settings_set(false);
     close_info_panel();
     nav_tf_close_gallery();

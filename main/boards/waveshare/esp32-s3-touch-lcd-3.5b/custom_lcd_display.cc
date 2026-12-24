@@ -497,7 +497,7 @@ void CustomLcdDisplay::SetupUI() {
 void CustomLcdDisplay::SetChatMessage(const char* role, const char* content) {
     LcdDisplay::SetChatMessage(role, content);
     if (role && strcmp(role, "system") != 0 && content && content[0] != '\0') {
-        nav_notify_xiaozhi_chat_event();
+        if (strcmp(role, "user") == 0) nav_notify_xiaozhi_chat_event();
         {
             std::lock_guard<std::mutex> lk(s_gb.mtx);
             gb_copy_utf8_trunc(s_gb.cap_text, sizeof(s_gb.cap_text), content, 104);
@@ -519,12 +519,6 @@ bool CustomLcdDisplay::SetEmotion(const char* emotion) {
 }
 
 void CustomLcdDisplay::SetStatus(const char* status) {
-    if (status) {
-        uint32_t h = 2166136261u;
-        for (const char* p = status; *p && (p - status) < 24; p++) h = (h ^ (uint8_t)(*p)) * 16777619u;
-        nav_diag_mark(60, h);
-    }
-
     {
         std::lock_guard<std::mutex> lk(s_gb.mtx);
         strncpy(s_gb.req_status, status ? status : "idle", sizeof(s_gb.req_status) - 1);

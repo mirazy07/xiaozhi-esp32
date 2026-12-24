@@ -73,37 +73,27 @@ def _patch_wifi_manager_diag() -> None:
     import glob
     cands = glob.glob("managed_components/*esp-wifi-connect*/wifi_manager.cc")
     if not cands:
-        print("[WIFI_DIAG] wifi_manager.cc not found")
+        print("[WIFI_STAB] wifi_manager.cc not found")
         return
     p = Path(cands[0])
     s = p.read_text(encoding="utf-8")
-    if "WIFI_DIAG_MARKS" in s:
+    if "WIFI_STAB_PATCH" in s:
         return
-    s = s.replace('#define TAG "WifiManager"', '#define TAG "WifiManager"\nextern "C" void nav_diag_mark(int, unsigned int); /* WIFI_DIAG_MARKS */', 1)
+    s = s.replace('#define TAG "WifiManager"', '#define TAG "WifiManager" /* WIFI_STAB_PATCH */\n#include "freertos/FreeRTOS.h"\n#include "freertos/task.h"\nextern "C" void nav_diag_mark(int, unsigned int);', 1)
     reps = [
-        ("bool WifiManager::Initialize(const WifiManagerConfig& config) {\n    std::lock_guard<std::mutex> lock(mutex_);",
-         "bool WifiManager::Initialize(const WifiManagerConfig& config) {\n    nav_diag_mark(131, 0);\n    std::lock_guard<std::mutex> lock(mutex_);\n    nav_diag_mark(132, 0);"),
-        ("    // Initialize NVS\n    esp_err_t ret = nvs_flash_init();",
-         "    // Initialize NVS\n    nav_diag_mark(133, 0);\n    esp_err_t ret = nvs_flash_init();\n    nav_diag_mark(1331, (unsigned int)ret);"),
-        ("    // Initialize netif\n    ret = esp_netif_init();",
-         "    // Initialize netif\n    nav_diag_mark(134, 0);\n    ret = esp_netif_init();\n    nav_diag_mark(1341, (unsigned int)ret);"),
-        ("    // Create event loop\n    ret = esp_event_loop_create_default();",
-         "    // Create event loop\n    nav_diag_mark(135, 0);\n    ret = esp_event_loop_create_default();\n    nav_diag_mark(1351, (unsigned int)ret);"),
+        ("    ret = esp_event_loop_create_default();\n    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {\n        ESP_LOGE(TAG, \"Event loop create failed: %s\", esp_err_to_name(ret));\n        return false;\n    }",
+         "    ret = esp_event_loop_create_default();\n    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {\n        ESP_LOGE(TAG, \"Event loop create failed: %s\", esp_err_to_name(ret));\n        return false;\n    }\n    // Give sys_evt task a startup window before WiFi driver posts events (avoid early init race)\n    vTaskDelay(pdMS_TO_TICKS(50));"),
         ("    ret = esp_wifi_init(&cfg);",
-         "    nav_diag_mark(136, 0);\n    ret = esp_wifi_init(&cfg);\n    nav_diag_mark(137, (unsigned int)ret);"),
-        ("    station_ = std::make_unique<WifiStation>();",
-         "    nav_diag_mark(138, 0);\n    station_ = std::make_unique<WifiStation>();\n    nav_diag_mark(1381, 0);"),
-        ("    config_ap_ = std::make_unique<WifiConfigurationAp>();",
-         "    nav_diag_mark(139, 0);\n    config_ap_ = std::make_unique<WifiConfigurationAp>();\n    nav_diag_mark(1391, 0);"),
+         "    nav_diag_mark(136, (unsigned int)esp_log_timestamp());\n    ret = esp_wifi_init(&cfg);\n    nav_diag_mark(137, (unsigned int)esp_log_timestamp());"),
         ("    station_->Start();\n    station_active_ = true;",
          "    lock.unlock();\n    station_->Start();\n    lock.lock();\n    station_active_ = true;"),
     ]
-    for a, b in reps:
+    for a, c in reps:
         if a not in s:
-            print("[WIFI_DIAG] WARN pattern missing: " + a[:50])
-        s = s.replace(a, b, 1)
+            print("[WIFI_STAB] WARN missing: " + a[:50])
+        s = s.replace(a, c, 1)
     p.write_text(s, encoding="utf-8")
-    print("[WIFI_DIAG] patched " + str(p))
+    print("[WIFI_STAB] patched " + str(p))
 
 
 def _run_idf(*args: str, preview: bool = False) -> None:
