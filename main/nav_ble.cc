@@ -6,6 +6,7 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_attr.h"
 #include "nvs_flash.h"
 #include "esp_bt.h"
 
@@ -479,10 +480,17 @@ static void on_sync(void) {
     start_advertising();
 }
 
+// 静态内部 SRAM 栈：避免 WiFi/音频/BT 控制器启动后堆碎片化导致 host 任务栈分配失败
+#define NAV_BLE_HOST_STACK_SZ 10240
+static DRAM_ATTR uint8_t s_ble_host_stack[NAV_BLE_HOST_STACK_SZ] __attribute__((aligned(16)));
+static StaticTask_t s_ble_host_tcb;
+static DRAM_ATTR uint8_t s_ble_hb_stack[2560] __attribute__((aligned(16)));
+static StaticTask_t s_ble_hb_tcb;
+
 static void nimble_host_task(void* param) {
     (void)param;
     nimble_port_run();
-    nimble_port_freertos_deinit();
+    vTaskDelete(NULL);
 }
 
 static void heartbeat_task(void* arg) {
@@ -529,8 +537,18 @@ void nav_ble_init(void) {
     // 注意：不要在手动调用 ble_gatts_start()！NimBLE host 启动时会调用一次；
     // 提前手动调用会导致 host 二次调用返回 EBUSY 并释放已注册的 ATT 属性表（GATT 表变空）。
 
-    nimble_port_freertos_init(nimble_host_task);
-    xTaskCreate(heartbeat_task, "nav_ble_hb", 3072, nullptr, 3, nullptr);
+    TaskHandle_t h_host = xTaskCreateStatic(nimble_host_task, "nimble_host",
+                                            NAV_BLE_HOST_STACK_SZ, nullptr,
+                                            (configMAX_PRIORITIES - 4),
+                                            s_ble_host_stack, &s_ble_host_tcb);
+    g_nav_ble_int_free = (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    g_nav_ble_int_blk = (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (!h_host) {
+        ESP_LOGE(TAG, "xTaskCreateStatic nimble_host failed");
+        g_nav_ble_adv_rc = -888;
+        return;
+    }
+    xTaskCreateStatic(heartbeat_task, "nav_ble_hb", sizeof(s_ble_hb_stack), nullptr, 3, s_ble_hb_stack, &s_ble_hb_tcb);
     ESP_LOGI(TAG, "BLE GATT server initialized (service " NAV_BLE_SERVICE_UUID_STR ")");
 }
 
