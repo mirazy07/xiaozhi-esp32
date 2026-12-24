@@ -39,7 +39,7 @@ static volatile int s_boot_reached_run = 0;
 
 static void boot_hang_watchdog_task(void* arg) {
     (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(20000));
+    vTaskDelay(pdMS_TO_TICKS(15000));
     if (!s_boot_reached_run) {
         nav_diag_mark(200, (uint32_t)esp_log_timestamp());
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -72,7 +72,7 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
-    xTaskCreate(boot_hang_watchdog_task, "boot_wdt_diag", 4096, nullptr, 5, nullptr);
+    xTaskCreate(boot_hang_watchdog_task, "boot_wdt_diag", 4096, nullptr, 24, nullptr);
 
     // Initialize and run the application
     auto& app = Application::GetInstance();
