@@ -1,4 +1,5 @@
 #include "application.h"
+extern "C" void nav_diag_mark(int step, uint32_t arg);
 #include "assets.h"
 #include "assets/lang_config.h"
 #include "audio_codec.h"
@@ -69,14 +70,20 @@ void Application::Initialize() {
 
     // Setup the display
     auto display = board.GetDisplay();
+    nav_diag_mark(70, 0);
     display->SetupUI();
     // Print board name/version info
+    nav_diag_mark(71, 0);
     display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());
+    nav_diag_mark(72, 0);
 
     // Setup the audio service
     auto codec = board.GetAudioCodec();
+    nav_diag_mark(73, 0);
     audio_service_.Initialize(codec);
+    nav_diag_mark(74, 0);
     audio_service_.Start();
+    nav_diag_mark(75, 0);
     ESP_LOGI(TAG, "After board/audio init");
     SystemInfo::PrintHeapStats();
 
@@ -103,7 +110,9 @@ void Application::Initialize() {
     {
         Settings settings("assets", false);
         if (settings.GetString("download_url").empty()) {
+            nav_diag_mark(76, 0);
             CheckAssetsVersion();
+            nav_diag_mark(77, 0);
         }
     }
 
@@ -118,12 +127,15 @@ void Application::Initialize() {
     // Add MCP common tools (only once during initialization)
     auto& mcp_server = McpServer::GetInstance();
     mcp_server.AddCommonTools();
+    nav_diag_mark(78, 0);
     mcp_server.AddUserOnlyTools();
+    nav_diag_mark(79, 0);
     // Registration is complete here, so this is the only place the whole inventory exists.
     // It is logged because a server that accepts a bounded number of tools drops the rest
     // quietly: the only sign on this device was an alert at boot and a sad face, which is
     // easy to see and hard to connect to a tool list.
     mcp_server.LogToolInventory();
+    nav_diag_mark(80, 0);
 
     // Set network event callback for UI updates and network state handling
     board.SetNetworkEventCallback([this](NetworkEvent event, const std::string& data) {
@@ -190,6 +202,7 @@ void Application::Initialize() {
 
     // Update the status bar immediately to show the network state
     display->UpdateStatusBar(true);
+    nav_diag_mark(89, 0);
 }
 
 void Application::Run() {

@@ -20,7 +20,14 @@
                 "CONFIG_BT_BLUEDROID_ENABLED=n",
                 "CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2",
                 "CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=8192",
-                "CONFIG_FATFS_LFN_HEAP=y"
+                "CONFIG_FATFS_LFN_HEAP=y",
+                "CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y",
+                "CONFIG_ESP_COREDUMP_ENABLE_TO_UART=n",
+                "CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=n",
+                "CONFIG_ESP_COREDUMP_FLASH_NO_OVERWRITE=y",
+                "CONFIG_ESP_COREDUMP_CHECK_BOOT=n",
+                "CONFIG_ESP_COREDUMP_MAX_TASKS_NUM=8",
+                "CONFIG_ESP_COREDUMP_STACK_SIZE=1800"
             ]
         }
     ]
