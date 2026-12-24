@@ -76,10 +76,30 @@ public class BleClient {
         return servicesReady && gatt != null && rxChar != null;
     }
 
+    private int scanRound = 0;
+    private long lastConnectStart = 0L;
+
     public void startAutoConnect() {
         autoConnect = true;
         ioExec.execute(new Runnable() {
             @Override public void run() { startScanInternal(); }
+        });
+    }
+
+    public void forceRescan() {
+        autoConnect = true;
+        ioExec.execute(new Runnable() {
+            @Override public void run() {
+                scanRound++;
+                if (!isReady()) {
+                    closeGatt();
+                    targetDevice = null;
+                } else {
+                    NavStore.bleStatus = "副屏蓝牙已连接，无需重连";
+                    return;
+                }
+                startScanInternal();
+            }
         });
     }
 
@@ -136,14 +156,20 @@ public class BleClient {
             BluetoothLeScanner scanner = adapter.getBluetoothLeScanner();
             if (scanner == null) { scheduleRescan(3000); return; }
             NavStore.bleScanning = true;
-            NavStore.bleStatus = "正在搜索副屏蓝牙 " + BleProtocol.DEV_NAME + " …（确认副屏已开机）";
+            NavStore.bleStatus = "正在搜索副屏蓝牙 " + BleProtocol.DEV_NAME + " …（请确认副屏已通电亮屏）";
             List<ScanFilter> filters = new ArrayList<>();
             filters.add(new ScanFilter.Builder().setServiceUuid(ParcelUuid.fromString(BleProtocol.SERVICE_UUID_STR)).build());
             filters.add(new ScanFilter.Builder().setDeviceName(BleProtocol.DEV_NAME).build());
             ScanSettings st = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build();
             scanner.startScan(filters, st, scanCb);
+            final int myRound = ++scanRound;
             ioExec.schedule(new Runnable() {
-                @Override public void run() { stopScanInternal(); }
+                @Override public void run() {
+                    if (myRound != scanRound || closed || !autoConnect || isReady()) return;
+                    stopScanInternal();
+                    NavStore.bleStatus = "12秒未搜到 " + BleProtocol.DEV_NAME + "，3秒后自动重扫（确认副屏已开机且未被别的手机占用蓝牙）";
+                    scheduleRescan(3000);
+                }
             }, 12, TimeUnit.SECONDS);
         } catch (Throwable t) {
             NavStore.bleStatus = "扫描异常: " + t.getMessage();
@@ -212,11 +238,24 @@ public class BleClient {
             writeInFlight = false;
             mtu = 23;
             NavStore.bleMtu = 23;
+            lastConnectStart = System.currentTimeMillis();
             if (Build.VERSION.SDK_INT >= 26) {
                 gatt = dev.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE);
             } else {
                 gatt = dev.connectGatt(ctx, false, gattCb);
             }
+            final BluetoothGatt gRef = gatt;
+            ioExec.schedule(new Runnable() {
+                @Override public void run() {
+                    if (closed || !autoConnect || servicesReady || gatt != gRef) return;
+                    if (System.currentTimeMillis() - lastConnectStart >= 19000) {
+                        NavStore.bleStatus = "连接超时未就绪，重新搜索副屏…";
+                        closeGatt();
+                        targetDevice = null;
+                        scheduleRescan(1500);
+                    }
+                }
+            }, 20, TimeUnit.SECONDS);
         } catch (Throwable t) {
             NavStore.bleStatus = "连接发起失败: " + t.getMessage();
             scheduleRescan(4000);
