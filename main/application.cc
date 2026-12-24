@@ -198,7 +198,9 @@ void Application::Initialize() {
     });
 
     // Start network asynchronously
+    nav_diag_mark(81, 0);
     board.StartNetwork();
+    nav_diag_mark(82, 0);
 
     // Update the status bar immediately to show the network state
     display->UpdateStatusBar(true);
