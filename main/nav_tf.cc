@@ -1,4 +1,5 @@
 #include "nav_tf.h"
+extern "C" void nav_diag_mark(int step, uint32_t arg);
 #include "nav_panel.h"
 
 #include <lvgl.h>
@@ -318,7 +319,9 @@ static bool try_mount_sd(void) {
 
 static void sd_mount_task(void* /*arg*/) {
     while (true) {
+        nav_diag_mark(50, g_sd_ok.load() ? 1 : 0);
         if (!g_sd_ok.load()) try_mount_sd();
+        nav_diag_mark(51, g_sd_ok.load() ? 1 : 0);
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
@@ -1941,25 +1944,34 @@ void nav_tf_ui_poll(void) {
     // 预留：nav_poll 的 LVGL 线程周期回调（当前进度刷新由 nav_panel.cc 直接读取 TF 状态完成）
 }
 
-void nav_tf_init(void) {
+static void tf_delayed_init_task(void*) {
+    vTaskDelay(pdMS_TO_TICKS(8000));
+    nav_diag_mark(40, (uint32_t)esp_get_free_internal_heap_size());
     g_sd_mux = xSemaphoreCreateMutex();
     s_job = (Mp3Job*)heap_caps_calloc(1, sizeof(Mp3Job), MALLOC_CAP_SPIRAM);
     if (s_job) {
         s_job->inbuf = (uint8_t*)heap_caps_calloc(1, 32768, MALLOC_CAP_SPIRAM);
         s_job->out_vec.reserve(4096);
     }
-
-    // 提前建好目录（卡挂载成功后才有效）
-    xTaskCreate(sd_mount_task, "sd_mount", 6144, nullptr, 4, nullptr);
-    xTaskCreate(music_play_task, "tf_music", 32768, nullptr, 5, nullptr);
+    nav_diag_mark(41, s_job ? 1 : 0);
+    BaseType_t t1 = xTaskCreate(sd_mount_task, "sd_mount", 12288, nullptr, 4, nullptr);
+    BaseType_t t2 = xTaskCreate(music_play_task, "tf_music", 32768, nullptr, 5, nullptr);
+    nav_diag_mark(42, (uint32_t)t1 | ((uint32_t)t2 << 8));
 
     lvgl_port_lock(portMAX_DELAY);
     lv_timer_create(gal_timer_cb, 40, nullptr);
     lvgl_port_unlock();
-
+    nav_diag_mark(43, 0);
     register_tf_mcp_tools();
-    ESP_LOGI(TAG_TF, "nav_tf initialized (SDMMC 1-bit 11/10/9, MP3/WAV->24k mono, gallery 480x320)");
+    nav_diag_mark(44, 0);
+    ESP_LOGI(TAG_TF, "nav_tf initialized (deferred)");
+    vTaskDelete(nullptr);
 }
+
+void nav_tf_init(void) {
+    xTaskCreate(tf_delayed_init_task, "tf_init_d", 8192, nullptr, 4, nullptr);
+}
+
 
 void nav_tf_rescan_now(void) {
     do_scan_media();

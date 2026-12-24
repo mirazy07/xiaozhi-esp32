@@ -15,6 +15,7 @@
 #include "nav_web_html.h"
 #include "nav_ble.h"
 #include "nav_tf.h"
+extern "C" void nav_diag_mark(int step, uint32_t arg);
 #include <atomic>
 #include <time.h>
 void custom_lcd_apply_stopwatch_home(void);
@@ -728,6 +729,7 @@ static void go_launcher_home(void);
 static void launch_app_by_index(int id);
 
 static void apply_home_wallpaper(lv_obj_t* scr) {
+    nav_diag_mark(32, (uint32_t)(g_home_lch_mode ? 1 : 0));
     if (!scr) return;
     lv_obj_set_style_bg_color(scr, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
@@ -1609,6 +1611,7 @@ static void build_music_layer(lv_obj_t* scr) {
 // 顶栏 10..36 | 箭头 42..142 | 大数字 146..208 | 字幕 212..236 | 地图 240..372 | 提示 376..404 | 卡片 410..456 | 底栏 460..477
 static void build_layer(lv_timer_t* /*timer*/) {
     if (g_layer) return;
+    nav_diag_mark(30, 0);
     init_colors();
 
     lv_obj_t* scr = lv_screen_active();
@@ -3585,6 +3588,7 @@ void nav_panel_init(void) {
     lv_timer_create(touch_poll, 50, nullptr);
     lv_timer_create(settings_poll, 500, nullptr);
     lvgl_port_unlock();
+    nav_diag_mark(21, 0);
 
     McpServer::GetInstance().AddTool(
         "self.nav.start",
@@ -3625,8 +3629,14 @@ void nav_panel_init(void) {
             return std::string("已退出导航。");
         });
 
+    nav_diag_mark(20, 1);
     xTaskCreate(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr);
+    nav_diag_mark(22, 0);
     nav_ble_init();
+    nav_diag_mark(23, 0);
+    // 延迟 8 秒初始化 TF 卡模块，确保 WiFi/BLE/HTTP 先完全上线（由 nav_tf_init 内部任务完成延迟）
+    nav_diag_mark(24, 0);
     nav_tf_init();
+    nav_diag_mark(25, 0);
     ESP_LOGI(TAG, "nav panel initialized");
 }
