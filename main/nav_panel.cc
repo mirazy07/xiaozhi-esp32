@@ -378,9 +378,13 @@ static uint32_t now_ms() {
 }
 
 static void nav_set(const NavData& d) {
-    xSemaphoreTake(g_nav_mux, portMAX_DELAY);
-    g_nav = d;
-    xSemaphoreGive(g_nav_mux);
+    if (g_nav_mux) {
+        xSemaphoreTake(g_nav_mux, portMAX_DELAY);
+        g_nav = d;
+        xSemaphoreGive(g_nav_mux);
+    } else {
+        g_nav = d;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3645,9 +3649,7 @@ void nav_panel_init(void) {
 
     nav_diag_mark(20, 1);
     xTaskCreate(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr);
-    nav_diag_mark(22, 0);
-    nav_ble_init();
-    nav_diag_mark(23, 0);
+    // nav_ble_init 已提前在 app_main 的 WiFi/音频初始化之前完成
     // 延迟 8 秒初始化 TF 卡模块，确保 WiFi/BLE/HTTP 先完全上线（由 nav_tf_init 内部任务完成延迟）
     nav_diag_mark(24, 0);
     nav_tf_init();

@@ -9,6 +9,7 @@
 
 #include "application.h"
 #include "nav_panel.h"
+#include "nav_ble.h"
 
 #define TAG "main"
 #include "esp_partition.h"
@@ -58,6 +59,11 @@ extern "C" void app_main(void)
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+
+    // 在 WiFi/音频/显示抢占内部连续 RAM 之前先初始化 BLE（NimBLE 控制器+mempool 需大块内部 RAM）
+    nav_diag_mark(22, 0);
+    nav_ble_init();
+    nav_diag_mark(23, 0);
 
     // Initialize and run the application
     auto& app = Application::GetInstance();

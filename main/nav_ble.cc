@@ -7,6 +7,7 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "nvs_flash.h"
+#include "esp_bt.h"
 
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -499,6 +500,8 @@ void nav_ble_init(void) {
         ESP_LOGE(TAG, "nvs_flash_init err=0x%x", nvs_err);
     }
 
+    esp_err_t rel_rc = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
+    nav_diag_mark(68, (unsigned int)rel_rc);
     int rc = nimble_port_init();
     nav_diag_mark(61, (unsigned int)rc);
     nav_diag_mark(62, (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
