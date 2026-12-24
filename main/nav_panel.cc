@@ -2039,11 +2039,11 @@ static void process_request(int fd, const char* req) {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
             "{\"ok\":true,\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
-            "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d}",
+            "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
             (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
-            (unsigned long)t_ok, (unsigned long)t_err, (unsigned long)t_fr, t_lx, t_ly, (int)g_slider_drag_act);
+            (unsigned long)t_ok, (unsigned long)t_err, (unsigned long)t_fr, t_lx, t_ly, (int)g_slider_drag_act, (int)g_music_open, (int)g_music_manual);
         if (n < 0 || n > (int)sizeof(r)) n = (int)sizeof(r);
         send_all_blocking(fd, r, n);
         return;

@@ -41,6 +41,56 @@ static SemaphoreHandle_t s_tp_raw_mutex = nullptr;
 static uint32_t s_t_i2c_ok = 0, s_t_i2c_err = 0, s_t_frames = 0;
 static int s_t_lx = 0, s_t_ly = 0;
 
+// 自定义 BOOT 按键状态机（绕开 iot_button 默认 180ms short_press_time 导致双击被拆成单击/吞掉的问题）
+static volatile bool s_b_raw_down = false;
+static std::function<void()> s_b_single_action = nullptr;
+static void boot_custom_timer_cb(void* /*arg*/) {
+    static bool prev_raw = false;
+    static bool long_fired = false;
+    static int64_t down_us = 0;
+    static bool tap_pending = false;
+    static int64_t first_up_us = 0;
+    const int64_t now_us = esp_timer_get_time();
+    bool raw = s_b_raw_down;
+    if (raw && !prev_raw) {
+        down_us = now_us;
+        long_fired = false;
+        ESP_LOGI("CustomBoard", "BOOT down");
+    }
+    if (raw && !long_fired && (now_us - down_us) >= 1000 * 1000) {
+        long_fired = true;
+        tap_pending = false; // 长按取消未决单击
+        ESP_LOGI("CustomBoard", "BOOT custom LONG -> settings toggle");
+        nav_settings_toggle();
+    }
+    if (!raw && prev_raw) {
+        if (long_fired) {
+            ESP_LOGI("CustomBoard", "BOOT release after LONG (no click)");
+        } else {
+            if (tap_pending) {
+                if ((now_us - first_up_us) <= 450 * 1000) {
+                    tap_pending = false;
+                    ESP_LOGI("CustomBoard", "BOOT custom DOUBLE -> music toggle");
+                    nav_music_toggle();
+                } else {
+                    // 上一次单击超时，先补发单击，再把本次记为新单击起点
+                    if (s_b_single_action) s_b_single_action();
+                    tap_pending = true;
+                    first_up_us = now_us;
+                }
+            } else {
+                tap_pending = true;
+                first_up_us = now_us;
+            }
+        }
+    } else if (tap_pending && !raw && (now_us - first_up_us) > 450 * 1000) {
+        tap_pending = false;
+        ESP_LOGI("CustomBoard", "BOOT custom SINGLE -> xiaozhi");
+        if (s_b_single_action) s_b_single_action();
+    }
+    prev_raw = raw;
+}
+
 static const axs15231b_lcd_init_cmd_t lcd_init_cmds[] = {
     {0xBB, (uint8_t[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5A, 0xA5}, 8, 0},
     {0xA0, (uint8_t[]){0xC0, 0x10, 0x00, 0x02, 0x00, 0x00, 0x04, 0x3F, 0x20, 0x05, 0x3F, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00}, 17, 0},
@@ -274,30 +324,29 @@ private:
     }
 
     void InitializeButtons() {
-        static volatile bool s_boot_long_fired = false;
-        boot_button_.OnPressDown([]() { s_boot_long_fired = false; });
-        // 双击 BOOT = 切换音乐页（与短按小智、长按设置分开）
-        boot_button_.OnDoubleClick([]() { nav_music_toggle(); });
-        // 长按 BOOT（1 秒）= 只切我们的设置面板，绝不触发小智
-        boot_button_.OnLongPress([]() {
-            s_boot_long_fired = true;
-            ESP_LOGI("CustomBoard", "BOOT long press -> settings toggle");
-            nav_settings_toggle();
-        });
-        // 短按 BOOT = 小智原快捷键，与设置面板完全分开；若刚发生过长按则忽略松手单击
-        boot_button_.OnClick([this]() {
-            if (s_boot_long_fired) {
-                s_boot_long_fired = false;
-                ESP_LOGI("CustomBoard", "ignore click right after long press");
-                return;
-            }
+        boot_button_.OnPressDown([]() { s_b_raw_down = true; });
+        boot_button_.OnPressUp([]() { s_b_raw_down = false; });
+        // 不注册 OnLongPress / OnClick / OnDoubleClick，全部由 20ms esp_timer 上的自定义状态机判定
+        s_b_single_action = [this]() {
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
                 return;
             }
             app.ToggleChatState();
-        });
+        };
+        const esp_timer_create_args_t targs = {
+            .callback = boot_custom_timer_cb,
+            .arg = nullptr,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "boot_custom",
+            .skip_unhandled_events = true,
+        };
+        esp_timer_handle_t th = nullptr;
+        if (esp_timer_create(&targs, &th) == ESP_OK && th) {
+            esp_timer_start_periodic(th, 20 * 1000);
+        }
+        ESP_LOGI(TAG, "BOOT custom timing initialized: single=Xiaozhi, double(<=450ms)=music, long(1s)=settings");
     }
 
     static void on_raw_indev_read(lv_indev_t* /*indev*/, lv_indev_data_t* data);
@@ -329,7 +378,7 @@ private:
     }
 public:
     CustomBoard() :
-        boot_button_(BOOT_BUTTON_GPIO, false, 1000) {
+        boot_button_(BOOT_BUTTON_GPIO, false, 5000) {
         
         InitializeI2c();
         InitializeTca9554();
