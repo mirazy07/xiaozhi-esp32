@@ -32,6 +32,7 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
                          bool playing, const uint16_t* cover565);
 void nav_ble_send_music_cmd(uint8_t cmd);
 void nav_settings_set(bool open);
+void nav_settings_toggle(void);
 
 // BLE 生命周期与诊断
 void nav_ble_init(void);
