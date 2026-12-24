@@ -65,6 +65,7 @@ public class BridgeService extends Service {
     private volatile int boardPort = 8080;
     private volatile String transport = "ble";
 
+    public static volatile BridgeService activeInstance = null;
     private BleClient bleClient;
     private volatile double tempC = 0;
     private volatile boolean hasTemp = false;
@@ -98,7 +99,8 @@ public class BridgeService extends Service {
         NavStore.transport = transport;
         applyBoardAddr(boardIp);
         netExec = Executors.newFixedThreadPool(2);
-        startFg("导航桥接服务就绪");
+        activeInstance = this;
+        startFg("副屏导航服务运行中");
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             if (pm != null) {
@@ -107,6 +109,14 @@ public class BridgeService extends Service {
             }
         } catch (Throwable ignored) {}
         ensureBleClient();
+    }
+
+    public void kickBleScan() {
+        transport = "ble";
+        NavStore.transport = "ble";
+        try { startFg("正在扫描/连接副屏蓝牙"); } catch (Throwable ignored) {}
+        ensureBleClient();
+        if (bleClient != null) bleClient.forceRescan();
     }
 
     private void ensureBleClient() {
@@ -147,9 +157,7 @@ public class BridgeService extends Service {
             getSharedPreferences("navbridge", MODE_PRIVATE).edit().putString("transport", transport).apply();
 
             if (ACTION_SCAN_BT.equals(action)) {
-                startFg("正在连接副屏蓝牙");
-                ensureBleClient();
-                if (bleClient != null) bleClient.startAutoConnect();
+                kickBleScan();
                 return START_STICKY;
             }
             if (ACTION_DISCONNECT_BT.equals(action)) {
@@ -542,6 +550,7 @@ public class BridgeService extends Service {
 
     @Override
     public void onDestroy() {
+        if (activeInstance == this) activeInstance = null;
         NavStore.bridgeRunning = false;
         if (pushExec != null) pushExec.shutdownNow();
         if (loopCtrl != null) loopCtrl.shutdownNow();
