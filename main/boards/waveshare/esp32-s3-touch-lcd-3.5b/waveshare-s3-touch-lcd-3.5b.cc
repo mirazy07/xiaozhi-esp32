@@ -8,6 +8,8 @@
 #include "config.h"
 
 #include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include "i2c_device.h"
 #include <driver/i2c_master.h>
 #include <driver/ledc.h>
@@ -33,9 +35,11 @@
 
 #define TAG "waveshare_lcd_3_5b"
 
-static esp_lcd_touch_handle_t s_tp_handle = nullptr;
 static i2c_master_dev_handle_t s_tp_raw_dev = nullptr;
 static lv_indev_t* s_tp_lvgl_indev = nullptr;
+static SemaphoreHandle_t s_tp_raw_mutex = nullptr;
+static uint32_t s_t_i2c_ok = 0, s_t_i2c_err = 0, s_t_frames = 0;
+static int s_t_lx = 0, s_t_ly = 0;
 
 static const axs15231b_lcd_init_cmd_t lcd_init_cmds[] = {
     {0xBB, (uint8_t[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5A, 0xA5}, 8, 0},
@@ -296,37 +300,13 @@ private:
         });
     }
 
+    static void on_raw_indev_read(lv_indev_t* /*indev*/, lv_indev_data_t* data);
+
     void InitializeTouch()
     {
-        esp_lcd_touch_handle_t tp;
-        esp_lcd_touch_config_t tp_cfg = {
-            .x_max = DISPLAY_WIDTH,
-            .y_max = DISPLAY_HEIGHT,
-            .rst_gpio_num = GPIO_NUM_NC,
-            .int_gpio_num = GPIO_NUM_NC,
-            .levels = {
-                .reset = 0,
-                .interrupt = 0,
-            },
-            .flags = {
-                .swap_xy = 1,
-                .mirror_x = 1,
-                .mirror_y = 1,
-            },
-        };
-        esp_lcd_panel_io_handle_t tp_io_handle = NULL;
-        esp_lcd_panel_io_i2c_config_t tp_io_config = ESP_LCD_TOUCH_IO_I2C_AXS15231B_CONFIG();
-        tp_io_config.scl_speed_hz = 400 * 1000;
-        ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(i2c_bus_, &tp_io_config, &tp_io_handle));
-        ESP_LOGI(TAG, "Initialize touch controller");
-        ESP_ERROR_CHECK(esp_lcd_touch_new_i2c_axs15231b(tp_io_handle, &tp_cfg, &tp));
-        s_tp_handle = tp;
-        const lvgl_port_touch_cfg_t touch_cfg = {
-            .disp = lv_display_get_default(), 
-            .handle = tp,
-        };
-        s_tp_lvgl_indev = lvgl_port_add_touch(&touch_cfg);
-        // 官方 bsp_touch 同款原生触摸设备句柄：直接读 0..319 x 0..479 原生坐标，绕开库内镜像歧义
+        // 官方新版工厂 BSP 结论：AXS15231B 只能用 i2c_master_transmit_receive 原子连读；
+        // 旧 esp_lcd_touch_axs15231b 驱动分开发写/读会在总线上持续报 I2C write failed 并抢占触摸状态机。
+        // 因此这里彻底移除旧 esp_lcd_touch 设备，只保留唯一一个原生 I2C 设备句柄 + 自建 LVGL indev。
         i2c_device_config_t raw_tp_cfg = {};
         raw_tp_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
         raw_tp_cfg.device_address = 0x3B;
@@ -334,9 +314,19 @@ private:
         if (i2c_master_bus_add_device(i2c_bus_, &raw_tp_cfg, &s_tp_raw_dev) != ESP_OK) {
             s_tp_raw_dev = nullptr;
         }
-        ESP_LOGI(TAG, "Touch panel initialized successfully");
-    }
+        s_tp_raw_mutex = xSemaphoreCreateMutex();
 
+        if (lvgl_port_lock(500)) {
+            s_tp_lvgl_indev = lv_indev_create();
+            if (s_tp_lvgl_indev) {
+                lv_indev_set_type(s_tp_lvgl_indev, LV_INDEV_TYPE_POINTER);
+                lv_indev_set_read_cb(s_tp_lvgl_indev, &CustomBoard::on_raw_indev_read);
+                lv_indev_set_disp(s_tp_lvgl_indev, lv_display_get_default());
+            }
+            lvgl_port_unlock();
+        }
+        ESP_LOGI(TAG, "Touch panel initialized (single-owner raw AXS15231B @0x3B, raw dev=%p)", s_tp_raw_dev);
+    }
 public:
     CustomBoard() :
         boot_button_(BOOT_BUTTON_GPIO, false, 1000) {
@@ -403,26 +393,100 @@ public:
 DECLARE_BOARD(CustomBoard);
 
 // 供导航覆盖层读取多点触摸（返回原始触摸坐标，基于屏幕横屏坐标系 0..479 x 0..319）
-int waveshare_3_5b_touch_points(int16_t* xs, int16_t* ys, int max_pts)
+static int touch_fetch_now(int16_t* xs, int16_t* ys, int max_pts)
 {
-    if (!s_tp_raw_dev || max_pts <= 0) return 0;
-    if (max_pts > 5) max_pts = 5;
+    if (!s_tp_raw_dev) return 0;
     uint8_t data[14] = {0};
-    uint8_t read_cmd[11] = {0xb5, 0xab, 0xa5, 0x5a, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00};
-    if (i2c_master_transmit_receive(s_tp_raw_dev, read_cmd, 11, data, 14, pdMS_TO_TICKS(30)) != ESP_OK) {
-        return 0;
-    }
-    if (data[0] == 0xff || data[1] == 0 || data[1] > 5) return 0;
+    const uint8_t read_cmd[11] = {0xb5, 0xab, 0xa5, 0x5a, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00};
+    esp_err_t err = i2c_master_transmit_receive(s_tp_raw_dev, read_cmd, 11, data, 14, 80);
+    if (err != ESP_OK) { s_t_i2c_err++; return 0; }
+    s_t_i2c_ok++;
+    // 官方新版工厂 BSP 校验规则：event==1 表示抬起无效；点数 1..2；坐标在 320x480 原生面板内
+    if (data[0] == 0xff || data[1] == 0 || data[1] > 2) return 0;
     int cnt = data[1];
-    if (cnt > max_pts) cnt = max_pts;
-    for (int i = 0; i < cnt; i++) {
+    int out = 0;
+    for (int i = 0; i < cnt && out < max_pts && out < 5; i++) {
+        uint8_t ev = (data[6 * i + 2] >> 6) & 0x03;
+        if (ev == 1) continue;
         int rx = ((data[6 * i + 2] & 0x0F) << 8) | data[6 * i + 3];
         int ry = ((data[6 * i + 4] & 0x0F) << 8) | data[6 * i + 5];
-        if (rx > 330 || ry > 490) return 0;
-        xs[i] = (int16_t)rx;   // 原生 X：0..319（左->右）
-        ys[i] = (int16_t)ry;   // 原生 Y：0..479（上->下）
+        if (rx >= 320 || ry >= 480) continue;
+        xs[out] = (int16_t)rx;
+        ys[out] = (int16_t)ry;
+        out++;
     }
-    return cnt;
+    if (out > 0) {
+        s_t_frames++;
+        s_t_lx = xs[0]; s_t_ly = ys[0];
+    }
+    return out;
+}
+
+// 25ms 共享缓存：LVGL indev 与 touch_poll 共享同一次采样，杜绝同一线程/多任务重复打 I2C
+static int touch_read_cached(int16_t* xs, int16_t* ys, int max_pts)
+{
+    static int16_t cx[5] = {0}, cy[5] = {0};
+    static int cn = 0;
+    static int64_t c_us = 0;
+    if (max_pts <= 0) return 0;
+    if (max_pts > 5) max_pts = 5;
+    if (s_tp_raw_mutex && xSemaphoreTake(s_tp_raw_mutex, pdMS_TO_TICKS(90)) == pdTRUE) {
+        int64_t now_us = esp_timer_get_time();
+        if (now_us - c_us < 25000) {
+            xSemaphoreGive(s_tp_raw_mutex);
+        } else {
+            cn = touch_fetch_now(cx, cy, 5);
+            c_us = esp_timer_get_time();
+            xSemaphoreGive(s_tp_raw_mutex);
+        }
+    } else {
+        return 0;
+    }
+    int out = cn < max_pts ? cn : max_pts;
+    for (int i = 0; i < out; i++) { xs[i] = cx[i]; ys[i] = cy[i]; }
+    return out;
+}
+
+int waveshare_3_5b_touch_points(int16_t* xs, int16_t* ys, int max_pts)
+{
+    return touch_read_cached(xs, ys, max_pts);
+}
+
+void waveshare_3_5b_touch_stats(uint32_t* ok, uint32_t* err, uint32_t* frames, int* lx, int* ly)
+{
+    if (ok) *ok = s_t_i2c_ok;
+    if (err) *err = s_t_i2c_err;
+    if (frames) *frames = s_t_frames;
+    if (lx) *lx = s_t_lx;
+    if (ly) *ly = s_t_ly;
+}
+
+void CustomBoard::on_raw_indev_read(lv_indev_t* /*indev*/, lv_indev_data_t* data)
+{
+    data->continue_reading = false;
+    int16_t rx[5] = {0}, ry[5] = {0};
+    int n = touch_read_cached(rx, ry, 5);
+    if (n <= 0) {
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+    lv_display_t* disp = lv_display_get_default();
+    int32_t hr = disp ? lv_display_get_horizontal_resolution(disp) : 480;
+    int32_t vr = disp ? lv_display_get_vertical_resolution(disp) : 320;
+    int px, py;
+    if (hr == 320 && vr == 480) {
+        px = rx[0]; py = ry[0];
+    } else {
+        // 与 custom_lcd_display.cc 横屏 LV_DISPLAY_ROTATION_90 互逆：LVGL(px,py) -> RAM(319-py, px)
+        px = ry[0]; py = 319 - rx[0];
+    }
+    if (px < 0) px = 0;
+    if (py < 0) py = 0;
+    if (px > hr - 1) px = hr - 1;
+    if (py > vr - 1) py = vr - 1;
+    data->point.x = (lv_coord_t)px;
+    data->point.y = (lv_coord_t)py;
+    data->state = LV_INDEV_STATE_PRESSED;
 }
 
 void waveshare_3_5b_set_lvgl_touch_enabled(bool en)

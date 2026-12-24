@@ -14,6 +14,7 @@
 #include "nav_ui_assets.h"
 #include "nav_web_html.h"
 #include "nav_ble.h"
+#include "settings.h"
 
 #include <lvgl.h>
 #include <esp_lvgl_port.h>
@@ -222,6 +223,13 @@ static lv_obj_t* g_music_pause_icon  = nullptr;
 static lv_obj_t* g_music_close_btn   = nullptr;
 
 static void music_exec_cmd(int cmd);
+void waveshare_3_5b_touch_stats(uint32_t* ok, uint32_t* err, uint32_t* frames, int* lx, int* ly);
+static volatile int g_slider_drag_act = 0;
+static int g_vol_target_ui = -1;
+static int g_bri_target_ui = -1;
+static uint32_t g_bri_change_ms = 0;
+static void settings_commit_hold(void);
+static void settings_preview_vol_ui(int pct);
 static void settings_apply_vol_delta(int dir);
 static void settings_apply_bri_delta(int dir);
 static void settings_set_vol_pct(int pct);
@@ -1490,6 +1498,7 @@ static void touch_poll(lv_timer_t* /*timer*/) {
     static bool s_moved = false;
     static int s_sx = 0, s_sy = 0, s_lx = 0, s_ly = 0;
     static int s_act = 0; // 1=音量滑条 2=亮度滑条 3..6=-/+长按 7=顶部下滑
+    static int s_up_cnt = 0;
     static uint32_t s_hold_ms = 0, s_rep_ms = 0;
     static int s_last_bri_target = 100;
     static uint32_t last_map_tap_ms = 0;
@@ -1509,6 +1518,7 @@ static void touch_poll(lv_timer_t* /*timer*/) {
 
     if (n >= 1) {
         int ix = (int)px[0], iy = (int)py[0];
+        s_up_cnt = 0;
         if (!s_down) {
             s_down = true; s_moved = false; s_act = 0;
             s_sx = ix; s_sy = iy; s_lx = ix; s_ly = iy;
@@ -1516,22 +1526,25 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                      tx[0], ty[0], ix, iy, (int)g_set_open, (int)g_music_open);
             if (g_set_open) {
                 if (slider_hit(g_vol_track_bg, ix, iy)) {
-                    s_act = 1;
-                    settings_set_vol_pct(slider_pct_from_x(g_vol_track_bg, ix));
+                    s_act = 1; g_slider_drag_act = 1;
+                    int pv = slider_pct_from_x(g_vol_track_bg, ix);
+                    settings_preview_vol_ui(pv);
+                    ESP_LOGI(TAG, "slider vol start pct=%d", pv);
                 } else if (slider_hit(g_bri_track_bg, ix, iy)) {
-                    s_act = 2;
+                    s_act = 2; g_slider_drag_act = 2;
                     s_last_bri_target = slider_pct_from_x(g_bri_track_bg, ix);
                     settings_set_bri_pct(s_last_bri_target);
+                    ESP_LOGI(TAG, "slider bri start pct=%d", s_last_bri_target);
                 } else if (obj_hit(g_set_close_btn, ix, iy, 8)) {
                     close_settings_now();
                 } else if (obj_hit(g_set_vol_minus, ix, iy, 5)) {
-                    settings_apply_vol_delta(-1); s_act = 3; s_hold_ms = s_rep_ms = now_ms();
+                    settings_apply_vol_delta(-1); s_act = 3; g_slider_drag_act = 3; s_hold_ms = s_rep_ms = now_ms();
                 } else if (obj_hit(g_set_vol_plus, ix, iy, 5)) {
-                    settings_apply_vol_delta(1); s_act = 4; s_hold_ms = s_rep_ms = now_ms();
+                    settings_apply_vol_delta(1); s_act = 4; g_slider_drag_act = 4; s_hold_ms = s_rep_ms = now_ms();
                 } else if (obj_hit(g_set_bri_minus, ix, iy, 5)) {
-                    settings_apply_bri_delta(-1); s_act = 5; s_hold_ms = s_rep_ms = now_ms();
+                    settings_apply_bri_delta(-1); s_act = 5; g_slider_drag_act = 5; s_hold_ms = s_rep_ms = now_ms();
                 } else if (obj_hit(g_set_bri_plus, ix, iy, 5)) {
-                    settings_apply_bri_delta(1); s_act = 6; s_hold_ms = s_rep_ms = now_ms();
+                    settings_apply_bri_delta(1); s_act = 6; g_slider_drag_act = 6; s_hold_ms = s_rep_ms = now_ms();
                 } else if (iy < 46) {
                     s_act = 7; // 顶部标题栏区域，支持下滑关闭
                 }
@@ -1555,7 +1568,7 @@ static void touch_poll(lv_timer_t* /*timer*/) {
             if (adx > 32 || ady > 32) s_moved = true;
             if (g_set_open) {
                 if (s_act == 1) {
-                    settings_set_vol_pct(slider_pct_from_x(g_vol_track_bg, ix));
+                    settings_preview_vol_ui(slider_pct_from_x(g_vol_track_bg, ix));
                 } else if (s_act == 2) {
                     s_last_bri_target = slider_pct_from_x(g_bri_track_bg, ix);
                     settings_set_bri_pct(s_last_bri_target);
@@ -1565,20 +1578,23 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                         s_rep_ms = t;
                         if (s_act == 3) settings_apply_vol_delta(-1);
                         else if (s_act == 4) settings_apply_vol_delta(1);
-                        else if (s_act == 5) { settings_apply_bri_delta(-1); Backlight* bl = Board::GetInstance().GetBacklight(); if (bl) s_last_bri_target = bl->brightness(); }
-                        else if (s_act == 6) { settings_apply_bri_delta(1); Backlight* bl = Board::GetInstance().GetBacklight(); if (bl) s_last_bri_target = bl->brightness(); }
+                        else if (s_act == 5) settings_apply_bri_delta(-1);
+                        else if (s_act == 6) settings_apply_bri_delta(1);
                     }
                 }
             }
         }
     } else {
-        if (s_down) {
+        if (s_down && s_up_cnt < 1) {
+            s_up_cnt++; // 允许 1 帧（50ms）瞬时丢包，下一帧仍无点才判定松手，避免滑到一半断触
+        } else if (s_down) {
+            if (s_act >= 1 && s_act <= 6) {
+                settings_commit_hold();
+                ESP_LOGI(TAG, "slider commit act=%d", s_act);
+            }
+            g_slider_drag_act = 0;
             if (g_set_open) {
-                if (s_act == 2) {
-                    // 拖动结束才把亮度写入 NVS 保存一次
-                    Backlight* bl = Board::GetInstance().GetBacklight();
-                    if (bl) bl->SetBrightness((uint8_t)s_last_bri_target, true);
-                } else if (s_act == 7 && (s_ly - s_sy) > 38) {
+                if (s_act == 7 && (s_ly - s_sy) > 38) {
                     close_settings_now();
                 }
             } else if (!g_music_open && g_portrait_on && g_layer &&
@@ -1601,8 +1617,8 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                     }
                 }
             }
+            s_down = false; s_act = 0; s_moved = false; s_up_cnt = 0;
         }
-        s_down = false; s_act = 0; s_moved = false;
     }
 
     if (g_set_open || g_music_open || !g_portrait_on || !g_layer) {
@@ -2007,15 +2023,27 @@ static void process_request(int fd, const char* req) {
         int ble_conn = 0, ble_mtu = 23;
         uint32_t ble_crc_err = 0, ble_msg_ok = 0, ble_rx_age = 0;
         nav_ble_get_info(&ble_conn, &ble_mtu, &ble_crc_err, &ble_msg_ok, &ble_rx_age);
-        char r[512];
+        uint32_t t_ok = 0, t_err = 0, t_fr = 0;
+        int t_lx = 0, t_ly = 0;
+        waveshare_3_5b_touch_stats(&t_ok, &t_err, &t_fr, &t_lx, &t_ly);
+        if (g_vol_target_ui < 0) {
+            AudioCodec* sc = Board::GetInstance().GetAudioCodec();
+            g_vol_target_ui = sc ? sc->output_volume() : -1;
+        }
+        if (g_bri_target_ui < 0) {
+            Backlight* sb = Board::GetInstance().GetBacklight();
+            g_bri_target_ui = sb ? (int)sb->brightness() : -1;
+        }
+        char r[640];
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
             "{\"ok\":true,\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
-            "\"settings_open\":%d}",
+            "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
-            (int)g_set_open);
+            (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
+            (unsigned long)t_ok, (unsigned long)t_err, (unsigned long)t_fr, t_lx, t_ly, (int)g_slider_drag_act);
         if (n < 0 || n > (int)sizeof(r)) n = (int)sizeof(r);
         send_all_blocking(fd, r, n);
         return;
@@ -2328,42 +2356,59 @@ static void refresh_bri_ui(int v) {
 
 static void settings_apply_vol_delta(int dir) {
     AudioCodec* codec = Board::GetInstance().GetAudioCodec();
-    if (!codec) return;
-    int v = codec->output_volume() + dir * 5;
+    if (g_vol_target_ui < 0) g_vol_target_ui = codec ? codec->output_volume() : 50;
+    int v = g_vol_target_ui + dir * 5;
     if (v < 0) v = 0;
     if (v > 100) v = 100;
-    codec->SetOutputVolume(v);
-    refresh_vol_ui(codec->output_volume());
+    g_vol_target_ui = v;
+    refresh_vol_ui(v); // 仅刷新 UI，松手一次性写音频芯片与 NVS
 }
 
 static void settings_apply_bri_delta(int dir) {
     Backlight* bl = Board::GetInstance().GetBacklight();
-    if (!bl) return;
-    int v = (int)bl->brightness() + dir * 5;
+    if (g_bri_target_ui < 0) g_bri_target_ui = bl ? (int)bl->brightness() : 100;
+    int v = g_bri_target_ui + dir * 5;
     if (v < 0) v = 0;
     if (v > 100) v = 100;
-    bl->SetBrightness((uint8_t)v, true);
-    refresh_bri_ui(v);
+    settings_set_bri_pct(v);
+}
+
+static void settings_preview_vol_ui(int pct) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    g_vol_target_ui = pct;
+    refresh_vol_ui(pct); // 纯内存刷新，拖动过程零 I2C / 零 NVS 写
+}
+
+static void settings_commit_hold(void) {
+    if (g_vol_target_ui >= 0) {
+        AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+        if (codec && codec->output_volume() != g_vol_target_ui) {
+            codec->SetOutputVolume(g_vol_target_ui);
+        }
+    }
+    if (g_bri_target_ui >= 0) {
+        Backlight* bl = Board::GetInstance().GetBacklight();
+        if (bl) bl->SetBrightness((uint8_t)g_bri_target_ui, false);
+        // Backlight::SetBrightness(v,true) 在亮度已到位时会提前 return 导致漏存 NVS，这里显式保存一次
+        Settings ds("display", true);
+        ds.SetInt("brightness", g_bri_target_ui);
+    }
 }
 
 static void settings_set_vol_pct(int pct) {
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
+    settings_preview_vol_ui(pct);
     AudioCodec* codec = Board::GetInstance().GetAudioCodec();
-    if (codec) {
-        int cur = codec->output_volume();
-        if (cur != pct) codec->SetOutputVolume(pct);
-        refresh_vol_ui(pct);
-    } else {
-        refresh_vol_ui(pct);
-    }
+    if (codec && codec->output_volume() != g_vol_target_ui) codec->SetOutputVolume(g_vol_target_ui);
 }
 
 static void settings_set_bri_pct(int pct) {
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
+    g_bri_target_ui = pct;
+    g_bri_change_ms = now_ms();
     Backlight* bl = Board::GetInstance().GetBacklight();
-    if (bl) bl->SetBrightness((uint8_t)pct, false); // 拖动中只调背光不写闪存，松手统一保存
+    if (bl) bl->SetBrightness((uint8_t)pct, false);
     refresh_bri_ui(pct);
 }
 
@@ -2406,11 +2451,18 @@ static void settings_update(void) {
             if (g_set_sig[i]) lv_obj_set_style_bg_color(g_set_sig[i], lv_color_hex(MC_GRAF), 0);
         }
     }
-    AudioCodec* codec = Board::GetInstance().GetAudioCodec();
-    int vol = codec ? codec->output_volume() : 0;
-    refresh_vol_ui(vol);
-    Backlight* bl = Board::GetInstance().GetBacklight();
-    refresh_bri_ui(bl ? (int)bl->brightness() : 100);
+    if (g_slider_drag_act == 0) {
+        AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+        int vol = codec ? codec->output_volume() : 0;
+        g_vol_target_ui = vol;
+        refresh_vol_ui(vol);
+        Backlight* bl = Board::GetInstance().GetBacklight();
+        if (now_ms() - g_bri_change_ms > 900) {
+            int bv = bl ? (int)bl->brightness() : 100;
+            g_bri_target_ui = bv;
+            refresh_bri_ui(bv);
+        }
+    }
 }
 
 // 构建滑条卡片内部：图标 + 中文标题 + 数值 + 圆钮(-/+) + 宽触控轨道 + 圆钮滑块
