@@ -15,6 +15,7 @@
 #include "esp_partition.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
 #include <string.h>
 
 // ---- 不开串口诊断黑匣子 v2：每条 mark 直接顺序写入 assets 末端空闲扇区 (0xFC0000)，崩溃复位不丢 ----
@@ -34,6 +35,18 @@ extern "C" void nav_diag_mark(int step, uint32_t arg) {
     else pos = 0;
     portEXIT_CRITICAL(&s_diag_lock);
     if (pos) esp_partition_write(s_diag_part, 0x4C0000 + pos, rec, 12);
+}
+
+static volatile int s_boot_reached_run = 0;
+static void boot_hang_wdt_task(void* arg) {
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(14000));
+    if (!s_boot_reached_run) {
+        nav_diag_mark(200, (uint32_t)esp_log_timestamp());
+        vTaskDelay(pdMS_TO_TICKS(100));
+        abort();
+    }
+    vTaskDelete(NULL);
 }
 
 extern "C" void app_main(void)
@@ -65,6 +78,11 @@ extern "C" void app_main(void)
     nav_ble_init();
     nav_diag_mark(23, 0);
 
+    esp_task_wdt_config_t wdt_cfg = {.timeout_ms = 20000, .idle_core_mask = 0, .trigger_panic = true};
+    if (esp_task_wdt_init(&wdt_cfg) != ESP_OK) esp_task_wdt_reconfigure(&wdt_cfg);
+    esp_task_wdt_add(NULL);
+    xTaskCreate(boot_hang_wdt_task, "boot_wdt_diag", 4096, nullptr, 24, nullptr);
+
     // Initialize and run the application
     auto& app = Application::GetInstance();
     nav_diag_mark(11, 0);
@@ -72,6 +90,8 @@ extern "C" void app_main(void)
     nav_diag_mark(12, 0);
     nav_panel_init();   // 导航覆盖层：8080 接收手机推送 + LVGL 导航页
     nav_diag_mark(13, 0);
+    s_boot_reached_run = 1;
+    esp_task_wdt_delete(NULL);
     nav_diag_mark(16, 0);
     app.Run();  // This function runs the main event loop and never returns
 }

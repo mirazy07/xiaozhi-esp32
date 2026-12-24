@@ -442,9 +442,11 @@ void Application::CheckAssetsVersion() {
         return;
     }
 
+    nav_diag_mark(140, 0);
     Settings settings("assets", true);
     // Check if there is a new assets need to be downloaded
     std::string download_url = settings.GetString("download_url");
+    nav_diag_mark(141, (uint32_t)download_url.size());
 
     if (!download_url.empty()) {
         settings.EraseKey("download_url");
@@ -481,8 +483,11 @@ void Application::CheckAssetsVersion() {
     }
 
     // Apply assets
+    nav_diag_mark(142, 0);
     assets.Apply();
+    nav_diag_mark(143, 0);
     display->SetChatMessage("system", "");
+    nav_diag_mark(144, 0);
     // "robot_2" is declared only by a board shipping its own pack: esp-vocat maps it to
     // neutral.eaf, and the rgb-matrix display special-cases the string. None of the shared
     // esp_emote_assets packs (320_240, 360_360, 1024_600) declares it, so on every board that
@@ -491,6 +496,7 @@ void Application::CheckAssetsVersion() {
     if (!display->SetEmotion("robot_2")) {
         display->SetEmotion("neutral");
     }
+    nav_diag_mark(145, 0);
 }
 
 void Application::CheckNewVersion() {
