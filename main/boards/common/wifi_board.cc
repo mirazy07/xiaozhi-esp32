@@ -49,7 +49,10 @@ std::string WifiBoard::GetBoardType() {
     return "wifi";
 }
 
+extern "C" void nav_diag_mark(int step, uint32_t arg);
+
 void WifiBoard::StartNetwork() {
+    nav_diag_mark(90, 0);
     auto& wifi_manager = WifiManager::GetInstance();
 
     // Initialize WiFi manager
@@ -67,7 +70,9 @@ void WifiBoard::StartNetwork() {
         snprintf(hostname, sizeof(hostname), "%s-%02X%02X", config.ssid_prefix.c_str(), mac[4], mac[5]);
         config.station_hostname = hostname;
     }
+    nav_diag_mark(91, (uint32_t)esp_log_timestamp());
     wifi_manager.Initialize(config);
+    nav_diag_mark(92, (uint32_t)esp_log_timestamp());
 
     // Set unified event callback - forward to NetworkEvent with SSID data
     wifi_manager.SetEventCallback([this](WifiEvent event, const std::string& data) {
@@ -94,18 +99,23 @@ void WifiBoard::StartNetwork() {
     });
 
     // Try to connect or enter config mode
+    nav_diag_mark(93, 0);
     TryWifiConnect();
+    nav_diag_mark(94, 0);
 }
 
 void WifiBoard::TryWifiConnect() {
     auto& ssid_manager = SsidManager::GetInstance();
     bool have_ssid = !ssid_manager.GetSsidList().empty();
+    nav_diag_mark(95, have_ssid ? 1 : 0);
 
     if (have_ssid) {
         // Start connection attempt with timeout
         ESP_LOGI(TAG, "Starting WiFi connection attempt");
         esp_timer_start_once(connect_timer_, CONNECT_TIMEOUT_SEC * 1000000ULL);
+        nav_diag_mark(96, 0);
         WifiManager::GetInstance().StartStation();
+        nav_diag_mark(97, 0);
     } else {
         // No SSID configured, enter config mode
         // Wait for the board version to be shown
@@ -115,6 +125,7 @@ void WifiBoard::TryWifiConnect() {
 }
 
 void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
+    nav_diag_mark(120 + (int)event, 0);
     switch (event) {
         case NetworkEvent::Connected:
             // Stop timeout timer
