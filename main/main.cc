@@ -34,7 +34,7 @@ RTC_NOINIT_ATTR static uint32_t s_diag_boot_id;
 RTC_NOINIT_ATTR static uint32_t s_diag_seq;
 RTC_NOINIT_ATTR static uint32_t s_diag_rec[64];
 static uint32_t s_boot_reason = 0;
-static esp_partition_t* s_diag_part = nullptr;
+static const esp_partition_t* s_diag_part = nullptr;
 
 static void nav_diag_flush(void) {
     if (!s_diag_part) return;
