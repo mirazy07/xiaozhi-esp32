@@ -6,5 +6,6 @@
 // 并在 LVGL 主线程上绘制一个覆盖式的导航页。
 void nav_panel_init(void);
 void nav_settings_toggle(void);
+bool nav_settings_is_open(void);
 
 #endif
