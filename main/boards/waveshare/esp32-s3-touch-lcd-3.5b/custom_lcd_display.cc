@@ -372,7 +372,7 @@ void CustomLcdDisplay::ApplyStopwatchHomeStyle() {
         if (gb_decode_frame(0, 0, s_gb.fb[0])) {
             lv_obj_t* im = lv_image_create(scr);
             lv_image_set_src(im, &s_gb.dsc[0]);
-            lv_obj_remove_flag(im, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_remove_flag(im, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
             s_gb.img = im;
             ESP_LOGI(TAG, "GrokBot image widget created");
         }
@@ -401,7 +401,7 @@ void CustomLcdDisplay::ApplyStopwatchHomeStyle() {
         lv_obj_set_style_pad_top(cap, 10, 0);
         lv_obj_set_style_pad_bottom(cap, 10, 0);
         lv_obj_set_style_shadow_width(cap, 0, 0);
-        lv_obj_remove_flag(cap, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(cap, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
         lv_obj_align(cap, LV_ALIGN_BOTTOM_MID, 0, -16);
 
         lv_obj_t* lab = lv_label_create(cap);
