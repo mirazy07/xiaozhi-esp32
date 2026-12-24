@@ -18,7 +18,7 @@ void custom_lcd_apply_stopwatch_home(void);
 #include "settings.h"
 
 #include <lvgl.h>
-#include "src/font/lv_font_fmt_txt.h"
+#include "src/font/fmt_txt/lv_font_fmt_txt.h"
 #include <esp_lvgl_port.h>
 #include "esp_log.h"
 #include "esp_system.h"
@@ -183,6 +183,7 @@ static lv_obj_t*  g_eta_c      = nullptr;
 static uint8_t*   g_eta_buf    = nullptr;
 static int        g_eta_stride = 178;
 static lv_obj_t*  g_prog_fill  = nullptr;
+static lv_obj_t* g_turn_prog_fill = nullptr;
 static lv_obj_t*  g_scale_line = nullptr;
 static lv_obj_t*  g_scale_tick2 = nullptr;
 static lv_obj_t*  g_scale_lab  = nullptr;
@@ -1059,6 +1060,7 @@ static lv_obj_t* make_vec_icon(lv_obj_t* parent, int x, int y, int w, int h,
 
 static inline int dsc_adv(const lv_font_glyph_dsc_t& gd) { return (int)gd.adv_w; }
 static int s_turn_icon_ti = 2;
+static bool s_turn_near = false;
 static void on_turn_icon_draw(lv_event_t* e) {
     if (lv_event_get_code(e) != LV_EVENT_DRAW_MAIN) return;
     lv_obj_t* obj = lv_event_get_target_obj(e);
@@ -1069,7 +1071,7 @@ static void on_turn_icon_draw(lv_event_t* e) {
     float cx = (float)a.x1 + (float)lv_area_get_width(&a) * 0.5f;
     float cy = (float)a.y1 + (float)lv_area_get_height(&a) * 0.5f + 2.0f;
     float s = (float)lv_area_get_width(&a) / 66.0f;
-    lv_color_t col = lv_color_hex(0xFFFFFF); // StopWatch 暖白粗圆角箭头
+    lv_color_t col = lv_color_hex(s_turn_near ? 0xFF5500u : 0xFFFFFFu); // 近场<=300m 橙色警示箭头，远场暖白
     int w = (int)(8.5f * s + 0.5f);
     int ti = s_turn_icon_ti;
     if (ti == 0) { // 右转
@@ -1212,9 +1214,8 @@ static void draw_sw_big_num(uint8_t* buf, int stride_px, int w, int h, const cha
         if (!font->get_glyph_dsc(font, &gd, cp, 0) || gd.box_w == 0 || gd.box_h == 0) {
             total_adv += 9.0f * scale; nch++; continue;
         }
-        const lv_font_fmt_txt_glyph_dsc_t* fgd = &fdsc->glyph_dsc[gd.gid.index];
-        float t = (float)fgd->ofs_y * scale;
-        float b = (float)(fgd->ofs_y + fgd->box_h) * scale;
+        float t = (float)gd.ofs_y * scale;
+        float b = (float)(gd.ofs_y + gd.box_h) * scale;
         if (t < min_top) min_top = t;
         if (b > max_bot) max_bot = b;
         total_adv += (float)dsc_adv(gd) * scale + 1.5f * scale;
@@ -1235,21 +1236,24 @@ static void draw_sw_big_num(uint8_t* buf, int stride_px, int w, int h, const cha
             pen_x += 9.0f * scale; continue;
         }
         const lv_font_fmt_txt_glyph_dsc_t* fgd = &fdsc->glyph_dsc[gd.gid.index];
-        int bw = fgd->box_w, bh = fgd->box_h;
-        if (bw > 40 || bh > 40) { pen_x += (float)dsc_adv(gd) * scale + 2; continue; }
+        int bw = gd.box_w, bh = gd.box_h;
+        if (bw > 40 || bh > 40 || bw <= 0 || bh <= 0) { pen_x += (float)dsc_adv(gd) * scale + 2; continue; }
 
         uint8_t alpha[1600];
         memset(alpha, 0, sizeof(alpha));
         const uint8_t* src = fdsc->glyph_bitmap + fgd->bitmap_index;
-        int nib = 0;
+        int rb_bytes = (gd.stride > 0) ? gd.stride : ((fdsc->stride > 0) ? fdsc->stride : ((bw + 1) / 2));
+        if (rb_bytes * bh > 1200) { pen_x += (float)dsc_adv(gd) * scale + 2; continue; }
         for (int yy = 0; yy < bh; yy++) {
-            for (int xx = 0; xx < bw; xx++, nib++) {
-                uint8_t v = ((nib & 1) == 0) ? ((src[nib >> 1] >> 4) & 0x0F) : (src[nib >> 1] & 0x0F);
+            const uint8_t* srow = src + yy * rb_bytes;
+            for (int xx = 0; xx < bw; xx++) {
+                uint8_t byte_v = srow[xx >> 1];
+                uint8_t v = ((xx & 1) == 0) ? ((byte_v >> 4) & 0x0F) : (byte_v & 0x0F);
                 alpha[yy * bw + xx] = (uint8_t)(v * 17);
             }
         }
-        int dst_x0 = (int)(pen_x + (float)fgd->ofs_x * scale);
-        int dst_y0 = (int)(y0 + (float)fgd->ofs_y * scale);
+        int dst_x0 = (int)(pen_x + (float)gd.ofs_x * scale);
+        int dst_y0 = (int)(y0 + (float)gd.ofs_y * scale);
         int dst_x1 = dst_x0 + (int)ceilf((float)bw * scale);
         int dst_y1 = dst_y0 + (int)ceilf((float)bh * scale);
         for (int py = dst_y0; py < dst_y1; py++) {
@@ -1443,6 +1447,9 @@ static void build_layer(lv_timer_t* /*timer*/) {
 
     // 细分割线
     make_rect(badge, 88, 61, 204, 2, MC_GRAF, 1);
+    // 过弯接近进度条（借鉴 MotoNav 转弯倒计时环的方形表达：1000m->0m 填满）
+    make_rect(badge, 12, 96, 276, 4, MC_PANEL, 2);
+    g_turn_prog_fill = make_rect(badge, 12, 96, 0, 4, MC_ICE, 2);
 
     // 路名行：橙色转向词 + 暖白中文路名（面板同色底）
     g_road_buf = nullptr;
@@ -1527,10 +1534,19 @@ static void set_label_if_changed(lv_obj_t* lab, const char* s) {
 
 static void update_nav_widgets(const NavData& d) {
     int ti = turn_index(d.turn);
-    if (ti != g_last_arrow) {
+    bool near_turn = (d.phone_data && ti != 2 && ti != 4 && d.dist <= 300);
+    if (ti != g_last_arrow || near_turn != s_turn_near) {
         g_last_arrow = ti;
         s_turn_icon_ti = ti;
+        s_turn_near = near_turn;
         if (g_turn_icon) lv_obj_invalidate(g_turn_icon);
+    }
+    static int last_tpw = -1;
+    int tpw = (d.phone_data && ti != 2 && ti != 4) ? (int)(276.0f * (1.0f - (float)(d.dist > 1000 ? 1000 : (d.dist < 0 ? 0 : d.dist)) / 1000.0f)) : 0;
+    if (tpw < 0) tpw = 0; if (tpw > 276) tpw = 276;
+    if (tpw != last_tpw && g_turn_prog_fill) {
+        last_tpw = tpw;
+        lv_obj_set_width(g_turn_prog_fill, tpw);
     }
 
     if (g_overview_dirty) {
