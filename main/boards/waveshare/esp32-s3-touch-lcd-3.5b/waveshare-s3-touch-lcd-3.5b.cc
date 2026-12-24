@@ -34,6 +34,8 @@
 #define TAG "waveshare_lcd_3_5b"
 
 static esp_lcd_touch_handle_t s_tp_handle = nullptr;
+static i2c_master_dev_handle_t s_tp_raw_dev = nullptr;
+static lv_indev_t* s_tp_lvgl_indev = nullptr;
 
 static const axs15231b_lcd_init_cmd_t lcd_init_cmds[] = {
     {0xBB, (uint8_t[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5A, 0xA5}, 8, 0},
@@ -270,6 +272,8 @@ private:
     void InitializeButtons() {
         static volatile bool s_boot_long_fired = false;
         boot_button_.OnPressDown([]() { s_boot_long_fired = false; });
+        // 双击 BOOT = 切换音乐页（与短按小智、长按设置分开）
+        boot_button_.OnDoubleClick([]() { nav_music_toggle(); });
         // 长按 BOOT（1 秒）= 只切我们的设置面板，绝不触发小智
         boot_button_.OnLongPress([]() {
             s_boot_long_fired = true;
@@ -321,7 +325,15 @@ private:
             .disp = lv_display_get_default(), 
             .handle = tp,
         };
-        lvgl_port_add_touch(&touch_cfg);
+        s_tp_lvgl_indev = lvgl_port_add_touch(&touch_cfg);
+        // 官方 bsp_touch 同款原生触摸设备句柄：直接读 0..319 x 0..479 原生坐标，绕开库内镜像歧义
+        i2c_device_config_t raw_tp_cfg = {};
+        raw_tp_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+        raw_tp_cfg.device_address = 0x3B;
+        raw_tp_cfg.scl_speed_hz = 400 * 1000;
+        if (i2c_master_bus_add_device(i2c_bus_, &raw_tp_cfg, &s_tp_raw_dev) != ESP_OK) {
+            s_tp_raw_dev = nullptr;
+        }
         ESP_LOGI(TAG, "Touch panel initialized successfully");
     }
 
@@ -393,15 +405,27 @@ DECLARE_BOARD(CustomBoard);
 // 供导航覆盖层读取多点触摸（返回原始触摸坐标，基于屏幕横屏坐标系 0..479 x 0..319）
 int waveshare_3_5b_touch_points(int16_t* xs, int16_t* ys, int max_pts)
 {
-    if (!s_tp_handle || max_pts <= 0) return 0;
+    if (!s_tp_raw_dev || max_pts <= 0) return 0;
     if (max_pts > 5) max_pts = 5;
-    esp_lcd_touch_point_data_t pts[5];
-    uint8_t cnt = 0;
-    esp_lcd_touch_read_data(s_tp_handle);
-    if (esp_lcd_touch_get_data(s_tp_handle, pts, &cnt, (uint8_t)max_pts) != ESP_OK) return 0;
+    uint8_t data[14] = {0};
+    uint8_t read_cmd[11] = {0xb5, 0xab, 0xa5, 0x5a, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00};
+    if (i2c_master_transmit_receive(s_tp_raw_dev, read_cmd, 11, data, 14, pdMS_TO_TICKS(30)) != ESP_OK) {
+        return 0;
+    }
+    if (data[0] == 0xff || data[1] == 0 || data[1] > 5) return 0;
+    int cnt = data[1];
+    if (cnt > max_pts) cnt = max_pts;
     for (int i = 0; i < cnt; i++) {
-        xs[i] = (int16_t)pts[i].x;
-        ys[i] = (int16_t)pts[i].y;
+        int rx = ((data[6 * i + 2] & 0x0F) << 8) | data[6 * i + 3];
+        int ry = ((data[6 * i + 4] & 0x0F) << 8) | data[6 * i + 5];
+        if (rx > 330 || ry > 490) return 0;
+        xs[i] = (int16_t)rx;   // 原生 X：0..319（左->右）
+        ys[i] = (int16_t)ry;   // 原生 Y：0..479（上->下）
     }
     return cnt;
+}
+
+void waveshare_3_5b_set_lvgl_touch_enabled(bool en)
+{
+    if (s_tp_lvgl_indev) lv_indev_enable(s_tp_lvgl_indev, en);
 }

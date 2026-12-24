@@ -78,38 +78,39 @@ void CustomLcdDisplay::lvgl_port_flush_callback(lv_display_t *drv, const lv_area
         // 直接按 LVGL 实际分辨率判定竖屏导航，避免全局标志位不同步导致
         // 320x480 画布被当作 480x320 横屏写出（文字转 90° + 右侧露出主页壁纸）。
         const bool portrait_nav = (hor_res == 320 && ver_res == 480);
-        if (portrait_nav || s_nav_portrait_mode) {
+        if (portrait_nav || (s_nav_portrait_mode && hor_res == 320 && ver_res == 480)) {
             static bool s_logged = false;
             if (!s_logged) {
-                ESP_LOGI(TAG, "nav portrait flush active (%ldx%ld)",
-                         (long)hor_res, (long)ver_res);
+                ESP_LOGI(TAG, "nav portrait native 320x480 direct flush active");
                 s_logged = true;
             }
-            // LVGL 竖屏 320x480 旋转 90° 铺满物理 480x320 面板：
-            // 目标像素 (dx, dy) = (479 - py, px)
-            // 每批 10 行目标，共 480*10*2 字节 = DISPLAY_TRANS_SIZE，整屏无遗漏。
-            const int PW = 480;
-            const int PH = 320;
+            // 官方 BSP 确认原生面板 RAM 为 320 宽 x 480 高，原生直写零旋转、零越界，满屏铺满。
             const int SW = 320;
             const int SH = 480;
+            int y_lo = y_start < 0 ? 0 : y_start;
+            int y_hi = y_end > SH - 1 ? SH - 1 : y_end;
+            int x_lo = x_start < 0 ? 0 : x_start;
+            int x_hi = x_end > SW - 1 ? SW - 1 : x_end;
+            int wc = x_hi - x_lo + 1;
+            if (wc <= 0 || y_hi < y_lo) {
+                lv_disp_flush_ready(drv);
+                return;
+            }
             uint16_t* cur = trans_buf_1;
             bool first = true;
-            for (int y0 = 0; y0 < PH; y0 += 10) {
-                int nb = (y0 + 10 <= PH) ? 10 : (PH - y0);
+            for (int py0 = y_lo; py0 <= y_hi; py0 += 10) {
+                int nb = (py0 + 10 <= y_hi + 1) ? 10 : (y_hi + 1 - py0);
                 cur = (cur == trans_buf_1) ? trans_buf_2 : trans_buf_1;
-                for (int py = 0; py < SH; py++) {
-                    int dx = SH - 1 - py;
-                    const uint16_t* src_row = from + py * SW;
-                    for (int r = 0; r < nb; r++) {
-                        cur[r * PW + dx] = src_row[y0 + r];
-                    }
+                for (int r = 0; r < nb; r++) {
+                    const uint16_t* srow = from + (size_t)((py0 + r) - y_start) * width + (x_lo - x_start);
+                    memcpy(cur + r * SW + x_lo, srow, (size_t)wc * sizeof(uint16_t));
                 }
                 if (first) {
                     xSemaphoreGive(trans_done_sem);
                     first = false;
                 }
                 xSemaphoreTake(trans_done_sem, portMAX_DELAY);
-                esp_lcd_panel_draw_bitmap(panel_handle, 0, y0, PW, y0 + nb, cur);
+                esp_lcd_panel_draw_bitmap(panel_handle, 0, py0, SW, py0 + nb, cur);
             }
             lv_disp_flush_ready(drv);
             return;

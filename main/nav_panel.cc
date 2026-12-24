@@ -43,6 +43,7 @@ extern const lv_img_dsc_t g_nav_wallpaper_dsc;   // nav_wallpaper.c
 void custom_lcd_set_nav_portrait(bool on);
 // waveshare-s3-touch-lcd-3.5b.cc 提供
 int waveshare_3_5b_touch_points(int16_t* xs, int16_t* ys, int max_pts);
+void waveshare_3_5b_set_lvgl_touch_enabled(bool en);
 
 LV_FONT_DECLARE(font_noto_sans_basic_16_4);
 LV_FONT_DECLARE(font_noto_sans_basic_16_4);
@@ -173,6 +174,12 @@ static bool      g_music_open    = false;
 static bool      g_music_playing = false;
 static bool      g_music_has_cover = false;
 static bool      g_music_dirty = false;
+static bool      g_music_manual = false;
+static lv_obj_t* s_set_btns[8] = {nullptr};
+static int       s_set_btn_cnt = 0;
+static lv_obj_t* s_music_btns[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t* s_zoom_in_btn = nullptr;
+static lv_obj_t* s_zoom_out_btn = nullptr;
 static lv_obj_t* g_set_layer = nullptr;
 static bool      g_set_open = false;
 static bool      g_set_built = false;
@@ -640,6 +647,7 @@ static lv_obj_t* make_zoom_btn(lv_obj_t* parent, int x, int y, const char* txt, 
     lv_obj_set_style_border_color(b, lv_color_hex(0x36465E), 0);
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(b, on_zoom_btn, LV_EVENT_CLICKED, (void*)(intptr_t)dir);
+    if (dir > 0) s_zoom_in_btn = b; else s_zoom_out_btn = b;
     lv_obj_t* l = make_label(b, txt, 0, 2, 30, 26, 0xFFFFFF, &font_noto_sans_basic_16_4);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     return b;
@@ -729,6 +737,7 @@ static void build_music_layer(lv_obj_t* scr) {
         lv_obj_set_style_border_color(b, lv_color_hex(0x4A7CC8), 0);
         lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(b, on_music_cmd, LV_EVENT_CLICKED, (void*)(intptr_t)(i + 1));
+        s_music_btns[i] = b;
         uint8_t* bb = nullptr;
         int st = 88;
         lv_obj_t* cv = make_music_canvas(b, &bb, &st, 1, 10, 88, 22);
@@ -1001,6 +1010,7 @@ static void leave_portrait() {
     lv_display_t* disp = lv_display_get_default();
     if (g_music_layer) lv_obj_add_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
     g_music_open = false;
+    g_music_manual = false;
     if (g_layer) lv_obj_add_flag(g_layer, LV_OBJ_FLAG_HIDDEN);
     custom_lcd_set_nav_portrait(false);
     lv_display_set_resolution(disp, HOME_W, HOME_H);
@@ -1016,9 +1026,27 @@ static void leave_portrait() {
 // ---------------------------------------------------------------------------
 // 双指缩放 / 单指平移触摸定时器（50ms）
 // ---------------------------------------------------------------------------
+static bool tap_obj_at(lv_obj_t* obj, int lx, int ly) {
+    if (!obj) return false;
+    if (lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN)) return false;
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    if (lx >= a.x1 && lx <= a.x2 && ly >= a.y1 && ly <= a.y2) {
+        lv_obj_send_event(obj, LV_EVENT_CLICKED, NULL);
+        return true;
+    }
+    return false;
+}
+
 static void touch_poll(lv_timer_t* /*timer*/) {
-    if (nav_settings_is_open()) return;
-    if (!g_portrait_on || !g_layer) return;
+    bool overlay_ui = (g_portrait_on || g_set_open || g_music_open || g_music_manual);
+    static bool last_lvgl_en = true;
+    bool want_lvgl_en = !overlay_ui;
+    if (want_lvgl_en != last_lvgl_en) {
+        waveshare_3_5b_set_lvgl_touch_enabled(want_lvgl_en);
+        last_lvgl_en = want_lvgl_en;
+    }
+
     int16_t tx[5] = {0}, ty[5] = {0};
     int n = waveshare_3_5b_touch_points(tx, ty, 5);
     static float pinch_prev = 0.0f;
@@ -1026,12 +1054,64 @@ static void touch_poll(lv_timer_t* /*timer*/) {
     static bool drag_active = false;
     static int last_count = 0;
     static int last_px = 0, last_py = 0;
+    static bool s_down = false;
+    static bool s_moved = false;
+    static int s_dx = 0, s_dy = 0;
 
     float px[5], py[5];
     for (int i = 0; i < n && i < 5; i++) {
-        // 触摸坐标是横屏 LVGL 坐标系 (tx 0..479, ty 0..319)，映射到竖屏 (px 0..319, py 0..479)
-        px[i] = (float)ty[i];
-        py[i] = (float)(NAV_H - 1 - tx[i]);
+        // 原生触摸坐标 nx(0..319) ny(0..479)；竖屏原生直写像素与之一一对应
+        if (g_portrait_on) {
+            px[i] = (float)tx[i];
+            py[i] = (float)ty[i];
+        } else {
+            // 横屏主页：LVGL (px_h, py_h) -> 原生 (X = 319 - py_h, Y = px_h)，逆变换如下
+            px[i] = (float)ty[i];
+            py[i] = (float)(319 - tx[i]);
+        }
+    }
+
+    if (n == 1) {
+        if (!s_down) { s_down = true; s_dx = (int)px[0]; s_dy = (int)py[0]; s_moved = false; }
+        if (std::abs((int)px[0] - s_dx) > 14 || std::abs((int)py[0] - s_dy) > 14) s_moved = true;
+    }
+
+    // 设置面板 / 音乐页 / 竖屏按钮的精准点击（松手且位移小触发一次）
+    if (n == 0) {
+        if (s_down && !s_moved) {
+            int lx = s_dx, ly = s_dy;
+            if (g_set_open) {
+                for (int i = 0; i < s_set_btn_cnt; i++) {
+                    if (tap_obj_at(s_set_btns[i], lx, ly)) break;
+                }
+            } else if (g_music_open && (g_music_manual || !g_portrait_on || !g_layer || lv_obj_has_flag(g_layer, LV_OBJ_FLAG_HIDDEN))) {
+                bool hit = false;
+                for (int i = 0; i < 3; i++) if (tap_obj_at(s_music_btns[i], lx, ly)) { hit = true; break; }
+                // 点音乐页顶部标题条 = 关闭音乐页返回
+                if (!hit && lx >= 6 && lx <= 314 && ly >= 6 && ly <= 38) {
+                    g_music_manual = false; g_music_auto = false; g_music_open = false;
+                }
+            } else if (g_portrait_on) {
+                if (!tap_obj_at(g_overview_btn, lx, ly) && !tap_obj_at(s_zoom_in_btn, lx, ly)
+                        && !tap_obj_at(s_zoom_out_btn, lx, ly)) {
+                    static uint32_t last_map_tap_ms = 0;
+                    uint32_t nowt = now_ms();
+                    // 地图区域（y > 60）内双击回到跟随
+                    if (ly > 60 && nowt - last_map_tap_ms < 380 && g_map_obj) {
+                        lv_obj_send_event(g_map_obj, LV_EVENT_DOUBLE_CLICKED, NULL);
+                        last_map_tap_ms = 0;
+                    } else {
+                        last_map_tap_ms = nowt;
+                    }
+                }
+            }
+        }
+        s_down = false; s_moved = false;
+    }
+
+    if (g_set_open || g_music_open || !g_portrait_on || !g_layer) {
+        drag_active = false; last_count = 0; pinch_prev = 0.0f;
+        return;
     }
 
     if (n >= 2) {
@@ -1039,44 +1119,32 @@ static void touch_poll(lv_timer_t* /*timer*/) {
         float d = sqrtf(dx * dx + dy * dy);
         float mx = (px[0] + px[1]) * 0.5f, my = (py[0] + py[1]) * 0.5f;
         if (last_count < 2) {
-            pinch_prev = d;
-            last_mx = mx; last_my = my;
+            pinch_prev = d; last_mx = mx; last_my = my;
         } else {
             if (pinch_prev > 8.0f && d > 8.0f) adjust_zoom(g_zoom * (d / pinch_prev));
-            // 双指平移
-            g_pan_x += (mx - last_mx);
-            g_pan_y += (my - last_my);
+            g_pan_x += (mx - last_mx); g_pan_y += (my - last_my);
             if (mx - last_mx != 0 || my - last_my != 0) g_map_dirty = true;
-            pinch_prev = d;
-            last_mx = mx; last_my = my;
+            pinch_prev = d; last_mx = mx; last_my = my;
         }
         drag_active = false;
     } else if (n == 1) {
         bool on_btn = (px[0] >= 158 && px[0] <= 314 && py[0] >= 4 && py[0] <= 56);
-        bool in_map = !on_btn;
-        if (in_map && !on_btn) {
+        if (!on_btn) {
             if (last_count == 1 && drag_active) {
                 float dxm = px[0] - last_px, dym = py[0] - last_py;
-                if (dxm != 0 || dym != 0) {
-                    g_pan_x += dxm; g_pan_y += dym; g_map_dirty = true;
-                }
+                if (dxm != 0 || dym != 0) { g_pan_x += dxm; g_pan_y += dym; g_map_dirty = true; }
             }
-            drag_active = true;
-            last_px = (int)px[0]; last_py = (int)py[0];
-        } else {
-            drag_active = false;
-        }
+            drag_active = true; last_px = (int)px[0]; last_py = (int)py[0];
+        } else drag_active = false;
         pinch_prev = 0.0f;
     } else {
-        pinch_prev = 0.0f;
-        drag_active = false;
+        pinch_prev = 0.0f; drag_active = false;
     }
     last_count = n;
 
-    // 平移范围约束
-        if (g_pan_x > 220) g_pan_x = 220;
+    if (g_pan_x > 220) g_pan_x = 220;
     if (g_pan_x < -220) g_pan_x = -220;
-        if (g_pan_y > 130) g_pan_y = 130;
+    if (g_pan_y > 130) g_pan_y = 130;
     if (g_pan_y < -130) g_pan_y = -130;
 }
 
@@ -1108,16 +1176,19 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     bool show = d.fresh && !timeout && !d.stop;
 
     bool music_auto_live = g_music_auto && g_music_title[0] != '\0';
+    bool music_live = music_auto_live || g_music_manual;
 
-    if (!show && !music_auto_live) {
+    if (!show && !music_live) {
         if (g_music_auto) { g_music_auto = false; g_music_open = false; }
+        if (g_music_open && !g_music_manual) g_music_open = false;
         if (g_portrait_on) leave_portrait();
         else apply_home_wallpaper(lv_screen_active());
         return;
     }
 
     if (!g_portrait_on) enter_portrait();
-    if (music_auto_live) g_music_open = true;
+    if (music_live) g_music_open = true;
+    if (!music_live && !g_music_manual && g_music_open && !show) g_music_open = false;
 
     // 设置面板打开时，禁止导航/音乐层抢置顶，并始终保证设置层在最上面
     if (g_set_open && g_set_layer) {
@@ -1615,6 +1686,8 @@ void nav_panel_ble_snapshot(const char* turn, int dist, int speed, int alt, int 
 
 void nav_panel_ble_music(const char* title, const char* artist, const char* lyric,
                          bool playing, const uint16_t* cover565) {
+    bool same_title = (g_music_title[0] != '\0' && title && strncmp(g_music_title, title, sizeof(g_music_title) - 1) == 0);
+    bool keep_old_cover = (cover565 == nullptr && same_title && g_music_has_cover);
     strncpy(g_music_title, title ? title : "", sizeof(g_music_title) - 1);
     g_music_title[sizeof(g_music_title) - 1] = '\0';
     strncpy(g_music_artist, artist ? artist : "", sizeof(g_music_artist) - 1);
@@ -1622,8 +1695,12 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
     strncpy(g_music_lyric, lyric ? lyric : "", sizeof(g_music_lyric) - 1);
     g_music_lyric[sizeof(g_music_lyric) - 1] = '\0';
     g_music_playing = playing;
-    g_music_has_cover = cover565 != nullptr;
-    if (cover565) memcpy(g_music_cover565, cover565, sizeof(g_music_cover565));
+    if (cover565) {
+        memcpy(g_music_cover565, cover565, sizeof(g_music_cover565));
+        g_music_has_cover = true;
+    } else if (!keep_old_cover) {
+        g_music_has_cover = false;
+    }
     g_music_dirty = true;
     g_music_last_ms = now_ms();
     if (playing && g_music_title[0]) g_music_auto = true;
@@ -1634,9 +1711,14 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
 
 bool nav_music_toggle(void) {
     if (!g_ready || !g_music_layer) return false;
-    if (!g_portrait_on && !g_music_open) return false;
-    g_music_open = !g_music_open;
-    if (!g_music_open) g_music_auto = false;
+    g_music_manual = !g_music_manual;
+    if (g_music_manual) {
+        g_music_open = true;
+        g_music_dirty = true;
+    } else {
+        g_music_auto = false;
+        g_music_open = false;
+    }
     return true;
 }
 
@@ -1807,6 +1889,7 @@ static void make_step_btn(lv_obj_t* parent, int x, int y, int w, const char* txt
     make_label(b, txt, 0, 4, w, 26, 0xFFFFFF, &BUILTIN_TEXT_FONT);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, (void*)ud);
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    if (s_set_btn_cnt < 8) s_set_btns[s_set_btn_cnt++] = b;
 }
 
 static void build_settings_layer(int W, int H) {
@@ -1823,6 +1906,7 @@ static void build_settings_layer(int W, int H) {
     lv_obj_add_flag(g_set_layer, LV_OBJ_FLAG_CLICKABLE);
 
     // 标题栏
+    s_set_btn_cnt = 0;
     make_label(g_set_layer, "设置", 10, 6, 120, 28, 0xFFFFFF, &BUILTIN_TEXT_FONT);
     make_step_btn(g_set_layer, W - 74, 4, 66, "关闭", settings_close_cb, 0);
 
@@ -1863,7 +1947,7 @@ static void build_settings_layer(int W, int H) {
             make_step_btn(card, card_w - 56, card_h - 42, 44, "+", settings_bri_cb, 1);
         }
     }
-    make_label(g_set_layer, "长按 BOOT 键 1 秒可随时呼出或关闭", 8, H - 28, W - 16, 22,
+    make_label(g_set_layer, "长按 BOOT 呼出/关闭设置  双击切音乐  短按小智", 8, H - 28, W - 16, 22,
                0xFFFFFF, &BUILTIN_TEXT_FONT);
     lv_obj_add_flag(g_set_layer, LV_OBJ_FLAG_HIDDEN);
     g_set_built = true;
