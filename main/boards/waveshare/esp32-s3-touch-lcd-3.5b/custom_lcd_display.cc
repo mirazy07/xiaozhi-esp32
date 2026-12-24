@@ -75,9 +75,18 @@ void CustomLcdDisplay::lvgl_port_flush_callback(lv_display_t *drv, const lv_area
         int y_draw_end = 0;
         int trans_count = 0;
 
-        if (s_nav_portrait_mode) {
-            // LVGL 竖屏 320x480 顺时针旋转 90° 铺满物理 480x320 面板：
-            // 目标像素 (dx, dy) = 源 (px = dy, py = 479 - dx)
+        // 直接按 LVGL 实际分辨率判定竖屏导航，避免全局标志位不同步导致
+        // 320x480 画布被当作 480x320 横屏写出（文字转 90° + 右侧露出主页壁纸）。
+        const bool portrait_nav = (hor_res == 320 && ver_res == 480);
+        if (portrait_nav || s_nav_portrait_mode) {
+            static bool s_logged = false;
+            if (!s_logged) {
+                ESP_LOGI(TAG, "nav portrait flush active (%ldx%ld)",
+                         (long)hor_res, (long)ver_res);
+                s_logged = true;
+            }
+            // LVGL 竖屏 320x480 旋转 90° 铺满物理 480x320 面板：
+            // 目标像素 (dx, dy) = (479 - py, px)
             // 每批 10 行目标，共 480*10*2 字节 = DISPLAY_TRANS_SIZE，整屏无遗漏。
             const int PW = 480;
             const int PH = 320;

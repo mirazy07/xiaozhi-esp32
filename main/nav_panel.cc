@@ -832,6 +832,9 @@ static void enter_portrait() {
     custom_lcd_set_nav_portrait(true);
     lv_display_set_resolution(disp, NAV_W, NAV_H);
     lv_obj_t* scr = lv_screen_active();
+    // 主页容器（带 480x320 壁纸）必须隐藏，否则切竖屏后壁纸会透出到右侧
+    lv_obj_t* home = lv_obj_get_child(scr, 0);
+    if (home && home != g_layer) lv_obj_add_flag(home, LV_OBJ_FLAG_HIDDEN);
     if (lv_obj_get_parent(g_layer) != scr) lv_obj_set_parent(g_layer, scr);
     lv_obj_set_pos(g_layer, 0, 0);
     lv_obj_set_size(g_layer, NAV_W, NAV_H);
@@ -851,6 +854,8 @@ static void leave_portrait() {
     custom_lcd_set_nav_portrait(false);
     lv_display_set_resolution(disp, HOME_W, HOME_H);
     lv_obj_t* scr = lv_screen_active();
+    lv_obj_t* home = lv_obj_get_child(scr, 0);
+    if (home && home != g_layer) lv_obj_remove_flag(home, LV_OBJ_FLAG_HIDDEN);
     apply_home_wallpaper(scr);
     lv_obj_invalidate(scr);
     g_portrait_on = false;
