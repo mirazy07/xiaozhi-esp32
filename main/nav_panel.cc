@@ -2665,7 +2665,7 @@ static void process_request(int fd, const char* req, int req_len) {
 
     if (strncmp(req, "GET /home", 9) == 0) {
         g_req_lch_cmd.store(1);
-        char r[160];
+        char r[384];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true}", CORS_HDR);
         send_all_blocking(fd, r, n);
         return;
@@ -2673,7 +2673,7 @@ static void process_request(int fd, const char* req, int req_len) {
     if (strncmp(req, "GET /applaunch", 14) == 0) {
         int app_id = query_int(req, "id", 0);
         g_req_lch_app.store(app_id);
-        char r[160];
+        char r[384];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"id\":%d}", CORS_HDR, app_id);
         send_all_blocking(fd, r, n);
         return;

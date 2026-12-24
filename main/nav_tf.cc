@@ -41,11 +41,9 @@
 
 #include "display/lvgl_display/jpg/jpeg_to_image.h"
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wframe-larger-than"
+#pragma GCC diagnostic ignored "-Wframe-larger-than=1536"
 #define MINIMP3_IMPLEMENTATION
 #include "minimp3.h"
-#pragma GCC diagnostic pop
 
 LV_FONT_DECLARE(font_noto_sans_basic_16_4);
 
@@ -829,13 +827,10 @@ const char* nav_tf_lyric(void) {
     if (!g_sd_ok.load()) return "请插入 FAT32 格式 TF 卡（/music 放 MP3/WAV）";
     if (g_n_songs == 0) return "TF 卡未找到歌曲：请放入 /music/*.mp3 或在网页上传";
     if (!tf_playing.load()) return tf_playing.load() ? "正在播放" : "已暂停 · 点圆钮继续播放";
-    tf_fmt_time(tf_pos_ms.load(), s_l, sizeof(s_l));
-    char t2[16];
+    char t1[16], t2[16];
+    tf_fmt_time(tf_pos_ms.load(), t1, sizeof(t1));
     tf_fmt_time(tf_dur_ms.load(), t2, sizeof(t2));
-    char out[128];
-    snprintf(out, sizeof(out), "正在播放  %s / %s", s_l, t2);
-    strncpy(s_l, out, sizeof(s_l) - 1);
-    s_l[sizeof(s_l) - 1] = '\0';
+    snprintf(s_l, sizeof(s_l), "正在播放  %s / %s", t1, t2);
     return s_l;
 }
 
