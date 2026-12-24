@@ -1,0 +1,1975 @@
+#include "nav_tf.h"
+#include "nav_panel.h"
+
+#include <lvgl.h>
+#include <esp_log.h>
+#include <esp_err.h>
+#include <esp_heap_caps.h>
+#include <esp_timer.h>
+
+#include <dirent.h>
+#include <sys/stat.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <stdlib.h>
+#include <ctype.h>
+#include <math.h>
+
+#include <atomic>
+#include <string>
+#include <vector>
+#include <utility>
+#include <algorithm>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+
+#include "driver/gpio.h"
+#include "sdmmc_cmd.h"
+#include "driver/sdmmc_host.h"
+#include "esp_vfs_fat.h"
+#include "esp_lvgl_port.h"
+#include "lwip/sockets.h"
+
+#include "board.h"
+#include "audio_codec.h"
+#include "application.h"
+#include "device_state.h"
+#include "mcp_server.h"
+
+#include "display/lvgl_display/jpg/jpeg_to_image.h"
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wframe-larger-than"
+#define MINIMP3_IMPLEMENTATION
+#include "minimp3.h"
+#pragma GCC diagnostic pop
+
+LV_FONT_DECLARE(font_noto_sans_basic_16_4);
+
+#define TAG_TF "nav_tf"
+#define TF_MOUNT_POINT "/sdcard"
+#define TF_OUT_HZ 24000
+#define TF_MAX_SONGS 64
+#define TF_MAX_PICS 64
+
+#define TF_C_BG    0x000000
+#define TF_C_CARD  0x12151C
+#define TF_C_PANEL 0x1C2029
+#define TF_C_GRAF  0x262C38
+#define TF_C_ICE   0xFF5500
+#define TF_C_WHITE 0xFFFFFF
+#define TF_C_QUIET 0x707888
+#define TF_C_GREEN 0x00E676
+
+struct TfTrack {
+    char path[192];
+    char name[96];
+    uint32_t size;
+};
+
+struct TfPic {
+    char path[192];
+    char name[96];
+};
+
+static SemaphoreHandle_t g_sd_mux = nullptr;
+static sdmmc_card_t* g_sd_card = nullptr;
+static std::atomic<bool> g_sd_ok{false};
+static uint32_t g_sd_free_mb = 0;
+static uint32_t g_sd_total_mb = 0;
+
+static TfTrack g_songs[TF_MAX_SONGS];
+static int g_n_songs = 0;
+static TfPic g_pics[TF_MAX_PICS];
+static int g_n_pics = 0;
+
+// 播放控制原子状态
+static std::atomic<bool> tf_session{false};     // 本地 TF 播放器是否处于会话（播放或暂停）
+static std::atomic<bool> tf_playing{false};     // 是否发声（暂停=false）
+static std::atomic<bool> tf_ui_dismiss{false};  // 用户手动收起音乐页（后台继续播放）
+static std::atomic<int> tf_cur_idx{0};
+static std::atomic<int> tf_cmd{0};              // 0无 2上一首 3下一首 4停止
+static std::atomic<uint32_t> tf_change_seq{0};  // 曲目切换/重播序号，解码循环据此中断当前文件
+static std::atomic<uint32_t> tf_pos_ms{0};
+static std::atomic<uint32_t> tf_dur_ms{0};
+static std::atomic<uint32_t> tf_voice_wait_until{0}; // 语音指令后延迟出声（等小智 TTS 说完）
+static std::string tf_last_err = "";
+
+static uint32_t tf_now_ms(void) {
+    return (uint32_t)(esp_timer_get_time() / 1000ULL);
+}
+
+static bool ends_with_ci(const char* s, const char* ext) {
+    size_t ls = strlen(s), le = strlen(ext);
+    if (ls < le) return false;
+    return strcasecmp(s + ls - le, ext) == 0;
+}
+
+static uint16_t pack565(int r, int g, int b) {
+    return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+static uint16_t hex565(uint32_t hex) {
+    return pack565((int)((hex >> 16) & 0xFF), (int)((hex >> 8) & 0xFF), (int)(hex & 0xFF));
+}
+
+static std::string base_stem(const char* path) {
+    const char* slash = strrchr(path, '/');
+    const char* base = slash ? slash + 1 : path;
+    std::string s(base);
+    size_t dot = s.rfind('.');
+    if (dot != std::string::npos && dot > 0) s = s.substr(0, dot);
+    return s;
+}
+
+static std::string base_fname(const char* path) {
+    const char* slash = strrchr(path, '/');
+    return std::string(slash ? slash + 1 : path);
+}
+
+// 显示名映射 /sdcard/.nav_names.txt（文件名<TAB>UTF-8显示名 每行一条），兼容中文长文件名
+static void apply_sidecar_names(void) {
+    FILE* f = fopen("/sdcard/.nav_names.txt", "rb");
+    if (!f) return;
+    std::vector<std::pair<std::string, std::string>> kv;
+    char line[320];
+    while (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        char* tab = strchr(line, '\t');
+        if (!tab) continue;
+        *tab = '\0';
+        kv.push_back({std::string(line), std::string(tab + 1)});
+    }
+    fclose(f);
+    for (int i = 0; i < g_n_songs; i++) {
+        std::string fn = base_fname(g_songs[i].path);
+        for (auto& p : kv) {
+            if (p.first == fn && !p.second.empty()) {
+                strncpy(g_songs[i].name, p.second.c_str(), sizeof(g_songs[i].name) - 1);
+                g_songs[i].name[sizeof(g_songs[i].name) - 1] = '\0';
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < g_n_pics; i++) {
+        std::string fn = base_fname(g_pics[i].path);
+        for (auto& p : kv) {
+            if (p.first == fn && !p.second.empty()) {
+                strncpy(g_pics[i].name, p.second.c_str(), sizeof(g_pics[i].name) - 1);
+                g_pics[i].name[sizeof(g_pics[i].name) - 1] = '\0';
+                break;
+            }
+        }
+    }
+}
+
+static void save_sidecar_name(const std::string& fname, const std::string& disp) {
+    std::string content;
+    FILE* f = fopen("/sdcard/.nav_names.txt", "rb");
+    if (f) {
+        char buf[1024];
+        size_t r;
+        while ((r = fread(buf, 1, sizeof(buf), f)) > 0) content.append(buf, r);
+        fclose(f);
+    }
+    std::string out;
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t nl = content.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? content.size() : nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line.empty()) continue;
+        size_t tab = line.find('\t');
+        if (tab != std::string::npos && line.substr(0, tab) == fname) continue;
+        out += line + "\n";
+    }
+    std::string clean = disp;
+    for (auto& ch : clean) { if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' '; }
+    if (clean.size() > 90) clean = clean.substr(0, 90);
+    out += fname + "\t" + clean + "\n";
+    FILE* wf = fopen("/sdcard/.nav_names.txt", "wb");
+    if (wf) {
+        fwrite(out.data(), 1, out.size(), wf);
+        fclose(wf);
+    }
+}
+
+static void scan_media_locked(void) {
+    g_n_songs = 0;
+    g_n_pics = 0;
+    if (!g_sd_ok.load()) return;
+
+    const char* mdirs[] = {"/sdcard/music", "/sdcard/Music", "/sdcard"};
+    std::vector<TfTrack> svec;
+    for (int d = 0; d < 3 && (int)svec.size() < TF_MAX_SONGS * 2; d++) {
+        DIR* dp = opendir(mdirs[d]);
+        if (!dp) continue;
+        struct dirent* de;
+        while ((de = readdir(dp)) != nullptr && (int)svec.size() < TF_MAX_SONGS * 2) {
+            if (de->d_name[0] == '.') continue;
+            bool is_mp3 = ends_with_ci(de->d_name, ".mp3");
+            bool is_wav = ends_with_ci(de->d_name, ".wav");
+            if (!is_mp3 && !is_wav) continue;
+            std::string full = std::string(mdirs[d]) + "/" + de->d_name;
+            struct stat st;
+            if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            bool dup = false;
+            for (auto& ex : svec) { if (strcmp(ex.path, full.c_str()) == 0) { dup = true; break; } }
+            if (dup) continue;
+            TfTrack t;
+            memset(&t, 0, sizeof(t));
+            strncpy(t.path, full.c_str(), sizeof(t.path) - 1);
+            std::string nm = base_stem(full.c_str());
+            strncpy(t.name, nm.c_str(), sizeof(t.name) - 1);
+            t.size = (uint32_t)st.st_size;
+            svec.push_back(t);
+        }
+        closedir(dp);
+    }
+    std::sort(svec.begin(), svec.end(), [](const TfTrack& a, const TfTrack& b) {
+        return strcmp(a.path, b.path) < 0;
+    });
+    if ((int)svec.size() > TF_MAX_SONGS) svec.resize(TF_MAX_SONGS);
+    for (auto& t : svec) g_songs[g_n_songs++] = t;
+
+    const char* pdirs[] = {"/sdcard/pics", "/sdcard/PICS", "/sdcard/pic", "/sdcard/photos", "/sdcard"};
+    std::vector<TfPic> pvec;
+    for (int d = 0; d < 5 && (int)pvec.size() < TF_MAX_PICS * 2; d++) {
+        DIR* dp = opendir(pdirs[d]);
+        if (!dp) continue;
+        struct dirent* de;
+        while ((de = readdir(dp)) != nullptr && (int)pvec.size() < TF_MAX_PICS * 2) {
+            if (de->d_name[0] == '.') continue;
+            if (!ends_with_ci(de->d_name, ".bmp") && !ends_with_ci(de->d_name, ".jpg") && !ends_with_ci(de->d_name, ".jpeg")) continue;
+            std::string full = std::string(pdirs[d]) + "/" + de->d_name;
+            struct stat st;
+            if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            bool dup = false;
+            for (auto& ex : pvec) { if (strcmp(ex.path, full.c_str()) == 0) { dup = true; break; } }
+            if (dup) continue;
+            TfPic p;
+            memset(&p, 0, sizeof(p));
+            strncpy(p.path, full.c_str(), sizeof(p.path) - 1);
+            std::string nm = base_stem(full.c_str());
+            strncpy(p.name, nm.c_str(), sizeof(p.name) - 1);
+            pvec.push_back(p);
+        }
+        closedir(dp);
+    }
+    std::sort(pvec.begin(), pvec.end(), [](const TfPic& a, const TfPic& b) {
+        return strcmp(a.path, b.path) < 0;
+    });
+    if ((int)pvec.size() > TF_MAX_PICS) pvec.resize(TF_MAX_PICS);
+    for (auto& p : pvec) g_pics[g_n_pics++] = p;
+
+    uint64_t tot = 0, fre = 0;
+    if (esp_vfs_fat_info(TF_MOUNT_POINT, &tot, &fre) == ESP_OK && tot > 0) {
+        g_sd_total_mb = (uint32_t)(tot / (1024ULL * 1024ULL));
+        g_sd_free_mb = (uint32_t)(fre / (1024ULL * 1024ULL));
+    }
+    apply_sidecar_names();
+    ESP_LOGI(TAG_TF, "SD scan: songs=%d pics=%d total=%luMB free=%luMB",
+             g_n_songs, g_n_pics, (unsigned long)g_sd_total_mb, (unsigned long)g_sd_free_mb);
+}
+
+static void do_scan_media(void) {
+    if (!g_sd_mux) return;
+    if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(2000)) != pdTRUE) return;
+    scan_media_locked();
+    xSemaphoreGive(g_sd_mux);
+}
+
+static bool try_mount_sd(void) {
+    if (g_sd_card) {
+        esp_vfs_fat_sdcard_unmount(TF_MOUNT_POINT, g_sd_card);
+        g_sd_card = nullptr;
+    }
+    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    host.max_freq_khz = SDMMC_FREQ_DEFAULT;
+    sdmmc_slot_config_t slot_config = {};
+    slot_config.cd = SDMMC_SLOT_NO_CD;
+    slot_config.wp = SDMMC_SLOT_NO_WP;
+    slot_config.width = 1;
+    slot_config.clk = GPIO_NUM_11;
+    slot_config.cmd = GPIO_NUM_10;
+    slot_config.d0 = GPIO_NUM_9;
+    slot_config.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
+
+    esp_vfs_fat_mount_config_t mount_config = {};
+    mount_config.format_if_mount_failed = false;
+    mount_config.max_files = 10;
+    mount_config.allocation_unit_size = 16 * 1024;
+
+    esp_err_t ret = esp_vfs_fat_sdmmc_mount(TF_MOUNT_POINT, &host, &slot_config, &mount_config, &g_sd_card);
+    if (ret != ESP_OK) {
+        g_sd_card = nullptr;
+        g_sd_ok.store(false);
+        ESP_LOGW(TAG_TF, "SD mount failed (%s), retry in 5s (need FAT32 card)", esp_err_to_name(ret));
+        return false;
+    }
+    g_sd_ok.store(true);
+    ESP_LOGI(TAG_TF, "SD card mounted at /sdcard: %s", g_sd_card->cid.name);
+    do_scan_media();
+    return true;
+}
+
+static void sd_mount_task(void* /*arg*/) {
+    while (true) {
+        if (!g_sd_ok.load()) try_mount_sd();
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 本地音频解码与重采样（MP3/WAV → 24kHz 单声道 int16 → ES8311 OutputData）
+// ---------------------------------------------------------------------------
+struct Mp3Job {
+    mp3dec_t dec;
+    int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+    int16_t mono[1200];
+    int16_t out_buf[4800];
+    mp3dec_frame_info_t info;
+    uint8_t* inbuf;
+    std::vector<int16_t> out_vec;
+};
+
+static Mp3Job* s_job = nullptr;
+
+// 相位无漂移线性重采样：mono_ext[0] 为上一帧最后一个样本，mono_ext[1..n] 为本帧样本
+static void resample_accum(const int16_t* mono, int n, int src_hz, float* phase_io,
+                          Mp3Job* job, AudioCodec* codec, uint32_t* emitted_ms, int& out_len) {
+    if (n <= 0 || src_hz <= 0) return;
+    if (n > 1152) n = 1152;
+    static int16_t ext[1200]; // 静态非栈（1200*2=2400B 不占用任务栈）
+    ext[0] = (n > 0) ? mono[0] : 0;
+    if (out_len == 0) {
+        // 首帧或刚 flush 过也要保持首尾相接：ext[0] 在下方用上一块保存的 last_s 覆盖
+    }
+    static int16_t s_last_s = 0;
+    ext[0] = s_last_s;
+    for (int i = 0; i < n; i++) ext[i + 1] = mono[i];
+    s_last_s = mono[n - 1];
+
+    float step = (float)src_hz / (float)TF_OUT_HZ;
+    float ph = *phase_io;
+    while (ph < (float)n) {
+        int idx = (int)ph;
+        float frac = ph - (float)idx;
+        int16_t a = ext[idx], b = ext[idx + 1];
+        job->out_buf[out_len++] = (int16_t)((float)a + ((float)b - (float)a) * frac);
+        ph += step;
+        if (out_len >= 2400) {
+            job->out_vec.assign(job->out_buf, job->out_buf + out_len);
+            if (codec) {
+                codec->EnableOutput(true);
+                codec->OutputData(job->out_vec);
+                *emitted_ms += (uint32_t)((uint64_t)out_len * 1000ULL / TF_OUT_HZ);
+            }
+            out_len = 0;
+        }
+    }
+    *phase_io = ph - (float)n;
+}
+
+// 在扬声器发声前判断是否允许输出：小智对话/播报/连接期间自动避让，避免 I2S 混音与互踩
+static bool audio_bus_free_for_music(void) {
+    DeviceState ds = Application::GetInstance().GetDeviceState();
+    static uint32_t s_last_busy_ms = 0;
+    uint32_t now = tf_now_ms();
+    bool idle = (ds == kDeviceStateIdle || ds == kDeviceStateUnknown || ds == kDeviceStateStarting);
+    if (!idle) {
+        s_last_busy_ms = now;
+        return false;
+    }
+    if (now - s_last_busy_ms < 650) return false;
+    if (tf_voice_wait_until.load() > now) return false;
+    return true;
+}
+
+static uint32_t wav_parse_header(FILE* fp, int* hz_out, int* ch_out, long* data_pos_out, long* data_end_out, long fsize) {
+    uint8_t hdr[12];
+    if (fread(hdr, 1, 12, fp) != 12) return 0;
+    if (memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) return 0;
+    uint16_t fmt_audio = 1, ch = 1, bits = 16;
+    uint32_t hz = 24000, byte_rate = 0;
+    long data_pos = -1;
+    uint32_t data_size = 0;
+    while (true) {
+        uint8_t chdr[8];
+        if (fread(chdr, 1, 8, fp) != 8) break;
+        uint32_t csz = (uint32_t)chdr[4] | ((uint32_t)chdr[5] << 8) | ((uint32_t)chdr[6] << 16) | ((uint32_t)chdr[7] << 24);
+        if (memcmp(chdr, "fmt ", 4) == 0) {
+            uint8_t fmt[40];
+            uint32_t rd = csz > sizeof(fmt) ? sizeof(fmt) : csz;
+            if (fread(fmt, 1, rd, fp) != rd) return 0;
+            fmt_audio = (uint16_t)(fmt[0] | (fmt[1] << 8));
+            ch = (uint16_t)(fmt[2] | (fmt[3] << 8));
+            hz = (uint32_t)fmt[4] | ((uint32_t)fmt[5] << 8) | ((uint32_t)fmt[6] << 16) | ((uint32_t)fmt[7] << 24);
+            byte_rate = (uint32_t)fmt[8] | ((uint32_t)fmt[9] << 8) | ((uint32_t)fmt[10] << 16) | ((uint32_t)fmt[11] << 24);
+            bits = (uint16_t)(fmt[14] | (fmt[15] << 8));
+            if (csz > rd) fseek(fp, (long)(csz - rd), SEEK_CUR);
+            if (csz & 1) fseek(fp, 1, SEEK_CUR);
+        } else if (memcmp(chdr, "data", 4) == 0) {
+            data_pos = ftell(fp);
+            data_size = csz;
+            break;
+        } else {
+            fseek(fp, (long)(csz + (csz & 1)), SEEK_CUR);
+        }
+    }
+    if (data_pos < 0 || fmt_audio != 1 || bits != 16 || ch < 1 || ch > 2 || hz < 8000 || hz > 96000) return 0;
+    if (byte_rate == 0) byte_rate = hz * ch * 2;
+    *hz_out = (int)hz;
+    *ch_out = (int)ch;
+    *data_pos_out = data_pos;
+    long dend = data_pos + (long)data_size;
+    if (dend > fsize) dend = fsize;
+    *data_end_out = dend;
+    fseek(fp, data_pos, SEEK_SET);
+    return (uint32_t)(((uint64_t)(dend - data_pos) * 1000ULL) / (uint64_t)byte_rate);
+}
+
+static void flush_tail(Mp3Job* job, AudioCodec* codec, uint32_t* emitted_ms, int& out_len) {
+    if (out_len <= 0) return;
+    job->out_vec.assign(job->out_buf, job->out_buf + out_len);
+    if (codec && audio_bus_free_for_music()) {
+        codec->EnableOutput(true);
+        codec->OutputData(job->out_vec);
+        *emitted_ms += (uint32_t)((uint64_t)out_len * 1000ULL / TF_OUT_HZ);
+    }
+    out_len = 0;
+}
+
+// 播放单个文件；返回 1=自然播完自动下一首，2=切歌/重播打断（外层用新 tf_cur_idx），0=停止或会话结束
+static int play_one_file(int idx, const char* path, uint32_t seq0) {
+    AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+    if (!codec || !s_job) return 0;
+    Mp3Job* job = s_job;
+
+    FILE* fp = nullptr;
+    if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(1500)) == pdTRUE) {
+        fp = fopen(path, "rb");
+        xSemaphoreGive(g_sd_mux);
+    }
+    if (!fp) {
+        tf_last_err = "歌曲打开失败";
+        vTaskDelay(pdMS_TO_TICKS(350));
+        return 1;
+    }
+    fseek(fp, 0, SEEK_END);
+    long fsize = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsize <= 64) {
+        fclose(fp);
+        return 1;
+    }
+
+    bool is_wav = ends_with_ci(path, ".wav");
+    int wav_hz = 24000, wav_ch = 1;
+    long wav_data_pos = 0, wav_data_end = fsize;
+    uint32_t dur_ms = (uint32_t)(((uint64_t)fsize * 8ULL * 1000ULL) / (128ULL * 1000ULL));
+    if (is_wav) {
+        dur_ms = wav_parse_header(fp, &wav_hz, &wav_ch, &wav_data_pos, &wav_data_end, fsize);
+        if (dur_ms == 0 || wav_data_pos <= 0) {
+            fclose(fp);
+            return 1;
+        }
+    }
+    tf_dur_ms.store(dur_ms);
+    tf_pos_ms.store(0);
+    memset(&job->dec, 0, sizeof(job->dec));
+    mp3dec_init(&job->dec);
+    int in_off = 0, in_avail = 0;
+    bool file_eof = false;
+    float phase = 0.0f;
+    uint32_t emitted_ms = 0;
+    int out_len = 0;
+    bool paused_prev = false;
+    int result = 2;
+
+    while (true) {
+        if (!tf_session.load()) { result = 0; break; }
+        int cmd_now = tf_cmd.load();
+        if (cmd_now == 4) { tf_cmd.store(0); result = 0; break; }
+        if (cmd_now == 2 || cmd_now == 3) {
+            int n_s = g_n_songs > 0 ? g_n_songs : 1;
+            int cur = idx;
+            if (cmd_now == 2) { cur = idx - 1; if (cur < 0) cur = n_s - 1; }
+            else { cur = idx + 1; if (cur >= n_s) cur = 0; }
+            tf_cur_idx.store(cur);
+            tf_cmd.store(0);
+            result = 2;
+            break;
+        }
+        if (tf_change_seq.load() != seq0) { result = 2; break; }
+
+        if (!tf_playing.load()) {
+            if (!paused_prev) { codec->EnableOutput(false); paused_prev = true; }
+            vTaskDelay(pdMS_TO_TICKS(80));
+            continue;
+        }
+        paused_prev = false;
+
+        if (!audio_bus_free_for_music()) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        if (!file_eof && in_avail < 8192) {
+            if (in_avail > 0) memmove(job->inbuf, job->inbuf + in_off, in_avail);
+            in_off = 0;
+            long cur_pos = ftell(fp);
+            long limit = is_wav ? wav_data_end : fsize;
+            long can_read = limit - cur_pos;
+            if (can_read <= 0) {
+                file_eof = true;
+            } else {
+                int to_read = (int)(can_read > 16384 ? 16384 : can_read);
+                size_t got = 0;
+                if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(2000)) == pdTRUE) {
+                    got = fread(job->inbuf + in_avail, 1, to_read, fp);
+                    xSemaphoreGive(g_sd_mux);
+                }
+                if (got == 0) file_eof = true;
+                else in_avail += (int)got;
+            }
+        }
+
+        if (is_wav) {
+            if (in_avail < wav_ch * 2 * 8 && file_eof) { result = 1; break; }
+            int frames_avail = in_avail / (wav_ch * 2);
+            if (frames_avail <= 0) { result = 1; break; }
+            int take = frames_avail > 512 ? 512 : frames_avail;
+            const int16_t* s = (const int16_t*)(job->inbuf + in_off);
+            for (int i = 0; i < take; i++) {
+                int32_t m = (wav_ch == 2) ? ((int32_t)s[2 * i] + (int32_t)s[2 * i + 1]) / 2 : (int32_t)s[i];
+                job->mono[i] = (int16_t)m;
+            }
+            in_off += take * wav_ch * 2;
+            in_avail -= take * wav_ch * 2;
+            resample_accum(job->mono, take, wav_hz, &phase, job, codec, &emitted_ms, out_len);
+            long consumed_bytes = ftell(fp) - (long)in_avail - wav_data_pos;
+            long total_bytes = wav_data_end - wav_data_pos;
+            uint32_t pms = total_bytes > 0 ? (uint32_t)((uint64_t)consumed_bytes * (uint64_t)dur_ms / (uint64_t)total_bytes) : emitted_ms;
+            tf_pos_ms.store(pms < dur_ms ? pms : dur_ms);
+            if (file_eof && in_avail < wav_ch * 2) { result = 1; break; }
+        } else {
+            if (in_avail <= 0 && file_eof) { result = 1; break; }
+            int samples = mp3dec_decode_frame(&job->dec, job->inbuf + in_off, in_avail, job->pcm, &job->info);
+            if (job->info.frame_bytes > 0 && job->info.frame_bytes <= in_avail) {
+                in_off += job->info.frame_bytes;
+                in_avail -= job->info.frame_bytes;
+            } else if (file_eof || in_avail < 4) {
+                result = 1; break;
+            } else {
+                in_off += 1;
+                in_avail -= 1;
+                continue;
+            }
+            if (samples > 0 && job->info.hz > 0) {
+                int ch = job->info.channels >= 2 ? 2 : 1;
+                if (job->info.bitrate_kbps > 32 && job->info.bitrate_kbps <= 512) {
+                    uint32_t est = (uint32_t)(((uint64_t)fsize * 8ULL) / (uint64_t)job->info.bitrate_kbps);
+                    if (est > 5000 && est < 4 * 3600000U) { dur_ms = est; tf_dur_ms.store(est); }
+                }
+                for (int i = 0; i < samples && i < 1152; i++) {
+                    int32_t m = (ch == 2) ? ((int32_t)job->pcm[2 * i] + (int32_t)job->pcm[2 * i + 1]) / 2 : (int32_t)job->pcm[i];
+                    job->mono[i] = (int16_t)m;
+                }
+                resample_accum(job->mono, samples, job->info.hz, &phase, job, codec, &emitted_ms, out_len);
+                tf_pos_ms.store(emitted_ms < dur_ms ? emitted_ms : dur_ms);
+            }
+            if (file_eof && samples <= 0 && in_avail < 2048) { result = 1; break; }
+        }
+    }
+
+    flush_tail(job, codec, &emitted_ms, out_len);
+    fclose(fp);
+    if (result == 1) {
+        // 让最后不足 100ms 的尾音播完再切下一首
+        vTaskDelay(pdMS_TO_TICKS(90));
+        tf_pos_ms.store(dur_ms);
+    }
+    return result;
+}
+
+static int read_n_songs_snapshot(char* out_path, size_t path_sz) {
+    int n = 0;
+    if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(500)) == pdTRUE) {
+        n = g_n_songs;
+        int idx = tf_cur_idx.load();
+        if (idx >= 0 && idx < n && out_path) {
+            strncpy(out_path, g_songs[idx].path, path_sz - 1);
+            out_path[path_sz - 1] = '\0';
+        }
+        xSemaphoreGive(g_sd_mux);
+    }
+    return n;
+}
+
+static void music_play_task(void* /*arg*/) {
+    while (true) {
+        if (!tf_session.load()) {
+            int c = tf_cmd.load();
+            if (c == 2 || c == 3) {
+                if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(200)) == pdTRUE) {
+                    int n = g_n_songs;
+                    if (n > 0) {
+                        int idx = tf_cur_idx.load();
+                        idx = (c == 2) ? (idx - 1 < 0 ? n - 1 : idx - 1) : (idx + 1 >= n ? 0 : idx + 1);
+                        tf_cur_idx.store(idx);
+                    }
+                    xSemaphoreGive(g_sd_mux);
+                }
+                tf_cmd.store(0);
+            } else if (c == 4) {
+                tf_cmd.store(0);
+            }
+            vTaskDelay(pdMS_TO_TICKS(80));
+            continue;
+        }
+
+        char cur_path[192] = {0};
+        int n_songs = 0;
+        if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(1000)) == pdTRUE) {
+            n_songs = g_n_songs;
+            int idx = tf_cur_idx.load();
+            if (idx < 0 || idx >= n_songs) idx = 0;
+            if (n_songs > 0) {
+                tf_cur_idx.store(idx);
+                strncpy(cur_path, g_songs[idx].path, sizeof(cur_path) - 1);
+            }
+            xSemaphoreGive(g_sd_mux);
+        }
+        if (n_songs == 0 || cur_path[0] == '\0') {
+            tf_playing.store(false);
+            tf_session.store(false);
+            tf_last_err = "TF卡音乐目录为空";
+            vTaskDelay(pdMS_TO_TICKS(400));
+            continue;
+        }
+
+        int cur_idx_val = tf_cur_idx.load();
+        uint32_t seq0 = tf_change_seq.load();
+        int r = play_one_file(cur_idx_val, cur_path, seq0);
+        if (r == 1 && tf_session.load()) {
+            int next_idx = cur_idx_val + 1;
+            if (next_idx >= n_songs) next_idx = 0;
+            tf_cur_idx.store(next_idx);
+        } else if (r == 0 && !tf_session.load()) {
+            // 外部已停止会话
+        }
+        vTaskDelay(pdMS_TO_TICKS(60));
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// 音乐公开接口（nav_panel.cc 挂钩）
+// ---------------------------------------------------------------------------
+static bool utf8_contains_ci(const std::string& hay, const std::string& needle) {
+    if (needle.empty()) return false;
+    auto lower_ascii = [](std::string s) {
+        for (auto& c : s) c = (char)tolower((unsigned char)c);
+        return s;
+    };
+    return lower_ascii(hay).find(lower_ascii(needle)) != std::string::npos;
+}
+
+static bool tf_find_track_by_keyword(const std::string& kw, int* out_idx) {
+    if (kw.empty() || g_n_songs <= 0) return false;
+    for (int i = 0; i < g_n_songs; i++) {
+        if (utf8_contains_ci(g_songs[i].name, kw) || utf8_contains_ci(g_songs[i].path, kw)) {
+            *out_idx = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool tf_start_track(int target_idx, bool set_target, bool restart_current) {
+    int n_s = 0;
+    if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(800)) == pdTRUE) {
+        n_s = g_n_songs;
+        xSemaphoreGive(g_sd_mux);
+    }
+    if (!g_sd_ok.load() || n_s <= 0) return false;
+    int cur = tf_cur_idx.load();
+    if (set_target && target_idx >= 0) cur = target_idx % n_s;
+    if (cur >= n_s) cur = 0;
+    bool track_changed = (cur != tf_cur_idx.load());
+    tf_cur_idx.store(cur);
+    tf_session.store(true);
+    tf_ui_dismiss.store(false);
+    tf_playing.store(true);
+    tf_cmd.store(0);
+    if (set_target || track_changed || restart_current) tf_change_seq.fetch_add(1);
+    nav_music_open_manual_bridge();
+    return true;
+}
+
+bool nav_tf_is_source(void) {
+    return tf_session.load();
+}
+
+bool nav_tf_is_playing(void) {
+    return tf_session.load() && tf_playing.load();
+}
+
+bool nav_tf_wants_open(void) {
+    return tf_session.load() && !tf_ui_dismiss.load();
+}
+
+void nav_tf_dismiss_ui(void) {
+    tf_ui_dismiss.store(true);
+}
+
+void nav_tf_on_manual_open(void) {
+    tf_ui_dismiss.store(false);
+}
+
+static uint32_t s_last_nav_cmd_ms = 0;
+
+bool nav_tf_music_cmd(int cmd) {
+    if (cmd == 1 || cmd == 3) {
+        uint32_t now = tf_now_ms();
+        if (now - s_last_nav_cmd_ms < 220) return tf_session.load();
+        s_last_nav_cmd_ms = now;
+    }
+    if (!tf_session.load()) return false;
+    if (cmd == 2) {
+        tf_playing.store(!tf_playing.load());
+        return true;
+    }
+    if (cmd == 1 || cmd == 3) {
+        tf_playing.store(true);
+        tf_cmd.store(cmd);
+        return true;
+    }
+    return false;
+}
+
+bool nav_tf_has_songs(void) {
+    if (!g_sd_ok.load()) return false;
+    int n = g_n_songs;
+    if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+        n = g_n_songs;
+        xSemaphoreGive(g_sd_mux);
+    }
+    return n > 0;
+}
+
+void nav_tf_start_from_ui(int cmd) {
+    if (!nav_tf_has_songs()) return;
+    int target = tf_cur_idx.load();
+    if (cmd == 1) target -= 1;
+    else if (cmd == 3) target += 1;
+    tf_start_track(target, true, cmd != 2 || !tf_session.load());
+    tf_playing.store(true);
+    nav_music_open_manual_bridge();
+}
+
+void nav_tf_yield_to_phone(void) {
+    tf_session.store(false);
+    tf_playing.store(false);
+    tf_change_seq.fetch_add(1);
+}
+
+void nav_tf_toggle_source(void) {
+    if (tf_session.load()) {
+        // 当前本地 TF → 切到手机音乐
+        tf_session.store(false);
+        tf_playing.store(false);
+        tf_change_seq.fetch_add(1);
+        nav_music_open_manual_bridge();
+        if (nav_music_phone_connected_bridge()) nav_music_send_phone_cmd_bridge(2);
+    } else {
+        // 当前手机源 → 切到本地 TF 播放
+        tf_start_track(tf_cur_idx.load(), false, false);
+    }
+}
+
+static void tf_fmt_time(uint32_t ms, char* out, size_t sz) {
+    uint32_t s = ms / 1000;
+    snprintf(out, sz, "%02lu:%02lu", (unsigned long)(s / 60), (unsigned long)(s % 60));
+}
+
+const char* nav_tf_title(void) {
+    static char s_t[96];
+    s_t[0] = '\0';
+    if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(20)) == pdTRUE) {
+        int idx = tf_cur_idx.load();
+        if (idx >= 0 && idx < g_n_songs) {
+            strncpy(s_t, g_songs[idx].name, sizeof(s_t) - 1);
+            s_t[sizeof(s_t) - 1] = '\0';
+        }
+        xSemaphoreGive(g_sd_mux);
+    }
+    if (!s_t[0]) {
+        if (!g_sd_ok.load()) return "未插入 TF 卡";
+        return g_n_songs > 0 ? "TF 音乐" : "TF 卡暂无音乐";
+    }
+    return s_t;
+}
+
+const char* nav_tf_subtitle(void) {
+    static char s_sub[96];
+    int idx = tf_cur_idx.load();
+    snprintf(s_sub, sizeof(s_sub), "TF 本地音乐 · %d/%d", idx + 1, g_n_songs > 0 ? g_n_songs : 0);
+    return s_sub;
+}
+
+const char* nav_tf_lyric(void) {
+    static char s_l[128];
+    if (!g_sd_ok.load()) return "请插入 FAT32 格式 TF 卡（/music 放 MP3/WAV）";
+    if (g_n_songs == 0) return "TF 卡未找到歌曲：请放入 /music/*.mp3 或在网页上传";
+    if (!tf_playing.load()) return tf_playing.load() ? "正在播放" : "已暂停 · 点圆钮继续播放";
+    tf_fmt_time(tf_pos_ms.load(), s_l, sizeof(s_l));
+    char t2[16];
+    tf_fmt_time(tf_dur_ms.load(), t2, sizeof(t2));
+    char out[128];
+    snprintf(out, sizeof(out), "正在播放  %s / %s", s_l, t2);
+    strncpy(s_l, out, sizeof(s_l) - 1);
+    s_l[sizeof(s_l) - 1] = '\0';
+    return s_l;
+}
+
+uint32_t nav_tf_pos_ms(void) { return tf_pos_ms.load(); }
+uint32_t nav_tf_dur_ms(void) { return tf_dur_ms.load(); }
+
+void nav_tf_draw_viz(uint16_t* dst, int w, int h) {
+    if (!dst || w <= 0 || h <= 0) return;
+    uint16_t c_bg = hex565(TF_C_CARD);
+    uint16_t c_graf = hex565(TF_C_GRAF);
+    uint16_t c_ice = hex565(TF_C_ICE);
+    uint16_t c_quiet = hex565(TF_C_QUIET);
+    bool playing = nav_tf_is_playing();
+    uint32_t t = playing ? (tf_now_ms() / 4) : 0;
+    float cx = w * 0.5f, cy = h * 0.5f;
+    float rmax = (w < h ? w : h) * 0.47f;
+    for (int y = 0; y < h; y++) {
+        uint16_t* row = dst + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            float dx = x - cx, dy = y - cy;
+            float r2 = sqrtf(dx * dx + dy * dy);
+            uint16_t px = c_bg;
+            if (r2 > rmax * 0.92f && r2 < rmax) px = c_graf;
+            else if (r2 > rmax * 0.68f && r2 < rmax * 0.71f) px = c_graf;
+            row[x] = px;
+        }
+    }
+    // 底部均衡器柱（无专辑封面时的 StopWatch 律动占位视觉）
+    int nb = 9;
+    int bw = (int)(w * 0.60f) / nb;
+    int gap = 3;
+    int total_w = nb * bw + (nb - 1) * gap;
+    int x0 = (int)((w - total_w) * 0.5f);
+    for (int b = 0; b < nb; b++) {
+        float ph = (float)t * 0.0016f * (1.0f + b * 0.17f) + b * 1.3f;
+        float v = playing ? (0.5f + 0.5f * sinf(ph)) : 0.18f;
+        int bh = (int)(h * 0.34f * v) + 4;
+        for (int yy = 0; yy < bh; yy++) {
+            int py = (int)(h * 0.66f) - yy;
+            if (py < 0 || py >= h) continue;
+            for (int xx = x0 + b * (bw + gap); xx < x0 + b * (bw + gap) + bw; xx++) {
+                if (xx >= 0 && xx < w) dst[(size_t)py * w + xx] = (yy > bh - 4) ? c_ice : c_quiet;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 图库：JPG / BMP → 480x320 RGB565，跟手左右滑动切换 + 弹性动画
+// ---------------------------------------------------------------------------
+#define GAL_W 480
+#define GAL_H 320
+
+static std::atomic<bool> gal_want_open{false};
+static std::atomic<int> gal_req_idx{-1}; // HTTP/MCP 请求切到指定图片序号（-1 表示无）
+static std::atomic<int> gal_step_req{0};
+
+static lv_obj_t* g_gal_layer = nullptr;
+static lv_obj_t* g_gal_img[2] = {nullptr, nullptr};
+static lv_obj_t* g_gal_bar = nullptr;
+static lv_obj_t* g_gal_lbl = nullptr;
+static lv_obj_t* g_gal_cnt = nullptr;
+static lv_obj_t* g_gal_back = nullptr;
+static lv_obj_t* g_gal_empty = nullptr;
+static lv_image_dsc_t g_gal_dsc[2];
+static uint16_t* g_gal_fb[2] = {nullptr, nullptr};
+static bool g_gal_objs_built = false;
+static int s_g_cur_slot = 0;
+static int s_g_idx = 0;
+static bool s_g_suspended = false;
+
+// 手势与滑动动画状态（全部只在 LVGL 线程读写）
+static bool s_g_touch_down = false;
+static bool s_g_dir_locked = false;
+static bool s_g_dir_next = true;
+static int s_g_start_x = 0, s_g_start_y = 0, s_g_cur_x = 0;
+static int s_g_nbr_idx = -1;      // 当前已解码到另一槽的目标图片序号
+static int s_g_nbr_dir = 0;       // -1 上一张 +1 下一张
+static bool s_g_animating = false;
+static uint32_t s_g_anim_t0 = 0;
+static float s_g_anim_dx_start = 0.0f;
+static bool s_g_anim_commit = false;
+static int s_g_anim_target_idx = 0;
+static bool s_g_nbr_decoded = false;
+
+static lv_obj_t* tf_rect(lv_obj_t* parent, int x, int y, int w, int h, uint32_t bg, int radius) {
+    lv_obj_t* o = lv_obj_create(parent);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, w, h);
+    lv_obj_set_style_bg_color(o, lv_color_hex(bg), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(o, 0, 0);
+    lv_obj_set_style_radius(o, radius, 0);
+    lv_obj_set_style_pad_all(o, 0, 0);
+    lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    return o;
+}
+
+static bool decode_bmp_file(const char* path, uint16_t* dst, int W, int H) {
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return false;
+    uint8_t fh[54];
+    if (fread(fh, 1, 54, fp) != 54 || fh[0] != 'B' || fh[1] != 'M') {
+        fclose(fp);
+        return false;
+    }
+    uint32_t data_off = (uint32_t)fh[10] | ((uint32_t)fh[11] << 8) | ((uint32_t)fh[12] << 16) | ((uint32_t)fh[13] << 24);
+    uint32_t dib_sz = (uint32_t)fh[14] | ((uint32_t)fh[15] << 8) | ((uint32_t)fh[16] << 16) | ((uint32_t)fh[17] << 24);
+    if (dib_sz < 40) { fclose(fp); return false; }
+    int32_t sw = (int32_t)((uint32_t)fh[18] | ((uint32_t)fh[19] << 8) | ((uint32_t)fh[20] << 16) | ((uint32_t)fh[21] << 24));
+    int32_t sh_raw = (int32_t)((uint32_t)fh[22] | ((uint32_t)fh[23] << 8) | ((uint32_t)fh[24] << 16) | ((uint32_t)fh[25] << 24));
+    uint16_t bpp = (uint16_t)(fh[28] | (fh[29] << 8));
+    uint32_t comp = (uint32_t)fh[30] | ((uint32_t)fh[31] << 8) | ((uint32_t)fh[32] << 16) | ((uint32_t)fh[33] << 24);
+    if (sw <= 0 || sh_raw == 0 || sw > 12000 || abs(sh_raw) > 12000) { fclose(fp); return false; }
+    if (bpp != 24 && bpp != 32 && bpp != 16) { fclose(fp); return false; }
+    if (comp != 0 && !(comp == 3 && (bpp == 16 || bpp == 32))) { fclose(fp); return false; }
+    int sh = sh_raw < 0 ? -sh_raw : sh_raw;
+    bool top_down = (sh_raw < 0);
+    int row_bytes = ((sw * (int)bpp + 31) / 32) * 4;
+    uint8_t* row_buf = (uint8_t*)heap_caps_malloc(row_bytes + 16, MALLOC_CAP_SPIRAM);
+    if (!row_buf) { fclose(fp); return false; }
+
+    // cover-crop 映射：等比铺满 480x320 居中裁剪
+    float scale = (float)W / (float)sw;
+    if ((float)H / (float)sh > scale) scale = (float)H / (float)sh;
+    int vis_w = (int)((float)W / scale);
+    int vis_h = (int)((float)H / scale);
+    if (vis_w > sw) vis_w = sw;
+    if (vis_h > sh) vis_h = sh;
+    int src_x0 = (sw - vis_w) / 2;
+    int src_y0 = (sh - vis_h) / 2;
+
+    uint16_t mask_r = 0xF800, mask_g = 0x07E0, mask_b = 0x001F;
+    if (bpp == 16) {
+        if (comp == 3) {
+            fseek(fp, 54, SEEK_SET);
+            uint8_t m[12];
+            if (fread(m, 1, 12, fp) == 12) {
+                mask_r = (uint16_t)(m[0] | (m[1] << 8));
+                mask_g = (uint16_t)(m[4] | (m[5] << 8));
+                mask_b = (uint16_t)(m[8] | (m[9] << 8));
+            }
+        } else {
+            mask_r = 0x7C00; mask_g = 0x03E0; mask_b = 0x001F; // 默认 555
+        }
+    }
+
+    int last_sy = -1;
+    for (int y = 0; y < H; y++) {
+        int sy = src_y0 + (int)((y * (int64_t)vis_h) / H);
+        if (sy >= sh) sy = sh - 1;
+        int fy = top_down ? sy : (sh - 1 - sy);
+        if (sy != last_sy) {
+            fseek(fp, (long)data_off + (long)fy * row_bytes, SEEK_SET);
+            if (fread(row_buf, 1, row_bytes, fp) != (size_t)row_bytes) break;
+            last_sy = sy;
+        }
+        uint16_t* drow = dst + (size_t)y * W;
+        for (int x = 0; x < W; x++) {
+            int sx = src_x0 + (int)((x * (int64_t)vis_w) / W);
+            if (sx >= sw) sx = sw - 1;
+            uint16_t out = 0;
+            if (bpp == 24) {
+                uint8_t* p = row_buf + sx * 3;
+                out = pack565(p[2], p[1], p[0]);
+            } else if (bpp == 32) {
+                uint8_t* p = row_buf + sx * 4;
+                out = pack565(p[2], p[1], p[0]);
+            } else {
+                uint16_t v = (uint16_t)(row_buf[sx * 2] | (row_buf[sx * 2 + 1] << 8));
+                auto scale_bits = [](uint32_t val, uint32_t mask) -> int {
+                    int shift = 0;
+                    while (shift < 16 && ((mask >> shift) & 1u) == 0) shift++;
+                    uint32_t m = mask >> shift;
+                    return m ? (int)(((val >> shift) & m) * 255u / m) : 0;
+                };
+                out = pack565(scale_bits(v, mask_r), scale_bits(v, mask_g), scale_bits(v, mask_b));
+            }
+            drow[x] = out;
+        }
+    }
+    free(row_buf);
+    fclose(fp);
+    return true;
+}
+
+static bool decode_jpg_file(const char* path, uint16_t* dst, int W, int H) {
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return false;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz < 128 || sz > 16 * 1024 * 1024) { fclose(fp); return false; }
+    uint8_t* buf = (uint8_t*)heap_caps_malloc((size_t)sz, MALLOC_CAP_SPIRAM);
+    if (!buf) { fclose(fp); return false; }
+    size_t rd = fread(buf, 1, (size_t)sz, fp);
+    fclose(fp);
+    if ((long)rd != sz) { heap_caps_free(buf); return false; }
+
+    uint8_t* out = nullptr;
+    size_t out_len = 0, jw = 0, jh = 0, stride = 0;
+    // 预缩放到 ~960x720 以内（1/4 或 1/8 倍率软解），再 cover-crop 到 480x320，兼顾清晰度与速度
+    esp_err_t err = jpeg_to_image_fit(buf, (size_t)sz, 960, 720, &out, &out_len, &jw, &jh, &stride);
+    heap_caps_free(buf);
+    if (err != ESP_OK || !out || jw == 0 || jh == 0 || stride == 0) {
+        if (out) heap_caps_free(out);
+        return false;
+    }
+    const uint16_t* src = (const uint16_t*)out;
+    int sw = (int)jw, sh = (int)jh, st_px = (int)(stride / 2);
+    float scale = (float)W / (float)sw;
+    if ((float)H / (float)sh > scale) scale = (float)H / (float)sh;
+    int vis_w = (int)((float)W / scale);
+    int vis_h = (int)((float)H / scale);
+    if (vis_w > sw) vis_w = sw;
+    if (vis_h > sh) vis_h = sh;
+    int src_x0 = (sw - vis_w) / 2;
+    int src_y0 = (sh - vis_h) / 2;
+    for (int y = 0; y < H; y++) {
+        int sy = src_y0 + (int)((y * (int64_t)vis_h) / H);
+        if (sy >= sh) sy = sh - 1;
+        const uint16_t* srow = src + (size_t)sy * st_px;
+        uint16_t* drow = dst + (size_t)y * W;
+        for (int x = 0; x < W; x++) {
+            int sx = src_x0 + (int)((x * (int64_t)vis_w) / W);
+            if (sx >= sw) sx = sw - 1;
+            drow[x] = srow[sx];
+        }
+    }
+    heap_caps_free(out);
+    return true;
+}
+
+static bool decode_pic_to(int pic_idx, uint16_t* dst) {
+    char path[192] = {0};
+    bool ok = false;
+    if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(1500)) == pdTRUE) {
+        if (pic_idx >= 0 && pic_idx < g_n_pics) strncpy(path, g_pics[pic_idx].path, sizeof(path) - 1);
+        xSemaphoreGive(g_sd_mux);
+    }
+    if (!path[0] || !dst) return false;
+    memset(dst, 0, GAL_W * GAL_H * sizeof(uint16_t));
+    if (ends_with_ci(path, ".bmp")) ok = decode_bmp_file(path, dst, GAL_W, GAL_H);
+    else ok = decode_jpg_file(path, dst, GAL_W, GAL_H);
+    if (!ok) {
+        // 解码失败画深色占位与细橙框
+        uint16_t c = hex565(TF_C_CARD);
+        uint16_t o = hex565(TF_C_ICE);
+        for (int y = 0; y < GAL_H; y++) {
+            for (int x = 0; x < GAL_W; x++) {
+                bool edge = (x < 6 || x >= GAL_W - 6 || y < 6 || y >= GAL_H - 6);
+                dst[y * GAL_W + x] = edge ? o : c;
+            }
+        }
+        ESP_LOGW(TAG_TF, "pic decode failed: %s", path);
+    }
+    return true;
+}
+
+static void gal_update_caption(void) {
+    if (!g_gal_lbl || !g_gal_cnt) return;
+    char nm[96] = "TF 图库";
+    int n = 0, idx = s_g_idx;
+    if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+        n = g_n_pics;
+        if (idx >= 0 && idx < g_n_pics) {
+            strncpy(nm, g_pics[idx].name, sizeof(nm) - 1);
+            nm[sizeof(nm) - 1] = '\0';
+        }
+        xSemaphoreGive(g_sd_mux);
+    }
+    if (lv_obj_get_width(g_gal_layer) > 0) {
+        lv_obj_set_width(g_gal_lbl, GAL_W - 150);
+        lv_label_set_long_mode(g_gal_lbl, LV_LABEL_LONG_DOT);
+        lv_label_set_text(g_gal_lbl, nm);
+        char cb[32];
+        snprintf(cb, sizeof(cb), "%d / %d", idx + 1, n > 0 ? n : 0);
+        lv_label_set_text(g_gal_cnt, cb);
+        // 顶部居中轻提示
+    }
+}
+
+static bool gal_build_objs(void) {
+    if (g_gal_objs_built) return true;
+    for (int i = 0; i < 2; i++) {
+        if (!g_gal_fb[i]) {
+            g_gal_fb[i] = (uint16_t*)heap_caps_calloc(1, GAL_W * GAL_H * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+            if (!g_gal_fb[i]) return false;
+        }
+        memset(&g_gal_dsc[i], 0, sizeof(lv_image_dsc_t));
+        g_gal_dsc[i].header.magic = LV_IMAGE_HEADER_MAGIC;
+        g_gal_dsc[i].header.cf = LV_COLOR_FORMAT_RGB565;
+        g_gal_dsc[i].header.w = GAL_W;
+        g_gal_dsc[i].header.h = GAL_H;
+        g_gal_dsc[i].header.stride = GAL_W * 2;
+        g_gal_dsc[i].data_size = GAL_W * GAL_H * sizeof(uint16_t);
+        g_gal_dsc[i].data = (const uint8_t*)g_gal_fb[i];
+    }
+
+    lv_obj_t* scr = lv_screen_active();
+    g_gal_layer = lv_obj_create(scr);
+    lv_obj_remove_style_all(g_gal_layer);
+    lv_obj_set_style_bg_color(g_gal_layer, lv_color_hex(TF_C_BG), 0);
+    lv_obj_set_style_bg_opa(g_gal_layer, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(g_gal_layer, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+    lv_obj_add_flag(g_gal_layer, LV_OBJ_FLAG_CLICKABLE);
+
+    for (int i = 0; i < 2; i++) {
+        g_gal_img[i] = lv_image_create(g_gal_layer);
+        lv_image_set_src(g_gal_img[i], &g_gal_dsc[i]);
+        lv_obj_set_pos(g_gal_img[i], 0, 0);
+    }
+
+    // 底部深色半透明信息胶囊
+    g_gal_bar = tf_rect(g_gal_layer, 16, GAL_H - 46, GAL_W - 32, 34, TF_C_CARD, 17);
+    lv_obj_set_style_bg_opa(g_gal_bar, LV_OPA_90, 0);
+    lv_obj_set_style_border_width(g_gal_bar, 1, 0);
+    lv_obj_set_style_border_color(g_gal_bar, lv_color_hex(TF_C_GRAF), 0);
+    g_gal_lbl = lv_label_create(g_gal_bar);
+    lv_obj_set_style_text_color(g_gal_lbl, lv_color_hex(TF_C_WHITE), 0);
+    lv_obj_set_pos(g_gal_lbl, 14, 7);
+    g_gal_cnt = lv_label_create(g_gal_bar);
+    lv_obj_set_style_text_color(g_gal_cnt, lv_color_hex(TF_C_ICE), 0);
+    lv_obj_set_pos(g_gal_cnt, GAL_W - 32 - 110, 7);
+
+    // 右上角返回/关闭胶囊
+    g_gal_back = tf_rect(g_gal_layer, GAL_W - 96, 10, 84, 32, TF_C_PANEL, 16);
+    lv_obj_set_style_bg_opa(g_gal_back, LV_OPA_90, 0);
+    lv_obj_set_style_border_width(g_gal_back, 1, 0);
+    lv_obj_set_style_border_color(g_gal_back, lv_color_hex(TF_C_GRAF), 0);
+    lv_obj_t* bl = lv_label_create(g_gal_back);
+    lv_obj_set_style_text_color(bl, lv_color_hex(TF_C_WHITE), 0);
+    lv_label_set_text(bl, "关闭");
+    lv_obj_center(bl);
+
+    g_gal_empty = lv_label_create(g_gal_layer);
+    lv_obj_set_style_text_color(g_gal_empty, lv_color_hex(0xD0D4DC), 0);
+    lv_obj_set_pos(g_gal_empty, 20, 126);
+    lv_obj_set_size(g_gal_empty, GAL_W - 40, 70);
+    lv_obj_set_style_text_align(g_gal_empty, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(g_gal_empty, "TF 卡暂无照片\n请在网页上传页上传或放入 /pics 目录");
+    lv_obj_add_flag(g_gal_empty, LV_OBJ_FLAG_HIDDEN);
+
+    // 顶部左下角提示胶囊
+    lv_obj_t* tip = tf_rect(g_gal_layer, 12, 10, 236, 28, TF_C_CARD, 14);
+    lv_obj_set_style_bg_opa(tip, LV_OPA_80, 0);
+    lv_obj_t* tl = lv_label_create(tip);
+    lv_obj_set_style_text_color(tl, lv_color_hex(0xD0D4DC), 0);
+    lv_label_set_text(tl, "左右滑动切图 · 右上关闭");
+    lv_obj_center(tl);
+
+    lv_obj_add_flag(g_gal_layer, LV_OBJ_FLAG_HIDDEN);
+    g_gal_objs_built = true;
+    return true;
+}
+
+static void gal_start_slide_to(int target_idx, bool commit, float from_dx) {
+    if (g_n_pics <= 0) return;
+    if (target_idx < 0) target_idx = 0;
+    if (target_idx >= g_n_pics) target_idx = g_n_pics - 1;
+    s_g_anim_target_idx = target_idx;
+    s_g_anim_commit = commit;
+    s_g_anim_dx_start = from_dx;
+    s_g_anim_t0 = tf_now_ms();
+    s_g_animating = true;
+}
+
+void nav_tf_open_gallery(void) {
+    gal_want_open.store(true);
+    gal_req_idx.store(-1);
+}
+
+bool nav_tf_gallery_open(void) {
+    if (!gal_want_open.load() || !g_gal_objs_built || !g_gal_layer) return false;
+    if (s_g_suspended || lv_obj_has_flag(g_gal_layer, LV_OBJ_FLAG_HIDDEN)) return false;
+    return true;
+}
+
+void nav_tf_gallery_touch_down(int x, int y) {
+    if (!nav_tf_gallery_open()) return;
+    lv_area_t a;
+    lv_obj_get_coords(g_gal_back, &a);
+    if (x >= a.x1 - 8 && x <= a.x2 + 8 && y >= a.y1 - 8 && y <= a.y2 + 8) {
+        gal_want_open.store(false);
+        return;
+    }
+    if (s_g_animating) return;
+    s_g_touch_down = true;
+    s_g_dir_locked = false;
+    s_g_start_x = x;
+    s_g_start_y = y;
+    s_g_cur_x = x;
+}
+
+void nav_tf_gallery_touch_move(int x, int y) {
+    if (!s_g_touch_down || s_g_animating) return;
+    s_g_cur_x = x;
+    int dx = x - s_g_start_x;
+    int dy = y - s_g_start_y;
+    int adx = dx < 0 ? -dx : dx;
+    int ady = dy < 0 ? -dy : dy;
+    if (!s_g_dir_locked) {
+        if (adx > 24 && adx > ady + 8 && g_n_pics > 1) {
+            s_g_dir_locked = true;
+            s_g_dir_next = (dx < 0);
+            int nidx = s_g_dir_next ? (s_g_idx + 1) % g_n_pics : (s_g_idx - 1 + g_n_pics) % g_n_pics;
+            int ns = 1 - s_g_cur_slot;
+            decode_pic_to(nidx, g_gal_fb[ns]);
+            s_g_nbr_idx = nidx;
+            s_g_nbr_dir = s_g_dir_next ? 1 : -1;
+            lv_obj_remove_flag(g_gal_img[ns], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (s_g_dir_locked) {
+        int lim = GAL_W;
+        if (dx > lim) dx = lim;
+        if (dx < -lim) dx = -lim;
+        lv_obj_set_x(g_gal_img[s_g_cur_slot], dx);
+        int off = dx + (s_g_dir_next ? GAL_W : -GAL_W);
+        lv_obj_set_x(g_gal_img[1 - s_g_cur_slot], off);
+    }
+}
+
+void nav_tf_gallery_touch_up(int x, int y) {
+    (void)x; (void)y;
+    if (!s_g_touch_down) return;
+    s_g_touch_down = false;
+    if (!s_g_dir_locked) return;
+    s_g_dir_locked = false;
+    int dx = s_g_cur_x - s_g_start_x;
+    int adx = dx < 0 ? -dx : dx;
+    if (adx > 72 && g_n_pics > 1) {
+        gal_start_slide_to(s_g_nbr_idx, true, (float)dx);
+    } else {
+        gal_start_slide_to(s_g_idx, false, (float)dx);
+    }
+}
+
+static void gal_timer_cb(lv_timer_t* /*t*/) {
+    bool want = gal_want_open.load();
+    bool blocked = nav_settings_is_open();
+    if (!want || blocked) {
+        if (g_gal_objs_built && g_gal_layer && !lv_obj_has_flag(g_gal_layer, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(g_gal_layer, LV_OBJ_FLAG_HIDDEN);
+        }
+        s_g_touch_down = false;
+        s_g_dir_locked = false;
+        s_g_animating = false;
+        s_g_nbr_decoded = false;
+        return;
+    }
+
+    if (!gal_build_objs()) return;
+    lv_display_t* disp = lv_display_get_default();
+    int W = (int)lv_display_get_horizontal_resolution(disp);
+    int H = (int)lv_display_get_vertical_resolution(disp);
+    if (W < H || W < 300 || H < 200) {
+        // 导航/音乐竖屏时暂时让位，回到横屏自动恢复显示
+        lv_obj_add_flag(g_gal_layer, LV_OBJ_FLAG_HIDDEN);
+        s_g_suspended = true;
+        s_g_touch_down = false;
+        s_g_animating = false;
+        return;
+    }
+    s_g_suspended = false;
+
+    lv_obj_t* scr = lv_screen_active();
+    if (lv_obj_get_parent(g_gal_layer) != scr) lv_obj_set_parent(g_gal_layer, scr);
+    if (lv_obj_has_flag(g_gal_layer, LV_OBJ_FLAG_HIDDEN)) {
+        // 首次显示：初始化当前图
+        s_g_idx = s_g_idx % (g_n_pics > 0 ? g_n_pics : 1);
+        int req = gal_req_idx.load();
+        if (req >= 0 && req < g_n_pics) { s_g_idx = req; gal_req_idx.store(-1); }
+        s_g_cur_slot = 0;
+        decode_pic_to(s_g_idx, g_gal_fb[0]);
+        lv_obj_set_pos(g_gal_img[0], 0, 0);
+        lv_obj_remove_flag(g_gal_img[0], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(g_gal_img[1], LV_OBJ_FLAG_HIDDEN);
+        s_g_animating = false;
+        s_g_touch_down = false;
+        s_g_nbr_decoded = false;
+        gal_update_caption();
+    }
+    lv_obj_set_pos(g_gal_layer, 0, 0);
+    lv_obj_set_size(g_gal_layer, W, H);
+    if (g_n_pics <= 0) {
+        lv_obj_add_flag(g_gal_img[0], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(g_gal_img[1], LV_OBJ_FLAG_HIDDEN);
+        if (g_gal_bar) lv_obj_add_flag(g_gal_bar, LV_OBJ_FLAG_HIDDEN);
+        if (g_gal_empty) lv_obj_remove_flag(g_gal_empty, LV_OBJ_FLAG_HIDDEN);
+        s_g_touch_down = false;
+        s_g_dir_locked = false;
+        s_g_animating = false;
+        lv_obj_remove_flag(g_gal_layer, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_to_index(g_gal_layer, -1);
+        return;
+    }
+    if (g_gal_bar) lv_obj_remove_flag(g_gal_bar, LV_OBJ_FLAG_HIDDEN);
+    if (g_gal_empty) lv_obj_add_flag(g_gal_empty, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(g_gal_layer, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_to_index(g_gal_layer, -1);
+
+    int step = gal_step_req.exchange(0);
+    if (step != 0 && !s_g_touch_down && !s_g_animating && g_n_pics > 1) {
+        int target = s_g_idx + (step > 0 ? 1 : -1);
+        if (target < 0) target = g_n_pics - 1;
+        if (target >= g_n_pics) target = 0;
+        gal_req_idx.store(target);
+    }
+
+    // 外部请求切图（语音下一张 / HTTP 切图）
+    int req_i = gal_req_idx.load();
+    if (req_i >= 0 && !s_g_touch_down && !s_g_animating) {
+        gal_req_idx.store(-1);
+        if (req_i >= 0 && req_i < g_n_pics && req_i != s_g_idx) {
+            s_g_dir_next = (req_i > s_g_idx);
+            int ns = 1 - s_g_cur_slot;
+            decode_pic_to(req_i, g_gal_fb[ns]);
+            lv_obj_remove_flag(g_gal_img[ns], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_x(g_gal_img[s_g_cur_slot], 0);
+            lv_obj_set_x(g_gal_img[ns], s_g_dir_next ? GAL_W : -GAL_W);
+            gal_start_slide_to(req_i, true, 0.0f);
+        }
+    }
+
+    if (s_g_animating) {
+        uint32_t dt = tf_now_ms() - s_g_anim_t0;
+        float t = dt >= 190 ? 1.0f : (float)dt / 190.0f;
+        float ease = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+        float dx;
+        if (s_g_anim_commit) {
+            float target_cur = s_g_dir_next ? -(float)GAL_W : (float)GAL_W;
+            dx = s_g_anim_dx_start + (target_cur - s_g_anim_dx_start) * ease;
+        } else {
+            dx = s_g_anim_dx_start * (1.0f - ease);
+        }
+        int ns = 1 - s_g_cur_slot;
+        float nx_off = dx + (s_g_dir_next ? (float)GAL_W : -(float)GAL_W);
+        lv_obj_set_x(g_gal_img[s_g_cur_slot], (int)dx);
+        lv_obj_set_x(g_gal_img[ns], (int)nx_off);
+
+        if (t >= 1.0f) {
+            s_g_animating = false;
+            if (s_g_anim_commit) {
+                int old_slot = s_g_cur_slot;
+                s_g_idx = s_g_anim_target_idx;
+                s_g_cur_slot = ns;
+                lv_obj_add_flag(g_gal_img[old_slot], LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_pos(g_gal_img[old_slot], 0, 0);
+                lv_obj_set_pos(g_gal_img[s_g_cur_slot], 0, 0);
+                lv_obj_remove_flag(g_gal_img[s_g_cur_slot], LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(g_gal_img[ns], LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_pos(g_gal_img[s_g_cur_slot], 0, 0);
+            }
+            gal_update_caption();
+            s_g_nbr_decoded = false;
+        }
+        return;
+    }
+
+    // 空闲时预解码下一张，第一次左滑也能跟手
+    if (!s_g_touch_down && !s_g_nbr_decoded && g_n_pics > 1) {
+        int ns = 1 - s_g_cur_slot;
+        int nidx = (s_g_idx + 1) % g_n_pics;
+        decode_pic_to(nidx, g_gal_fb[ns]);
+        s_g_nbr_decoded = true;
+        // 预解码后若用户立刻往右滑，touch_move 会重新按方向覆盖该槽，安全
+    }
+}
+
+
+
+// ---------------------------------------------------------------------------
+// HTTP 接口：/upload 网页（自动转 480x320 图 / 分块传 MP3）+ /api/* 管理接口
+// ---------------------------------------------------------------------------
+static void tf_send_all(int fd, const char* data, int len) {
+    int nb = 0;
+    lwip_ioctl(fd, FIONBIO, &nb);
+    struct timeval tv = {2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    int sent = 0;
+    while (sent < len) {
+        int n = send(fd, data + sent, len - sent, 0);
+        if (n <= 0) break;
+        sent += n;
+    }
+}
+
+static void tf_http_reply(int fd, const char* ctype, const char* body, int body_len) {
+    char hdr[256];
+    int n = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
+        "Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        ctype, body_len);
+    if (n > 0) tf_send_all(fd, hdr, n);
+    if (body_len > 0 && body) tf_send_all(fd, body, body_len);
+}
+
+static void tf_json_reply(int fd, const std::string& js) {
+    tf_http_reply(fd, "application/json; charset=utf-8", js.data(), (int)js.size());
+}
+
+static bool tf_qparam(const char* req, const char* key, char* out, size_t out_sz) {
+    const char* q = strchr(req, '?');
+    if (!q) return false;
+    ++q;
+    size_t klen = strlen(key);
+    while (*q && *q != ' ' && *q != '\r') {
+        const char* amp = strchr(q, '&');
+        const char* sp = strchr(q, ' ');
+        const char* cr = strchr(q, '\r');
+        const char* end = sp;
+        if (amp && (!end || amp < end)) end = amp;
+        if (cr && (!end || cr < end)) end = cr;
+        size_t seg = end ? (size_t)(end - q) : strlen(q);
+        if (seg > klen + 1 && strncmp(q, key, klen) == 0 && q[klen] == '=') {
+            size_t o = 0;
+            const char* v = q + klen + 1;
+            size_t vlen = seg - klen - 1;
+            for (size_t i = 0; i < vlen && o + 1 < out_sz; i++) {
+                if (v[i] == '%' && i + 2 < vlen) {
+                    auto hx = [](char c) -> int {
+                        if (c >= '0' && c <= '9') return c - '0';
+                        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                        return -1;
+                    };
+                    int h1 = hx(v[i + 1]), h2 = hx(v[i + 2]);
+                    if (h1 >= 0 && h2 >= 0) { out[o++] = (char)((h1 << 4) | h2); i += 2; continue; }
+                }
+                out[o++] = (v[i] == '+') ? ' ' : v[i];
+            }
+            out[o] = '\0';
+            return true;
+        }
+        if (!end || *end != '&') break;
+        q = end + 1;
+    }
+    if (out_sz > 0) out[0] = '\0';
+    return false;
+}
+
+static long tf_content_length(const char* req) {
+    const char* p = strstr(req, "Content-Length:");
+    if (!p) p = strstr(req, "content-length:");
+    if (!p) return 0;
+    return atol(p + 15);
+}
+
+static void json_escape_into(std::string& out, const char* s) {
+    for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+        char c = (char)*p;
+        if (c == '"' || c == '\\') { out += '\\'; out += c; }
+        else if (c == '\n') out += "\\n";
+        else if (c >= 32) out += c;
+    }
+}
+
+static const char TF_UPLOAD_HTML[] = R"HTML(<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nav35B TF卡媒体管理</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b0d12;color:#f3f4f6;font-family:-apple-system,"PingFang SC",sans-serif;padding:14px}
+h1{font-size:20px;margin:4px 0 12px;color:#ff7a1a}.card{background:#151922;border:1px solid #262c38;border-radius:16px;padding:14px;margin-bottom:14px}
+.card h2{font-size:16px;margin:0 0 10px}.muted{color:#8b93a5;font-size:12px;line-height:1.6}
+button{background:#ff5500;color:#fff;border:0;border-radius:10px;padding:9px 14px;font-size:14px;cursor:pointer}
+button.ghost{background:#242b38;color:#e5e7eb}button.sm{padding:5px 10px;font-size:12px;border-radius:8px;margin-left:6px}
+.bar{height:8px;background:#242b38;border-radius:4px;overflow:hidden;margin-top:10px;display:none}.bar>div{height:100%;background:#ff5500;width:0%}
+.row{display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid #232936;font-size:14px;gap:6px}
+.row span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+input[type=file]{width:100%;margin:6px 0;font-size:13px}.ok{color:#00e676}.bad{color:#ff5555}
+</style></head><body>
+<h1>Nav35B 副屏媒体管理（TF 卡）</h1>
+<div class="card"><h2>TF 卡状态 <button class="ghost sm" onclick="refresh(true)">重新扫描</button></h2>
+<div id="st" class="muted">读取中...</div><div id="msg" class="muted" style="margin-top:6px"></div></div>
+<div class="card"><h2>上传图片到图库（左右滑动切换）</h2>
+<input type="file" id="picIn" accept="image/*" multiple>
+<label class="muted"><input type="checkbox" id="coverMode"> 铺满全屏（边缘裁切，不勾则完整显示留黑边）</label>
+<div class="muted">浏览器自动缩放成 480×320 高清图，直接写入 TF 卡 /pics，无需转换格式、无需拔卡。也可传 JPG 原图。</div>
+<div class="bar" id="picBar"><div></div></div></div>
+<div class="card"><h2>上传音乐到 TF 卡（板载喇叭播放）</h2>
+<input type="file" id="musIn" accept=".mp3,.wav,audio/mpeg,audio/wav" multiple>
+<div class="muted">支持 MP3 / WAV，分块写入 TF 卡 /music 目录（建议 FAT32 格式）。写入后可直接语音说“播放音乐”。</div>
+<div class="bar" id="musBar"><div></div></div></div>
+<div class="card"><h2>TF 卡歌曲</h2><div id="songs" class="muted">无</div></div>
+<div class="card"><h2>TF 卡图片</h2><div id="pics" class="muted">无</div></div>
+<script>
+function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+async function postChunk(kind,fid,name,idx,last,blob){
+  const u='/api/upload_chunk?kind='+kind+'&fid='+encodeURIComponent(fid)+'&name='+encodeURIComponent(name)+'&idx='+idx+'&last='+last;
+  const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:blob});
+  const j=await r.json(); if(!j.ok) throw new Error(j.err||'写入失败'); return j;
+}
+async function sendBlob(kind,name,blob,fid){
+  const CH=120*1024, total=Math.max(1,Math.ceil(blob.size/CH));
+  for(let i=0;i<total;i++){
+    await postChunk(kind,fid,name,i,i===total-1?1:0,blob.slice(i*CH,(i+1)*CH));
+  }
+}
+async function uploadPics(){
+  const fs=document.getElementById('picIn').files; if(!fs.length) return;
+  const bar=document.getElementById('picBar'), fill=bar.firstElementChild; bar.style.display='block';
+  const cover=document.getElementById('coverMode').checked;
+  let done=0;
+  for(const f of fs){
+    const fid='p'+Date.now().toString(36).slice(-6)+Math.floor(Math.random()*90+10);
+    document.getElementById('msg').textContent='正在转换并上传图片：'+f.name;
+    try{
+      let blob;
+      const bmp=await createImageBitmap(f);
+      const cv=document.createElement('canvas'); cv.width=480; cv.height=320;
+      const ctx=cv.getContext('2d'); ctx.fillStyle='#000'; ctx.fillRect(0,0,480,320);
+      const sc=cover?Math.max(480/bmp.width,320/bmp.height):Math.min(480/bmp.width,320/bmp.height);
+      const dw=bmp.width*sc, dh=bmp.height*sc; ctx.drawImage(bmp,(480-dw)/2,(320-dh)/2,dw,dh);
+      blob=await new Promise(r=>cv.toBlob(r,'image/jpeg',0.9));
+      await sendBlob('pic',f.name,blob,fid);
+      done++; fill.style.width=(done*100/fs.length)+'%';
+    }catch(e){ document.getElementById('msg').innerHTML='<span class="bad">失败：'+esc(e.message)+'</span>'; return; }
+  }
+  document.getElementById('msg').innerHTML='<span class="ok">图片上传完成！可语音说“打开相册”，或在主页向左滑。</span>';
+  bar.style.display='none'; document.getElementById('picIn').value=''; refresh(false);
+}
+async function uploadMus(){
+  const fs=document.getElementById('musIn').files; if(!fs.length) return;
+  const bar=document.getElementById('musBar'), fill=bar.firstElementChild; bar.style.display='block';
+  let done=0;
+  for(const f of fs){
+    const fid='m'+Date.now().toString(36).slice(-6)+Math.floor(Math.random()*90+10);
+    document.getElementById('msg').textContent='正在上传音乐：'+f.name;
+    try{ await sendBlob('music',f.name,f,fid); done++; fill.style.width=(done*100/fs.length)+'%'; }
+    catch(e){ document.getElementById('msg').innerHTML='<span class="bad">失败：'+esc(e.message)+'</span>'; return; }
+  }
+  document.getElementById('msg').innerHTML='<span class="ok">音乐上传完成！对小智说“播放音乐”即可。</span>';
+  bar.style.display='none'; document.getElementById('musIn').value=''; refresh(false);
+}
+async function refresh(rescan){
+  if(rescan) await fetch('/api/music?act=scan');
+  const j=await(await fetch('/api/tf')).json();
+  document.getElementById('st').innerHTML = j.sd
+    ? '<span class="ok">● 已挂载 TF 卡</span> 容量 '+j.total_mb+'MB（剩余 '+j.free_mb+'MB） · 歌曲 '+j.nsongs+' 首 · 图片 '+j.npics+' 张'
+    : '<span class="bad">● 未检测到 TF 卡</span> 请确认卡已格式化为 FAT32 并插紧卡槽（板子每 5 秒自动重试挂载）';
+  let sh=''; (j.songs||[]).forEach((n,i)=>{sh+='<div class="row"><span>'+(i+1)+'. '+esc(n)+'</span><div><button class="sm" onclick="location.href=\'/api/music?act=play&i='+i+'\'">播放</button><button class="ghost sm" onclick="delItem(\'music\','+i+')">删除</button></div></div>';});
+  document.getElementById('songs').innerHTML=sh||'TF 卡暂无歌曲（支持 /music 目录或根目录的 MP3/WAV）';
+  let ph=''; (j.pics||[]).forEach((n,i)=>{ph+='<div class="row"><span>'+(i+1)+'. '+esc(n)+'</span><div><button class="sm" onclick="location.href=\'/api/gal?act=open&i='+i+'\'">副屏查看</button><button class="ghost sm" onclick="delItem(\'pic\','+i+')">删除</button></div></div>';});
+  document.getElementById('pics').innerHTML=ph||'TF 卡暂无图片（支持 /pics 目录或根目录的 JPG/BMP）';
+}
+async function delItem(k,i){ await fetch('/api/del?kind='+k+'&i='+i); refresh(false); }
+document.getElementById('picIn').addEventListener('change',uploadPics);
+document.getElementById('musIn').addEventListener('change',uploadMus);
+refresh(false); setInterval(()=>refresh(false), 8000);
+</script></body></html>
+)HTML";
+
+bool nav_tf_handle_http(int fd, const char* req, int req_len) {
+    if (!req || req_len <= 0) return false;
+
+    if (strncmp(req, "GET /upload", 11) == 0 || strncmp(req, "GET /pics", 9) == 0) {
+        tf_http_reply(fd, "text/html; charset=utf-8", TF_UPLOAD_HTML, (int)strlen(TF_UPLOAD_HTML));
+        return true;
+    }
+
+    if (strncmp(req, "GET /api/tf", 11) == 0) {
+        std::string js = "{";
+        char head[128];
+        snprintf(head, sizeof(head), "\"ok\":true,\"sd\":%d,\"total_mb\":%lu,\"free_mb\":%lu,\"nsongs\":%d,\"npics\":%d,\"playing\":%d,\"title\":\"",
+                 (int)g_sd_ok.load(), (unsigned long)g_sd_total_mb, (unsigned long)g_sd_free_mb,
+                 g_n_songs, g_n_pics, (int)nav_tf_is_playing());
+        js += head;
+        json_escape_into(js, nav_tf_title());
+        js += "\",\"songs\":[";
+        if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(500)) == pdTRUE) {
+            for (int i = 0; i < g_n_songs; i++) {
+                if (i) js += ",";
+                js += "\"";
+                json_escape_into(js, g_songs[i].name);
+                js += "\"";
+            }
+            xSemaphoreGive(g_sd_mux);
+        }
+        js += "],\"pics\":[";
+        if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(500)) == pdTRUE) {
+            for (int i = 0; i < g_n_pics; i++) {
+                if (i) js += ",";
+                js += "\"";
+                json_escape_into(js, g_pics[i].name);
+                js += "\"";
+            }
+            xSemaphoreGive(g_sd_mux);
+        }
+        js += "]}";
+        tf_json_reply(fd, js);
+        return true;
+    }
+
+    if (strncmp(req, "POST /api/upload_chunk", 22) == 0) {
+        if (!g_sd_ok.load()) {
+            tf_json_reply(fd, "{\"ok\":false,\"err\":\"未检测到TF卡，请插入FAT32卡\"}");
+            return true;
+        }
+        char kind[16] = {0}, name[128] = {0}, fid[24] = {0}, idx_s[12] = {0}, last_s[8] = {0};
+        tf_qparam(req, "kind", kind, sizeof(kind));
+        tf_qparam(req, "name", name, sizeof(name));
+        tf_qparam(req, "fid", fid, sizeof(fid));
+        tf_qparam(req, "idx", idx_s, sizeof(idx_s));
+        tf_qparam(req, "last", last_s, sizeof(last_s));
+        int idx = atoi(idx_s);
+        int last = atoi(last_s);
+        bool is_pic = (strcmp(kind, "pic") == 0);
+        const char* ext = is_pic ? ".jpg" : ".mp3";
+        if (ends_with_ci(name, ".bmp")) ext = ".bmp";
+        else if (ends_with_ci(name, ".png")) ext = ".png"; // 网页已转jpg，保底
+        else if (ends_with_ci(name, ".wav") && !is_pic) ext = ".wav";
+
+        char safe_fid[16] = {0};
+        int sf = 0;
+        for (const char* p = fid; *p && sf < 12; p++) {
+            if (isalnum((unsigned char)*p)) safe_fid[sf++] = *p;
+        }
+        if (sf == 0) snprintf(safe_fid, sizeof(safe_fid), "t%lu", (unsigned long)(tf_now_ms() % 100000UL));
+
+        const char* dir = is_pic ? "/sdcard/pics" : "/sdcard/music";
+        mkdir(dir, 0777);
+        char fname[48];
+        snprintf(fname, sizeof(fname), "u_%s%s", safe_fid, ext);
+        char full[160];
+        snprintf(full, sizeof(full), "%s/%s", dir, fname);
+
+        const char* hdr_end = strstr(req, "\r\n\r\n");
+        long cl = tf_content_length(req);
+        if (!hdr_end || cl <= 0 || cl > 200000) {
+            tf_json_reply(fd, "{\"ok\":false,\"err\":\"bad_body\"}");
+            return true;
+        }
+        const char* body = hdr_end + 4;
+        int avail = req_len - (int)(body - req);
+        if (cl > avail) cl = avail;
+        if (cl <= 0) {
+            tf_json_reply(fd, "{\"ok\":false,\"err\":\"empty_body\"}");
+            return true;
+        }
+
+        bool ok = false;
+        if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(6000)) == pdTRUE) {
+            FILE* fp = fopen(full, idx == 0 ? "wb" : "ab");
+            if (fp) {
+                size_t wn = fwrite(body, 1, (size_t)cl, fp);
+                fclose(fp);
+                ok = (wn == (size_t)cl);
+            }
+            if (ok && last != 0) {
+                std::string disp = base_stem(name);
+                save_sidecar_name(std::string(fname), disp);
+                scan_media_locked();
+            }
+            xSemaphoreGive(g_sd_mux);
+        }
+        if (ok) tf_json_reply(fd, "{\"ok\":true}");
+        else tf_json_reply(fd, "{\"ok\":false,\"err\":\"sd_write_failed\"}");
+        return true;
+    }
+
+    if (strncmp(req, "GET /api/del", 12) == 0) {
+        char kind[16] = {0}, is[16] = {0};
+        tf_qparam(req, "kind", kind, sizeof(kind));
+        tf_qparam(req, "i", is, sizeof(is));
+        int idx = atoi(is);
+        bool ok = false;
+        if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(2000)) == pdTRUE) {
+            if (strcmp(kind, "music") == 0 && idx >= 0 && idx < g_n_songs) {
+                // 若删的是当前播放曲，先停掉本地会话
+                if (idx == tf_cur_idx.load()) {
+                    tf_session.store(false);
+                    tf_playing.store(false);
+                    tf_change_seq.fetch_add(1);
+                }
+                ok = (remove(g_songs[idx].path) == 0);
+            } else if (strcmp(kind, "pic") == 0 && idx >= 0 && idx < g_n_pics) {
+                ok = (remove(g_pics[idx].path) == 0);
+            }
+            scan_media_locked();
+            xSemaphoreGive(g_sd_mux);
+        }
+        tf_json_reply(fd, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+        return true;
+    }
+
+    if (strncmp(req, "GET /api/music", 14) == 0) {
+        char act[16] = {0}, is[16] = {0};
+        tf_qparam(req, "act", act, sizeof(act));
+        tf_qparam(req, "i", is, sizeof(is));
+        if (strcmp(act, "scan") == 0) {
+            do_scan_media();
+            tf_json_reply(fd, "{\"ok\":true}");
+            return true;
+        }
+        if (strcmp(act, "play") == 0) {
+            int i = atoi(is);
+            bool ok = tf_start_track(i, true, true);
+            tf_json_reply(fd, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+            return true;
+        }
+        if (strcmp(act, "pause") == 0) {
+            if (tf_session.load()) nav_tf_music_cmd(2);
+            else tf_start_track(tf_cur_idx.load(), false, false);
+            tf_json_reply(fd, "{\"ok\":true}");
+            return true;
+        }
+        if (strcmp(act, "next") == 0) { nav_tf_music_cmd(3); tf_json_reply(fd, "{\"ok\":true}"); return true; }
+        if (strcmp(act, "prev") == 0) { nav_tf_music_cmd(1); tf_json_reply(fd, "{\"ok\":true}"); return true; }
+        if (strcmp(act, "stop") == 0) {
+            tf_session.store(false);
+            tf_playing.store(false);
+            nav_music_close_all_bridge();
+            tf_json_reply(fd, "{\"ok\":true}");
+            return true;
+        }
+        tf_json_reply(fd, "{\"ok\":false}");
+        return true;
+    }
+
+    if (strncmp(req, "GET /api/gal", 12) == 0 || strncmp(req, "GET /gallery", 12) == 0) {
+        char act[16] = {0}, open_s[8] = {0}, v_idx[12] = {0};
+        tf_qparam(req, "act", act, sizeof(act));
+        tf_qparam(req, "open", open_s, sizeof(open_s));
+        tf_qparam(req, "idx", v_idx, sizeof(v_idx));
+        if (strcmp(open_s, "0") == 0 || strcmp(act, "close") == 0) {
+            gal_want_open.store(false);
+        } else {
+            if (strcmp(open_s, "1") == 0 || strcmp(act, "open") == 0) {
+                char v_i[12] = {0};
+                if (tf_qparam(req, "i", v_i, sizeof(v_i))) gal_req_idx.store(atoi(v_i));
+                else if (v_idx[0]) gal_req_idx.store(atoi(v_idx));
+                gal_want_open.store(true);
+            } else if (strcmp(act, "next") == 0) {
+                gal_want_open.store(true);
+                gal_step_req.store(1);
+            } else if (strcmp(act, "prev") == 0) {
+                gal_want_open.store(true);
+                gal_step_req.store(-1);
+            }
+        }
+        tf_json_reply(fd, "{\"ok\":true}");
+        return true;
+    }
+
+    return false;
+}
+
+void nav_tf_status_fields(char* out, int out_sz) {
+    if (!out || out_sz <= 0) return;
+    snprintf(out, out_sz, ",\"sd\":%d,\"songs\":%d,\"pics\":%d,\"tf_play\":%d,\"tf_idx\":%d,\"gal\":%d",
+             (int)g_sd_ok.load(), g_n_songs, g_n_pics, (int)nav_tf_is_playing(),
+             tf_cur_idx.load(), (int)nav_tf_gallery_open());
+}
+
+// ---------------------------------------------------------------------------
+// MCP 语音工具：让小智听懂“播放音乐 / 暂停音乐 / 下一首 / 打开相册 / 下一张”
+// ---------------------------------------------------------------------------
+static void register_tf_mcp_tools(void) {
+    McpServer::GetInstance().AddTool(
+        "self.music.play",
+        "播放音乐并打开音乐播放界面。当用户说“播放音乐”“放首歌”“来首歌”“听首歌”“播放xxx”时调用。",
+        PropertyList({
+            Property("keyword", kPropertyTypeString, std::string(""))
+        }),
+        [](const PropertyList& properties) -> ReturnValue {
+            std::string kw = properties["keyword"].value<std::string>();
+            // 延迟标记：结合 audio_bus_free_for_music 的小智说话状态判断，确保 TTS 说完再唱歌
+            tf_voice_wait_until.store(tf_now_ms() + 1800);
+
+            int target_idx = 0;
+            bool matched = false;
+            if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(800)) == pdTRUE) {
+                if (!kw.empty()) matched = tf_find_track_by_keyword(kw, &target_idx);
+                xSemaphoreGive(g_sd_mux);
+            }
+            if (!kw.empty() && !matched && g_sd_ok.load() && g_n_songs > 0) {
+                // 没匹配到指定歌名但 TF 里有歌：直接播放当前曲并口头说明
+            }
+            bool ok = tf_start_track(matched ? target_idx : tf_cur_idx.load(), matched || tf_cur_idx.load() >= g_n_songs, false);
+            if (ok) {
+                tf_voice_wait_until.store(tf_now_ms() + 1800);
+                return std::string("正在为你播放本地 TF 卡音乐：" + std::string(nav_tf_title()) + "。");
+            }
+            // TF 无歌曲：若手机蓝牙已连则打开音乐页并发手机播放指令
+            if (nav_music_phone_connected_bridge()) {
+                nav_music_open_manual_bridge();
+                nav_music_send_phone_cmd_bridge(2);
+                return std::string("TF 卡里还没有歌曲，已打开音乐界面并尝试让手机蓝牙播放音乐。");
+            }
+            nav_music_open_manual_bridge();
+            return std::string("音乐界面已打开，但 TF 卡还没有歌曲。请插入 FAT32 格式的 TF 卡并在 music 文件夹放入 MP3，或告诉我连手机播放。");
+        });
+
+    McpServer::GetInstance().AddTool(
+        "self.music.pause",
+        "暂停当前播放的音乐（保留播放界面和歌曲信息）。当用户说“暂停音乐”“暂停一下”时调用。",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            if (tf_session.load()) {
+                tf_playing.store(false);
+                return std::string("已暂停本地音乐。");
+            }
+            nav_music_send_phone_cmd_bridge(2);
+            return std::string("已发送暂停指令。");
+        });
+
+    McpServer::GetInstance().AddTool(
+        "self.music.next",
+        "播放下一首音乐。当用户说“下一首”“切歌”“换一首”时调用。",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            if (tf_session.load() || g_n_songs > 0) {
+                tf_start_track(0, false, false);
+                nav_tf_music_cmd(3);
+                tf_playing.store(true);
+                return std::string("已切换到下一首。");
+            }
+            nav_music_send_phone_cmd_bridge(3);
+            return std::string("已切换手机音乐到下一首。");
+        });
+
+    McpServer::GetInstance().AddTool(
+        "self.music.prev",
+        "播放上一首音乐。当用户说“上一首”“上一曲”时调用。",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            if (tf_session.load() || g_n_songs > 0) {
+                tf_start_track(0, false, false);
+                nav_tf_music_cmd(1);
+                tf_playing.store(true);
+                return std::string("已切换到上一首。");
+            }
+            nav_music_send_phone_cmd_bridge(1);
+            return std::string("已切换手机音乐到上一首。");
+        });
+
+    McpServer::GetInstance().AddTool(
+        "self.music.stop",
+        "停止音乐播放并关闭音乐播放界面。当用户说“停止音乐”“关闭音乐”“别放了”时调用。",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            tf_session.store(false);
+            tf_playing.store(false);
+            tf_cmd.store(0);
+            tf_change_seq.fetch_add(1);
+            nav_music_close_all_bridge();
+            return std::string("音乐已停止。");
+        });
+
+    McpServer::GetInstance().AddTool(
+        "self.gallery.show",
+        "打开 TF 卡照片图库，全屏显示照片。当用户说“打开相册”“看看照片”“打开图库”“播放相册”时调用。",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            if (!g_sd_ok.load() || g_n_pics <= 0) {
+                return std::string("TF 卡里还没有照片，请把 JPG 或 BMP 图片放进 pics 文件夹，或用网页打开开发板上传页。");
+            }
+            gal_want_open.store(true);
+            return std::string("已打开相册，左右滑动屏幕可以切换照片，点右上角关闭。");
+        });
+
+    McpServer::GetInstance().AddTool(
+        "self.gallery.next",
+        "图库切换到下一张照片。当用户说“下一张”“下一张图片”时调用。",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            if (g_n_pics <= 0) return std::string("图库里还没有照片。");
+            gal_want_open.store(true);
+            gal_step_req.store(1);
+            return std::string("已切换到下一张。");
+        });
+
+    McpServer::GetInstance().AddTool(
+        "self.gallery.prev",
+        "图库切换到上一张照片。当用户说“上一张”“上一张图片”时调用。",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            if (g_n_pics <= 0) return std::string("图库里还没有照片。");
+            gal_want_open.store(true);
+            gal_step_req.store(-1);
+            return std::string("已切换到上一张。");
+        });
+
+    McpServer::GetInstance().AddTool(
+        "self.gallery.close",
+        "关闭照片图库回到小智表情主页。当用户说“关闭相册”“退出相册”“不看了”时调用。",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            gal_want_open.store(false);
+            return std::string("相册已关闭。");
+        });
+
+    McpServer::GetInstance().AddTool(
+        "self.tf.scan",
+        "重新扫描 TF 卡里的歌曲和图片文件。",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            do_scan_media();
+            char buf[96];
+            snprintf(buf, sizeof(buf), "已重新扫描 TF 卡，找到 %d 首歌曲和 %d 张图片。", g_n_songs, g_n_pics);
+            return std::string(buf);
+        });
+}
+
+void nav_tf_ui_poll(void) {
+    // 预留：nav_poll 的 LVGL 线程周期回调（当前进度刷新由 nav_panel.cc 直接读取 TF 状态完成）
+}
+
+void nav_tf_init(void) {
+    g_sd_mux = xSemaphoreCreateMutex();
+    s_job = (Mp3Job*)heap_caps_calloc(1, sizeof(Mp3Job), MALLOC_CAP_SPIRAM);
+    if (s_job) {
+        s_job->inbuf = (uint8_t*)heap_caps_calloc(1, 32768, MALLOC_CAP_SPIRAM);
+        s_job->out_vec.reserve(4096);
+    }
+
+    // 提前建好目录（卡挂载成功后才有效）
+    xTaskCreate(sd_mount_task, "sd_mount", 6144, nullptr, 4, nullptr);
+    xTaskCreate(music_play_task, "tf_music", 32768, nullptr, 5, nullptr);
+
+    lvgl_port_lock(portMAX_DELAY);
+    lv_timer_create(gal_timer_cb, 40, nullptr);
+    lvgl_port_unlock();
+
+    register_tf_mcp_tools();
+    ESP_LOGI(TAG_TF, "nav_tf initialized (SDMMC 1-bit 11/10/9, MP3/WAV->24k mono, gallery 480x320)");
+}
+
+void nav_tf_rescan_now(void) {
+    do_scan_media();
+}
+
+void nav_tf_close_gallery(void) {
+    gal_want_open.store(false);
+}

@@ -328,6 +328,8 @@ private:
         boot_button_.OnPressUp([]() { s_b_raw_down = false; });
         // 不注册 OnLongPress / OnClick / OnDoubleClick，全部由 20ms esp_timer 上的自定义状态机判定
         s_b_single_action = [this]() {
+            extern "C" void nav_notify_boot_xiaozhi(void);
+            nav_notify_boot_xiaozhi();
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();

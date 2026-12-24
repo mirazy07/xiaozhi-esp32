@@ -1,6 +1,7 @@
 
 #include "config.h"
 #include "custom_lcd_display.h"
+#include "nav_tf.h"
 #include "lcd_display.h"
 #include "assets/lang_config.h"
 #include "settings.h"
@@ -439,7 +440,7 @@ void CustomLcdDisplay::grok_timer_cb(lv_timer_t* t) {
     lv_display_t* disp = lv_display_get_default();
     int w = disp ? (int)lv_display_get_horizontal_resolution(disp) : 480;
     int h = disp ? (int)lv_display_get_vertical_resolution(disp) : 320;
-    if (w < h) {
+    if (w < h || nav_is_launcher_visible()) {
         // 竖屏导航/音乐/设置页：隐藏主页 GrokBot 与字幕胶囊，停止解码省 CPU
         if (!lv_obj_has_flag(s_gb.img, LV_OBJ_FLAG_HIDDEN)) lv_obj_add_flag(s_gb.img, LV_OBJ_FLAG_HIDDEN);
         if (s_gb.capsule && !lv_obj_has_flag(s_gb.capsule, LV_OBJ_FLAG_HIDDEN)) lv_obj_add_flag(s_gb.capsule, LV_OBJ_FLAG_HIDDEN);
@@ -495,6 +496,7 @@ void CustomLcdDisplay::SetupUI() {
 void CustomLcdDisplay::SetChatMessage(const char* role, const char* content) {
     LcdDisplay::SetChatMessage(role, content);
     if (role && strcmp(role, "system") != 0 && content && content[0] != '\0') {
+        nav_notify_xiaozhi_chat_event();
         {
             std::lock_guard<std::mutex> lk(s_gb.mtx);
             gb_copy_utf8_trunc(s_gb.cap_text, sizeof(s_gb.cap_text), content, 104);
