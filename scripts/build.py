@@ -136,7 +136,7 @@ def _patch_ml307_net_diag() -> None:
         s = s.replace(inc_anchor, inc_anchor + '\n/* NAV_MQTT_EXTERN */\n#include <cstdio>\n#include <esp_heap_caps.h>\n#include <cerrno>\nextern "C" {\nextern volatile int g_mqtt_diag_stage;\nextern volatile int g_mqtt_start_rc;\nextern volatile int g_mqtt_tls_err;\nextern volatile int g_mqtt_err_bits;\nextern char g_mqtt_ev_str[];\n}', 1)
     reps = [
         ("    mqtt_client_handle_ = esp_mqtt_client_init(&mqtt_config);",
-         "    mqtt_config.task.stack_size = 6144; /* NAV_MQTT_DIAG */\n"
+         "    mqtt_config.task.stack_size = 8192; /* NAV_MQTT_DIAG */\n"
          "    mqtt_client_handle_ = esp_mqtt_client_init(&mqtt_config);\n"
          "    if (mqtt_client_handle_ == nullptr) { g_mqtt_diag_stage = -1; return Fail(NetworkError::FromErrno(ENOMEM)); }\n"
          "    g_mqtt_diag_stage = 1;"),
@@ -157,7 +157,7 @@ def _patch_ml307_net_diag() -> None:
         if a not in s:
             raise RuntimeError("[ML307] mqtt anchor missing: " + a[:60])
         s = s.replace(a, c, 1)
-    if "extern volatile int g_mqtt_diag_stage;" not in s or "mqtt_config.task.stack_size = 6144;" not in s:
+    if "extern volatile int g_mqtt_diag_stage;" not in s or "mqtt_config.task.stack_size = 8192;" not in s:
         raise RuntimeError("[ML307] mqtt patch verification failed")
     p.write_text(s, encoding="utf-8")
     print("[ML307] patched esp_mqtt.cc diag OK (all anchors verified)")

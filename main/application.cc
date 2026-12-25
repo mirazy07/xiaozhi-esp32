@@ -739,7 +739,22 @@ void Application::InitializeProtocol() {
         } else if (strcmp(type->valuestring, "mcp") == 0) {
             auto payload = cJSON_GetObjectItem(root, "payload");
             if (cJSON_IsObject(payload)) {
-                McpServer::GetInstance().ParseMessage(payload);
+                // Run MCP tools on main task (internal stack): MQTT task stack is in PSRAM
+                // and must not perform NVS/flash writes that disable the flash cache.
+                char* mcp_raw = cJSON_PrintUnformatted(payload);
+                if (mcp_raw != nullptr) {
+                    std::string mcp_copy(mcp_raw);
+                    cJSON_free(mcp_raw);
+                    Schedule([mcp_copy]() {
+                        cJSON* root_mcp = cJSON_Parse(mcp_copy.c_str());
+                        if (root_mcp != nullptr) {
+                            if (cJSON_IsObject(root_mcp)) {
+                                McpServer::GetInstance().ParseMessage(root_mcp);
+                            }
+                            cJSON_Delete(root_mcp);
+                        }
+                    });
+                }
             }
         } else if (strcmp(type->valuestring, "system") == 0) {
             auto command = cJSON_GetObjectItem(root, "command");
