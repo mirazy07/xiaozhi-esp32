@@ -457,6 +457,16 @@ static void blend_px(uint16_t* row_px, int col, uint16_t fg, int a15) {
     row_px[col] = (uint16_t)((r << 11) | (g << 5) | b);
 }
 
+// 统一中英文基线：CJK 点阵字面占 y=4..20，ASCII 字形整体下移使底边也落在 y=20，
+// 避免中英混排时英文字母明显偏小且悬浮。
+static int glyph_baseline_dy(const NavGlyph* g) {
+    if (!g || g->cp >= 128 || g->h == 0) return 0;
+    int dy = 20 - (g->oy + g->h);
+    if (dy < 0) dy = 0;
+    if (dy > 4) dy = 4;
+    return dy;
+}
+
 static int draw_cjk_text(uint16_t* base, int stride_px, int max_x, int canvas_h,
                          int x, int y, const char* utf8, uint16_t color, bool do_draw) {
     const char* p = utf8;
@@ -469,8 +479,9 @@ static int draw_cjk_text(uint16_t* base, int stride_px, int max_x, int canvas_h,
         if (!g) { pen_x += 10; continue; }
         if (do_draw && g->w > 0 && g->h > 0) {
             int bytes_per_row = (g->w + 1) >> 1;
+            int dy = glyph_baseline_dy(g);
             for (int gy = 0; gy < g->h; gy++) {
-                int py = y + g->oy + gy;
+                int py = y + g->oy + dy + gy;
                 if (py < 0 || py >= canvas_h) continue;
                 uint16_t* row = base + py * stride_px;
                 const uint8_t* src = NAV_GLYPH_DATA + g->off + gy * bytes_per_row;
@@ -930,25 +941,31 @@ static void moto_cjk_center(uint16_t* dst, int stride, int w, int h,
     if (!dst || !txt || !txt[0]) return;
     // 先量宽与垂直边界
     const char* p = txt;
-    int tw = 0, min_oy = 0, max_bot = 0;
+    int pen = 0, ink_l = 0, ink_r = 0, min_oy = 0, max_bot = 0;
     bool first_glyph = true;
     while (*p) {
         uint32_t cp = utf8_next(&p);
         if (cp < 32) continue;
         const NavGlyph* g = find_glyph((uint16_t)cp);
-        if (!g) { tw += 10; continue; }
-        tw += g->adv;
+        if (!g) { pen += 10; continue; }
         if (g->h > 0) {
-            int b0 = g->oy, b1 = g->oy + g->h;
-            if (first_glyph) { min_oy = b0; max_bot = b1; first_glyph = false; }
+            int dy = glyph_baseline_dy(g);
+            int l = pen, r = pen + g->w;
+            int b0 = g->oy + dy, b1 = g->oy + dy + g->h;
+            if (first_glyph) { ink_l = l; ink_r = r; min_oy = b0; max_bot = b1; first_glyph = false; }
             else {
+                if (l < ink_l) ink_l = l;
+                if (r > ink_r) ink_r = r;
                 if (b0 < min_oy) min_oy = b0;
                 if (b1 > max_bot) max_bot = b1;
             }
         }
+        pen += g->adv;
     }
+    if (first_glyph) return;
+    int tw = ink_r - ink_l;
     if (tw <= 0) return;
-    int x0 = center ? (w - tw - (bold ? 1 : 0)) / 2 : 0;
+    int x0 = center ? (w - tw - (bold ? 1 : 0)) / 2 - ink_l : 0;
     if (x0 < 0) x0 = 0;
     int span = max_bot - min_oy;
     int y0 = span > 4 ? (h - span) / 2 - min_oy : 0;
@@ -1092,7 +1109,8 @@ static void on_vec_icon_draw(lv_event_t* e) {
     lv_area_t a;
     lv_obj_get_coords(obj, &a);
     float lw = (float)lv_area_get_width(&a), lh = (float)lv_area_get_height(&a);
-    float cx = (float)a.x1 + lw * 0.5f, cy = (float)a.y1 + lh * 0.5f;
+    // 严格用区域实际几何中心 (x1+x2)/2，避免 +1 像素尺寸导致的 0.5px 偏心
+    float cx = (float)(a.x1 + a.x2) * 0.5f, cy = (float)(a.y1 + a.y2) * 0.5f;
     float s = (lw < lh ? lw : lh) / 32.0f;
     lv_color_t col = lv_color_hex(cfg->hex);
     switch (cfg->id) {
