@@ -315,6 +315,7 @@ static int       g_wifi_row_stride[8] = {0};
 static lv_obj_t* g_wifi_hint_c = nullptr;
 static uint8_t*  g_wifi_hint_buf = nullptr; static int g_wifi_hint_stride = 0;
 static bool      g_wifi_list_open = false;
+static int       s_wifi_scan_cnt = 0;
 static int       s_wifi_scroll_px = 0;   // WiFi 列表像素滚动偏移
 static int       s_wifi_vis_rows = 0;    // 当前屏幕可见行数
 static char      s_wifi_hint[120] = "";
@@ -2200,6 +2201,7 @@ static void touch_poll(lv_timer_t* /*timer*/) {
             int ady = iy - s_sy; if (ady < 0) ady = -ady;
             if (adx > 32 || ady > 32) s_moved = true;
             if (g_wifi_list_open) {
+                int old_row0 = s_wifi_scroll_px / 32;
                 int dy = iy - s_ly;
                 s_wifi_scroll_px -= dy;
                 s_ly = iy;
@@ -2208,9 +2210,11 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                 if (s_wifi_scroll_px < 0) s_wifi_scroll_px = 0;
                 if (s_wifi_scroll_px > max_scroll) s_wifi_scroll_px = max_scroll;
                 if (adx > 12 || ady > 12) s_moved = true;
-                int W = (int)lv_display_get_horizontal_resolution(lv_display_get_default());
-                int H = (int)lv_display_get_vertical_resolution(lv_display_get_default());
-                wifi_list_refresh(W, H);
+                if ((s_wifi_scroll_px / 32) != old_row0) {
+                    int W = (int)lv_display_get_horizontal_resolution(lv_display_get_default());
+                    int H = (int)lv_display_get_vertical_resolution(lv_display_get_default());
+                    wifi_list_refresh(W, H);
+                }
             } else if (g_set_open) {
                 if (s_act == 1) {
                     settings_preview_vol_ui(slider_pct_from_x(g_vol_track_bg, ix));
@@ -2715,7 +2719,6 @@ static void serve_web_page_impl(int fd) {
 static volatile int s_wifi_scan_state = 0; // 0=idle 1=scanning 2=done
 static volatile int s_wifi_ev_num = 0;
 static wifi_ap_record_t s_wifi_scan_aps[12];
-static int s_wifi_scan_cnt = 0;
 static char s_wifi_last_err[64] = "";
 
 // 由 esp-wifi-connect/wifi_station.cc 的 HandleScanResult() 在消费扫描结果时调用。
