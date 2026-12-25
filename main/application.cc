@@ -65,7 +65,9 @@ Application::~Application() {
 bool Application::SetDeviceState(DeviceState state) { return state_machine_.TransitionTo(state); }
 
 void Application::Initialize() {
+    nav_diag_mark(58, 0);
     auto& board = Board::GetInstance();
+    nav_diag_mark(59, 0);
     SetDeviceState(kDeviceStateStarting);
 
     // Setup the display

@@ -21,8 +21,12 @@ static volatile uint32_t s_ram_diag[64 * 3];
 static volatile uint32_t s_ram_diag_pos = 0;
 
 extern "C" void nav_diag_mark(int step, uint32_t arg) {
+    uint32_t key = 0xA5000000u | ((uint32_t)step & 0xFFFFu);
+    for (int k = 0; k < 64; ++k) {
+        if (s_ram_diag[k * 3] == key) return; // 同一 stage 只保留首次记录，避免热路径回调冲掉开机轨迹
+    }
     uint32_t i = s_ram_diag_pos % 64u;
-    s_ram_diag[i * 3] = 0xA5000000u | ((uint32_t)step & 0xFFFFu);
+    s_ram_diag[i * 3] = key;
     s_ram_diag[i * 3 + 1] = arg;
     s_ram_diag[i * 3 + 2] = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     s_ram_diag_pos = (i + 1u) % 64u;
