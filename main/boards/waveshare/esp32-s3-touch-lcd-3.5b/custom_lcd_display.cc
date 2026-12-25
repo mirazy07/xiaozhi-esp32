@@ -660,7 +660,7 @@ void CustomLcdDisplay::lvgl_port_flush_callback(lv_display_t *drv, const lv_area
                     first = false;
                 }
                 if (xSemaphoreTake(trans_done_sem, pdMS_TO_TICKS(80)) != pdTRUE) {
-                    s_flush_timeouts++;
+                    s_flush_timeouts = s_flush_timeouts + 1;
                     xSemaphoreGive(trans_done_sem); // 补回令牌，杜绝 DMA 丢中断导致 LVGL 永久死等
                 }
                 esp_lcd_panel_draw_bitmap(panel_handle, 0, py0, SW, py0 + nb, cur);
@@ -772,7 +772,7 @@ void CustomLcdDisplay::lvgl_port_flush_callback(lv_display_t *drv, const lv_area
             }
 
             if (xSemaphoreTake(trans_done_sem, pdMS_TO_TICKS(80)) != pdTRUE) {
-                s_flush_timeouts++;
+                s_flush_timeouts = s_flush_timeouts + 1;
                 xSemaphoreGive(trans_done_sem); // 超时自愈，杜绝 portMAX_DELAY 死锁
             }
             // printf("i: %d, x_draw_start: %d, x_draw_end: %d, y_draw_start: %d, y_draw_end: %d\r\n", i, x_draw_start, x_draw_end, y_draw_start, y_draw_end);
