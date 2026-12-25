@@ -5205,6 +5205,89 @@ void nav_panel_ble_diag_query(void) {
     nav_ble_send_diag_payload(b, 20);
 }
 
+extern "C" void nav_panel_ble_mem_query(void) {
+    multi_heap_info_t info;
+    memset(&info, 0, sizeof(info));
+    heap_caps_get_info(&info, MALLOC_CAP_INTERNAL);
+    size_t total_int = heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
+
+    static TaskStatus_t* s_ts = nullptr;
+    if (!s_ts) s_ts = (TaskStatus_t*)heap_caps_calloc(48, sizeof(TaskStatus_t), MALLOC_CAP_SPIRAM);
+
+    int ntasks = 0;
+    TaskStatus_t* ts = s_ts;
+#if configUSE_TRACE_FACILITY
+    if (ts) ntasks = (int)uxTaskGetSystemState(ts, 48, nullptr);
+#endif
+
+    auto put16 = [](uint8_t* d, uint16_t v) { d[0] = (uint8_t)(v & 0xff); d[1] = (uint8_t)(v >> 8); };
+    int internal_sum_b = 0;
+    for (int i = 0; i < ntasks; ++i) {
+        uintptr_t ba = (uintptr_t)ts[i].pxStackBase;
+        if (ba >= 0x3F800000u && ba < 0x40000000u) {
+            uint32_t sz = 0;
+#ifdef configRECORD_STACK_HIGH_ADDRESS
+#if configRECORD_STACK_HIGH_ADDRESS
+            sz = (uint32_t)((uintptr_t)ts[i].pxEndOfStack - ba);
+#endif
+#endif
+            if (sz > 0 && sz <= 131072u) internal_sum_b += (int)sz;
+        }
+    }
+    int npkts = (ntasks + 2) / 3;
+    uint8_t sb[24];
+    memset(sb, 0, sizeof(sb));
+    sb[0] = 0xF0; sb[1] = 0x06;
+    put16(sb + 2, (uint16_t)(total_int / 1024));
+    put16(sb + 4, (uint16_t)(info.total_free_bytes / 1024));
+    put16(sb + 6, (uint16_t)(info.minimum_free_bytes / 1024));
+    put16(sb + 8, (uint16_t)(info.largest_free_block / 1024));
+    put16(sb + 10, (uint16_t)(info.total_allocated_bytes / 1024));
+    put16(sb + 12, (uint16_t)(info.allocated_blocks & 0xffff));
+    put16(sb + 14, (uint16_t)(internal_sum_b / 1024));
+    sb[16] = (uint8_t)(ntasks & 0xff);
+    sb[17] = (uint8_t)(npkts & 0xff);
+    nav_ble_send_mem_payload(sb, sizeof(sb));
+    vTaskDelay(pdMS_TO_TICKS(4));
+
+    for (int p = 0; p < npkts; ++p) {
+        uint8_t pb[50];
+        memset(pb, 0, sizeof(pb));
+        pb[0] = (uint8_t)(0x80 | (p & 0x7f));
+        int base_i = p * 3;
+        int cnt = (ntasks - base_i >= 3) ? 3 : (ntasks - base_i);
+        if (cnt < 0) cnt = 0;
+        pb[1] = (uint8_t)cnt;
+        for (int k = 0; k < cnt; ++k) {
+            const TaskStatus_t& t = ts[base_i + k];
+            uint8_t* r = pb + 2 + k * 16;
+            uintptr_t ba = (uintptr_t)t.pxStackBase;
+            uint32_t sz = 0;
+#ifdef configRECORD_STACK_HIGH_ADDRESS
+#if configRECORD_STACK_HIGH_ADDRESS
+            sz = (uint32_t)((uintptr_t)t.pxEndOfStack - ba);
+#endif
+#endif
+            put16(r + 0, (uint16_t)(sz > 65535 ? 65535 : sz));
+            put16(r + 2, (uint16_t)(t.usStackHighWaterMark > 65535 ? 65535 : t.usStackHighWaterMark));
+            bool is_int = (ba >= 0x3F800000u && ba < 0x40000000u);
+            bool is_psram = (ba >= 0x3C000000u && ba < 0x3E000000u);
+            r[6] = (uint8_t)((is_int ? 1 : 0) | (is_psram ? 2 : 0));
+            r[7] = (uint8_t)(t.uxCurrentPriority & 0xff);
+            bool ended = false;
+            for (int j = 0; j < 8; ++j) {
+                if (ended) { r[8 + j] = 0; continue; }
+                char ch = t.pcTaskName ? t.pcTaskName[j] : 0;
+                if (ch == 0) { ended = true; r[8 + j] = 0; }
+                else if (ch < 32 || ch > 126) r[8 + j] = '?';
+                else r[8 + j] = (uint8_t)ch;
+            }
+        }
+        nav_ble_send_mem_payload(pb, (uint16_t)(2 + cnt * 16));
+        vTaskDelay(pdMS_TO_TICKS(4));
+    }
+}
+
 static void nav_tcp_task(void* /*arg*/) {
     const int MAX_CONN = 3;
     const int BUF_CAP  = 131072;
