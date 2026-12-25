@@ -124,6 +124,7 @@ static void ble_send_small(uint8_t type, const uint8_t* payload, uint16_t plen) 
     if (rc != 0) ESP_LOGD(TAG, "notify rc=%d", rc);
 }
 
+extern "C" void nav_panel_ble_diag_query(void);
 static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
     s_msg_ok = s_msg_ok + 1;
     s_last_rx_ms = now_ms_ble();

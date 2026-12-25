@@ -27,3 +27,11 @@ void nav_panel_ble_snapshot_ex(const char* turn, int dist, int speed, int alt, i
                                uint8_t progress, uint8_t eta_h, uint8_t eta_m);
 
 #endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+void nav_panel_ble_diag_query(void);
+#ifdef __cplusplus
+}
+#endif
