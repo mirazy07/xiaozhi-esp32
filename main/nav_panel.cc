@@ -302,6 +302,25 @@ static uint8_t*  g_set_wifi_buf  = nullptr;
 static uint8_t*  g_set_ip_buf    = nullptr;
 static int       g_set_wifi_stride = 220;
 static int       g_set_ip_stride   = 220;
+
+static lv_obj_t* g_set_scan_btn = nullptr;
+static uint8_t*  g_set_scan_buf = nullptr; static int g_set_scan_stride = 0;
+static lv_obj_t* g_wifi_list_layer = nullptr;
+static lv_obj_t* g_wifi_list_back = nullptr;
+static lv_obj_t* g_wifi_title_c = nullptr;
+static uint8_t*  g_wifi_title_buf = nullptr; static int g_wifi_title_stride = 0;
+static lv_obj_t* g_wifi_rows[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+static uint8_t*  g_wifi_row_buf[8] = {nullptr};
+static int       g_wifi_row_stride[8] = {0};
+static lv_obj_t* g_wifi_hint_c = nullptr;
+static uint8_t*  g_wifi_hint_buf = nullptr; static int g_wifi_hint_stride = 0;
+static bool      g_wifi_list_open = false;
+static char      s_wifi_hint[120] = "";
+static void wifi_list_hide(void);
+static void wifi_list_refresh(int W, int H);
+static void wifi_begin_scan(int W, int H);
+static void wifi_row_tap(int i, int W, int H);
+
 static lv_obj_t* g_music_cover_ring  = nullptr;
 static lv_obj_t* g_music_note_ph     = nullptr;
 static lv_obj_t* g_music_dot         = nullptr;
@@ -801,6 +820,12 @@ static lv_obj_t* make_rect(lv_obj_t* parent, int x, int y, int w, int h, uint32_
     lv_obj_set_style_border_width(o, 0, 0);
     lv_obj_set_style_pad_all(o, 0, 0);
     lv_obj_set_style_radius(o, radius, 0);
+    lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    return o;
+}
+
+static lv_obj_t* make_rect_simple(lv_obj_t* p, int x, int y, int w, int h, uint32_t bg, int rad) {
+    lv_obj_t* o = make_rect(p, x, y, w, h, bg, rad);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
     return o;
 }
@@ -3195,23 +3220,6 @@ static lv_obj_t* g_set_bri_fill = nullptr;
 static lv_obj_t* g_set_sig[4] = {nullptr, nullptr, nullptr, nullptr};
 static int g_set_vol_bar_w = 100;
 
-static lv_obj_t* g_set_scan_btn = nullptr;
-static uint8_t*  g_set_scan_buf = nullptr; static int g_set_scan_stride = 0;
-static lv_obj_t* g_wifi_list_layer = nullptr;
-static lv_obj_t* g_wifi_list_back = nullptr;
-static lv_obj_t* g_wifi_title_c = nullptr;
-static uint8_t*  g_wifi_title_buf = nullptr; static int g_wifi_title_stride = 0;
-static lv_obj_t* g_wifi_rows[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-static uint8_t*  g_wifi_row_buf[8] = {nullptr};
-static int       g_wifi_row_stride[8] = {0};
-static lv_obj_t* g_wifi_hint_c = nullptr;
-static uint8_t*  g_wifi_hint_buf = nullptr; static int g_wifi_hint_stride = 0;
-static bool      g_wifi_list_open = false;
-static char      s_wifi_hint[120] = "";
-static void wifi_list_hide(void);
-static void wifi_list_refresh(int W, int H);
-static void wifi_begin_scan(int W, int H);
-static void wifi_row_tap(int i, int W, int H);
 
 static int g_set_bri_bar_w = 100;
 
@@ -3643,12 +3651,6 @@ static const char* LCH_LABELS[8] = {
 static const char* LCH_EN[8] = {
     "XIAOZHI", "MUSIC", "PHOTOS", "NAV", "SETTING", "UPLOAD", "RESCAN", "SYSTEM"
 };
-
-static lv_obj_t* make_rect_simple(lv_obj_t* p, int x, int y, int w, int h, uint32_t bg, int rad) {
-    lv_obj_t* o = make_rect(p, x, y, w, h, bg, rad);
-    lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-    return o;
-}
 
 static void ensure_xz_back_btn(lv_obj_t* scr) {
     if (!scr || g_xz_back_btn) return;
