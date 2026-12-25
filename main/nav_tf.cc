@@ -779,6 +779,8 @@ void nav_tf_start_from_ui(int cmd) {
 void nav_tf_yield_to_phone(void) {
     tf_session.store(false);
     tf_playing.store(false);
+    tf_cmd.store(0);
+    tf_ui_dismiss.store(true);
     tf_change_seq.fetch_add(1);
 }
 
@@ -1814,48 +1816,24 @@ void nav_tf_status_fields(char* out, int out_sz) {
 static void register_tf_mcp_tools(void) {
     McpServer::GetInstance().AddTool(
         "self.music.play",
-        "播放音乐并打开音乐播放界面。当用户说“播放音乐”“放首歌”“来首歌”“听首歌”“播放xxx”时调用。",
+        "播放/继续手机音乐并打开副屏音乐界面。副屏只作显示与遥控，喇叭不外放歌曲。当用户说“播放音乐”“放首歌”“来首歌”“听首歌”时调用。",
         PropertyList({
             Property("keyword", kPropertyTypeString, std::string(""))
         }),
-        [](const PropertyList& properties) -> ReturnValue {
-            std::string kw = properties["keyword"].value<std::string>();
-            // 延迟标记：结合 audio_bus_free_for_music 的小智说话状态判断，确保 TTS 说完再唱歌
-            tf_voice_wait_until.store(tf_now_ms() + 1800);
-
-            int target_idx = 0;
-            bool matched = false;
-            if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(800)) == pdTRUE) {
-                if (!kw.empty()) matched = tf_find_track_by_keyword(kw, &target_idx);
-                xSemaphoreGive(g_sd_mux);
-            }
-            if (!kw.empty() && !matched && g_sd_ok.load() && g_n_songs > 0) {
-                // 没匹配到指定歌名但 TF 里有歌：直接播放当前曲并口头说明
-            }
-            bool ok = tf_start_track(matched ? target_idx : tf_cur_idx.load(), matched || tf_cur_idx.load() >= g_n_songs, false);
-            if (ok) {
-                tf_voice_wait_until.store(tf_now_ms() + 1800);
-                return std::string("正在为你播放本地 TF 卡音乐：" + std::string(nav_tf_title()) + "。");
-            }
-            // TF 无歌曲：若手机蓝牙已连则打开音乐页并发手机播放指令
-            if (nav_music_phone_connected_bridge()) {
-                nav_music_open_manual_bridge();
-                nav_music_send_phone_cmd_bridge(2);
-                return std::string("TF 卡里还没有歌曲，已打开音乐界面并尝试让手机蓝牙播放音乐。");
-            }
+        [](const PropertyList&) -> ReturnValue {
+            if (tf_session.load()) nav_tf_yield_to_phone();
             nav_music_open_manual_bridge();
-            return std::string("音乐界面已打开，但 TF 卡还没有歌曲。请插入 FAT32 格式的 TF 卡并在 music 文件夹放入 MP3，或告诉我连手机播放。");
+            if (nav_music_phone_connected_bridge()) {
+                nav_music_send_phone_cmd_bridge(2);
+                return std::string("已让手机播放音乐，副屏同步显示封面与歌词（副屏喇叭不外放）。");
+            }
+            return std::string("副屏音乐遥控仅控制手机或车机播放，请先用手机音乐 App 播放或连接蓝牙。");
         });
 
-    McpServer::GetInstance().AddTool(
-        "self.music.pause",
+    "self.music.pause",
         "暂停当前播放的音乐（保留播放界面和歌曲信息）。当用户说“暂停音乐”“暂停一下”时调用。",
         PropertyList(),
         [](const PropertyList&) -> ReturnValue {
-            if (tf_session.load()) {
-                tf_playing.store(false);
-                return std::string("已暂停本地音乐。");
-            }
             nav_music_send_phone_cmd_bridge(2);
             return std::string("已发送暂停指令。");
         });
@@ -1865,12 +1843,6 @@ static void register_tf_mcp_tools(void) {
         "播放下一首音乐。当用户说“下一首”“切歌”“换一首”时调用。",
         PropertyList(),
         [](const PropertyList&) -> ReturnValue {
-            if (tf_session.load() || g_n_songs > 0) {
-                tf_start_track(0, false, false);
-                nav_tf_music_cmd(3);
-                tf_playing.store(true);
-                return std::string("已切换到下一首。");
-            }
             nav_music_send_phone_cmd_bridge(3);
             return std::string("已切换手机音乐到下一首。");
         });
@@ -1880,12 +1852,6 @@ static void register_tf_mcp_tools(void) {
         "播放上一首音乐。当用户说“上一首”“上一曲”时调用。",
         PropertyList(),
         [](const PropertyList&) -> ReturnValue {
-            if (tf_session.load() || g_n_songs > 0) {
-                tf_start_track(0, false, false);
-                nav_tf_music_cmd(1);
-                tf_playing.store(true);
-                return std::string("已切换到上一首。");
-            }
             nav_music_send_phone_cmd_bridge(1);
             return std::string("已切换手机音乐到上一首。");
         });

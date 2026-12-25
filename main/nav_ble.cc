@@ -264,10 +264,44 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
         else nav_settings_toggle();
         return;
     }
+    if (type == 0x17) {
+        // 水系/绿地/建筑/街区多边形场景（由 nav_panel 内部加锁写入 PSRAM MapScene）
+        if (len >= 1) nav_panel_ble_areas(p, (int)len);
+        return;
+    }
+    if (type == 0x18) {
+        // 完整天气固定 322B 帧
+        if (len >= 322) nav_panel_ble_weather(p, (int)len);
+        return;
+    }
+    if (type == 0x19) {
+        // UI 远程指令：0关天气 1开天气 2切天气子页 4开仪表圆环页 5关仪表页
+        if (len >= 1) nav_panel_ble_ui_cmd(p[0]);
+        return;
+    }
+    if (type == 0x1A) {
+        // 媒体进度与手机音量：[pos_ms u32, dur_ms u32, vol_pct u8]
+        if (len >= 9) {
+            uint32_t pos = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+            uint32_t dur = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+            nav_panel_ble_media_state(pos, dur, (int)p[8]);
+        }
+        return;
+    }
+    if (type == 0x1B) {
+        // 副屏显示配置：[theme, bri, flags(bit0北朝上 bit1清爽), trail(0变灰1擦除), area_mask]
+        if (len >= 5) nav_panel_ble_cfg(p);
+        return;
+    }
 }
 
 void nav_ble_send_music_cmd(uint8_t cmd) {
     ble_send_small(0x15, &cmd, 1);
+}
+
+void nav_ble_send_music_cmd_arg(uint8_t cmd, uint8_t arg) {
+    uint8_t b[2] = {cmd, arg};
+    ble_send_small(0x15, b, 2);
 }
 
 static void feed_frame(const uint8_t* data, size_t len) {
