@@ -26,6 +26,7 @@ extern "C" void nav_diag_mark(int step, uint32_t arg);
 #include <atomic>
 #include <time.h>
 void custom_lcd_apply_stopwatch_home(void);
+extern "C" const char* nav_xiaozhi_status_text(void);
 #include "settings.h"
 #include "nav_imu.h"
 
@@ -39,6 +40,7 @@ void custom_lcd_apply_stopwatch_home(void);
 #include "esp_event.h"
 #include <stdlib.h>
 #include "esp_netif.h"
+#include "esp_sntp.h"
 #include <ssid_manager.h>
 #include "board.h"
 #include "application.h"
@@ -3237,6 +3239,27 @@ static void nav_poll(lv_timer_t* /*timer*/) {
         esp_wifi_set_ps(WIFI_PS_NONE);
     }
 
+    // 小智云激活看门狗：OTA/激活流程未能在 20s 内完成时，自动退回空闲态，
+    // 避免小智页永久停在「正在初始化...」；不影响 BLE 导航与 8 套地图主题。
+    if (tick_cnt % 7 == 1) {
+        static uint32_t s_act_since = 0;
+        static bool s_act_rescued = false;
+        DeviceState st = Application::GetInstance().GetDeviceState();
+        uint32_t nowm = now_ms();
+        if (st == kDeviceStateActivating || st == kDeviceStateStarting) {
+            if (!s_act_since) s_act_since = nowm;
+            if (!s_act_rescued && s_act_since && (nowm - s_act_since) > 20000) {
+                s_act_rescued = true;
+                Application::GetInstance().SetDeviceState(kDeviceStateIdle);
+                Display* dd = Board::GetInstance().GetDisplay();
+                if (dd) dd->SetStatus("小智待激活 · 导航正常");
+                ESP_LOGI(TAG, "xiaozhi activation watchdog -> idle");
+            }
+        } else {
+            s_act_since = 0;
+        }
+    }
+
     if (!g_ready || !g_layer) return;
     lch_poll_body();
 
@@ -3830,18 +3853,29 @@ static void process_request(int fd, const char* req, int req_len) {
         static char r[1280];
         static char tf_f[160];
         nav_tf_status_fields(tf_f, sizeof(tf_f));
+        const char* xraw = nav_xiaozhi_status_text();
+        char xs[64];
+        int xi = 0;
+        for (const char* p = xraw; p && *p && xi < (int)sizeof(xs) - 1; ++p) {
+            xs[xi++] = (*p == '"' || *p == '\\') ? ' ' : *p;
+        }
+        xs[xi] = '\0';
+        time_t tn = time(nullptr);
+        struct tm tti;
+        int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
             "{\"ok\":true,\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
-            "\"dev_state\":%d,\"map_th\":%d,\"ui_light\":%d%s}",
+            "\"dev_state\":%d,\"map_th\":%d,\"ui_light\":%d,\"xiao_status\":\"%s\",\"heap\":%u,\"time_ok\":%d%s}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
             (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
             (unsigned long)t_ok, (unsigned long)t_err, (unsigned long)t_fr, t_lx, t_ly, (int)g_slider_drag_act, (int)g_music_open, (int)g_music_manual, (int)g_north_up, (unsigned long)g_music_rx_cnt, (int)strlen(g_music_title), (int)g_home_lch_mode, g_nav_ble_init_rc, g_nav_ble_adv_rc, g_nav_ble_sync_cnt, g_nav_ble_int_free, g_nav_ble_int_blk,
-            (int)Application::GetInstance().GetDeviceState(), g_map_preset_idx, (int)g_ui_light, tf_f);
+            (int)Application::GetInstance().GetDeviceState(), g_map_preset_idx, (int)g_ui_light,
+            xs, (unsigned)esp_get_free_heap_size(), (int)time_ok, tf_f);
         if (n < 0 || n > (int)sizeof(r)) n = (int)sizeof(r);
         send_all_blocking(fd, r, n);
         return;
@@ -4765,6 +4799,7 @@ static void rebuild_all_layers_for_theme(int W, int H) {
     s_pending_push_target = 0;
     g_alt_val_c = g_temp_val_c = g_map_theme_btn = g_map_theme_lab = nullptr;
     g_speed_bar_fill = g_lch_date_lbl = g_lch_dot = g_lch_imu_btn = nullptr;
+    g_lch_clk = g_lch_stat_c = nullptr;
     g_lean_imu_dot = g_lean_imu_lbl = g_lean_num_lbl = g_lean_stat_lbl = nullptr;
     g_lean_g_lbl = g_lean_lat_lbl = g_lean_long_lbl = g_lean_maxg_lbl = nullptr;
     g_lean_cal_btn = g_lean_back_btn = g_set_imu_btn = g_music_like_btn = nullptr;
@@ -4874,7 +4909,8 @@ static const char* LCH_EN[8] = {
 
 static void ensure_xz_back_btn(lv_obj_t* scr) {
     if (!scr || g_xz_back_btn) return;
-    g_xz_back_btn = make_rect_simple(scr, 12, 8, 98, 32, MC_CARD, 16);
+    // 置于横屏逻辑左下角：竖持（USB 朝上）时正好是物理左上角，避开左上角的 WiFi 状态图标
+    g_xz_back_btn = make_rect_simple(scr, 12, HOME_H - 44, 98, 32, MC_CARD, 16);
     moto_style_obj(g_xz_back_btn, MC_CARD, MC_GRAF, 1, 16);
     moto_make_cjk(g_xz_back_btn, 4, 2, 90, 28, "< 桌面", MC_WHITE, MC_CARD, true, true, nullptr, nullptr);
     lv_obj_add_flag(g_xz_back_btn, LV_OBJ_FLAG_HIDDEN);
@@ -4909,10 +4945,12 @@ static void build_launcher_layer(lv_obj_t* scr) {
     lv_label_set_long_mode(g_lch_stat_c, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_pad_top(g_lch_stat_c, 2, 0);
 
-    // 4x2 毛玻璃圆角胶囊功能卡 (109x80, r=20)
+    // 4x2 毛玻璃圆角胶囊功能卡 (109x80, r=20)：按屏宽精确对称居中，左右留白相等
+    const int tile_w = 109, tile_gap = 6;
+    const int grid_x = (HOME_W - (4 * tile_w + 3 * tile_gap)) / 2;
     for (int i = 0; i < 8; i++) {
         int col = i % 4, row = i / 4;
-        int x = 14 + col * 115;
+        int x = grid_x + col * (tile_w + tile_gap);
         int y = row == 0 ? 110 : 196;
         g_lch_tiles[i] = make_rect_simple(g_lch_layer, x, y, 109, 80, 0x0E1520u, 20);
         glass_style(g_lch_tiles[i], 0x0E1520u, MC_GRAF, 20, LV_OPA_80);
@@ -4926,7 +4964,7 @@ static void build_launcher_layer(lv_obj_t* scr) {
         make_vec_icon(ring, 6, 6, 28, 28, icon_id, (accent == MC_ICE) ? MC_ICE : 0xE8F0FFu);
         s_vec_cfg[s_vec_cfg_cnt - 1].bg_hex = 0x162232u;
 
-        moto_make_cjk(g_lch_tiles[i], 2, 50, 105, 26, LCH_LABELS[i], MC_WHITE, 0x0E1520u,
+        moto_make_cjk(g_lch_tiles[i], 0, 50, tile_w, 26, LCH_LABELS[i], MC_WHITE, 0x0E1520u,
                       true, true, nullptr, nullptr);
     }
 
@@ -5214,6 +5252,16 @@ bool nav_music_phone_connected_bridge(void) {
 
 
 void nav_panel_init(void) {
+    // 独立 SNTP 校时：小智 OTA 的 server_time 依赖 HTTPS 成功，而 HTTPS 证书校验又依赖正确时间，
+    // 会形成死锁（表现为主页时钟 --:--、日期 --、小智卡在激活）。此处用 UDP NTP 先解开。
+    setenv("TZ", "CST-8", 1);
+    tzset();
+    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "ntp.aliyun.com");
+    esp_sntp_setservername(1, "time.cloudflare.com");
+    esp_sntp_setservername(2, "pool.ntp.org");
+    esp_sntp_init();
+
     (void)esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, on_wifi_scan_done, nullptr, nullptr);
     g_nav_mux = xSemaphoreCreateMutex();
     g_map_mux = xSemaphoreCreateMutex();

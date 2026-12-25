@@ -14,6 +14,7 @@ public:
     bool SetEmotion(const char* emotion) override;
     void SetStatus(const char* status) override;
     void ApplyStopwatchHomeStyle();
+    const char* GetStatusText() const { return status_label_ ? lv_label_get_text(status_label_) : ""; }
 private:
     static void grok_timer_cb(lv_timer_t* t);
     static bool lvgl_port_flush_io_ready_callback(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx);

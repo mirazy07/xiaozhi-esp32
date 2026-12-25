@@ -41,6 +41,10 @@ void custom_lcd_apply_stopwatch_home(void) {
     if (s_custom_lcd_self) s_custom_lcd_self->ApplyStopwatchHomeStyle();
 }
 
+extern "C" const char* nav_xiaozhi_status_text(void) {
+    return s_custom_lcd_self ? s_custom_lcd_self->GetStatusText() : "";
+}
+
 // ---------------------------------------------------------------------------
 // StopWatch 小智主界面 + GrokBot 动态表情（借鉴 Ocean-lhy/xiaozhi-esp32 dev-grokbot）
 // 原版 360x360 GBZ1 atlas -> 离线转 128x128 16 级灰度 RLE16（24 片段，内嵌 rodata）
