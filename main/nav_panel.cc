@@ -11,6 +11,8 @@
 // ============================================================================
 
 #include "nav_panel.h"
+#include <errno.h>
+#include <lwip/errno.h>
 #include "nav_ui_assets.h"
 #include "nav_web_html.h"
 #include "nav_ble.h"
@@ -4964,7 +4966,7 @@ static void process_request(int fd, const char* req, int req_len) {
             g_bri_target_ui = sb ? (int)sb->brightness() : -1;
         }
         // nav_tcp_task 单任务串行处理，静态缓冲避免 -Werror=frame-larger-than=1536
-        static char r[1800];
+        static char r[2048];
         static char tf_f[160];
         nav_tf_status_fields(tf_f, sizeof(tf_f));
         const char* xraw = nav_xiaozhi_real_status();
@@ -4988,7 +4990,7 @@ static void process_request(int fd, const char* req, int req_len) {
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
             "\"dev_state\":%d,\"map_th\":%d,\"ui_light\":%d,\"xiao_status\":\"%s\",\"heap\":%u,\"time_ok\":%d,\"mc\":%d,\"ml\":%d,"
-            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"dash_open\":%d%s}",
+            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"nst\":%d%s}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
             (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
@@ -4997,7 +4999,7 @@ static void process_request(int fd, const char* req, int req_len) {
             xs, (unsigned)esp_get_free_heap_size(), (int)time_ok,
             (int)g_music_has_cover, (int)strlen(g_music_lyric),
             (unsigned long)g_ui_hb, ac, mqtt_cfg, ws_cfg, (unsigned long)nav_lcd_flush_timeouts(), ou,
-            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, (int)g_dash_open, tf_f);
+            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_nav_init_stage, tf_f);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;
@@ -5134,23 +5136,91 @@ static void process_request(int fd, const char* req, int req_len) {
 }
 
 // 非阻塞轮询服务器：任何预连接/半开连接都不会卡死主循环
+volatile int g_tcp_created = 0;
+volatile int g_tcp_listen_ok = 0;
+volatile int g_tcp_sock_err = 0;
+volatile int g_tcp_bind_err = 0;
+volatile int g_tcp_bound_port = 0;
+volatile int g_nav_init_stage = 0;
+volatile int g_nav_init_done = 0;
+volatile int g_lvgl_timers_ok = 0;
+volatile int g_app_main_after_init = 0;
+
+void nav_panel_ble_diag_query(void) {
+    uint8_t b[16];
+    memset(b, 0, sizeof(b));
+    b[0] = 0x44; // v40.4 诊断协议标识
+    b[1] = (uint8_t)g_tcp_created;
+    b[2] = (uint8_t)g_tcp_listen_ok;
+    b[3] = (uint8_t)(g_tcp_sock_err & 0xff);
+    b[4] = (uint8_t)(g_tcp_bind_err & 0xff);
+    b[5] = (uint8_t)g_lvgl_timers_ok;
+    b[6] = (uint8_t)g_nav_init_done;
+    b[7] = (uint8_t)g_app_main_after_init;
+    uint16_t hb16 = (uint16_t)(g_ui_hb & 0xffff);
+    b[8] = (uint8_t)(hb16 & 0xff); b[9] = (uint8_t)(hb16 >> 8);
+    uint16_t ikb = (uint16_t)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
+    uint16_t pkb = (uint16_t)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
+    b[10] = (uint8_t)(ikb & 0xff); b[11] = (uint8_t)(ikb >> 8);
+    b[12] = (uint8_t)(pkb & 0xff); b[13] = (uint8_t)(pkb >> 8);
+    uint16_t bport = (uint16_t)g_tcp_bound_port;
+    b[14] = (uint8_t)(bport & 0xff); b[15] = (uint8_t)(bport >> 8);
+    nav_ble_send_diag_payload(b, 16);
+}
+
 static void nav_tcp_task(void* /*arg*/) {
     const int MAX_CONN = 3;
-    const int BUF_CAP  = 204800;
-    int sfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sfd < 0) { ESP_LOGE(TAG, "socket failed"); vTaskDelete(nullptr); return; }
-
-    int opt = 1;
-    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(NAV_PORT);
-    if (bind(sfd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        ESP_LOGE(TAG, "bind failed"); close(sfd); vTaskDelete(nullptr); return;
+    const int BUF_CAP  = 131072;
+    int sfd = -1;
+    for (int attempt = 0; ; ++attempt) {
+        sfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (sfd < 0) {
+            g_tcp_sock_err = (int)errno;
+            ESP_LOGE(TAG, "socket failed errno=%d, retry in 2s", (int)errno);
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+        int opt = 1;
+        setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(NAV_PORT);
+        if (bind(sfd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+            g_tcp_bind_err = (int)errno;
+            close(sfd); sfd = -1;
+            // 前 5 次死磕 8080，仍失败则同时尝试 8081 兜底（双 socket 共存）
+            ESP_LOGE(TAG, "bind 8080 failed errno=%d attempt=%d", g_tcp_bind_err, attempt);
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            if (attempt >= 5) {
+                int s2 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if (s2 >= 0) {
+                    int o2 = 1;
+                    setsockopt(s2, SOL_SOCKET, SO_REUSEADDR, &o2, sizeof(o2));
+                    struct sockaddr_in a2;
+                    memset(&a2, 0, sizeof(a2));
+                    a2.sin_family = AF_INET; a2.sin_addr.s_addr = htonl(INADDR_ANY);
+                    a2.sin_port = htons(8081);
+                    if (bind(s2, (struct sockaddr*)&a2, sizeof(a2)) == 0 && listen(s2, 8) == 0) {
+                        sfd = s2;
+                        g_tcp_bound_port = 8081;
+                        break;
+                    }
+                    close(s2);
+                }
+            }
+            continue;
+        }
+        if (listen(sfd, 8) == 0) {
+            g_tcp_bound_port = NAV_PORT;
+            break;
+        }
+        g_tcp_bind_err = (int)errno;
+        close(sfd); sfd = -1;
+        vTaskDelay(pdMS_TO_TICKS(1500));
     }
-    listen(sfd, 8);
+    g_tcp_listen_ok = 1;
 
     int nb_mode = 1;
     lwip_ioctl(sfd, FIONBIO, &nb_mode);
@@ -6524,10 +6594,45 @@ static void nav_ui_watchdog_task(void* arg) {
     }
 }
 
+static void nav_tcp_init_check_task(void* /*arg*/) {
+    for (int i = 0; i < 30; ++i) {
+        if (g_tcp_created) break;
+        if (xTaskCreate(nav_tcp_task, "nav_tcp", 6144, nullptr, 5, nullptr) == pdPASS) {
+            g_tcp_created = 2;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+    vTaskDelete(nullptr);
+}
+
+static bool setup_nav_lvgl_timers_locked(void) {
+    if (g_lvgl_timers_ok) return true;
+    if (!lvgl_port_lock(3000)) return false;
+    lv_timer_t* bt = lv_timer_create(build_layer, 1000, nullptr);
+    lv_timer_set_repeat_count(bt, 1);
+    lv_timer_create(nav_poll, 150, nullptr);
+    lv_timer_create(touch_poll, 50, nullptr);
+    lv_timer_create(weather_poll, 120, nullptr);
+    lv_timer_create(dash_poll, 100, nullptr);
+    lv_timer_create(music_live_poll, 100, nullptr);
+    lv_timer_create(settings_poll, 500, nullptr);
+    lvgl_port_unlock();
+    g_lvgl_timers_ok = 1;
+    g_nav_init_stage = 3;
+    return true;
+}
+
+static void nav_lvgl_init_retry_task(void* /*arg*/) {
+    for (int i = 0; i < 120; ++i) {
+        if (setup_nav_lvgl_timers_locked()) break;
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    vTaskDelete(nullptr);
+}
+
 void nav_panel_init(void) {
     xTaskCreate(nav_ui_watchdog_task, "nav_ui_wd", 3072, nullptr, 4, nullptr);
-    // 独立 SNTP 校时：小智 OTA 的 server_time 依赖 HTTPS 成功，而 HTTPS 证书校验又依赖正确时间，
-    // 会形成死锁（表现为主页时钟 --:--、日期 --、小智卡在激活）。此处用 UDP NTP 先解开。
     setenv("TZ", "CST-8", 1);
     tzset();
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
@@ -6542,19 +6647,24 @@ void nav_panel_init(void) {
     memset(&g_nav, 0, sizeof(g_nav));
     g_map = (MapScene*)heap_caps_calloc(1, sizeof(MapScene), MALLOC_CAP_SPIRAM);
     if (g_map) g_map->mpp = 2.2f;
+    g_nav_init_stage = 1;
 
-    lvgl_port_lock(portMAX_DELAY);
-    lv_timer_t* bt = lv_timer_create(build_layer, 1000, nullptr);
-    lv_timer_set_repeat_count(bt, 1);
-    lv_timer_create(nav_poll, 150, nullptr);
-    lv_timer_create(touch_poll, 50, nullptr);
-    lv_timer_create(weather_poll, 120, nullptr);
-    lv_timer_create(dash_poll, 100, nullptr);
-    lv_timer_create(music_live_poll, 100, nullptr);
-    lv_timer_create(settings_poll, 500, nullptr);
-    lvgl_port_unlock();
-    nav_diag_mark(21, 0);
+    // 1) 先启动 HTTP 服务（绝不依赖 LVGL 锁或 app.Run 时序），确保 8080 第一时间可连
+    BaseType_t ok = xTaskCreate(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr);
+    if (ok != pdPASS) {
+        ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
+        if (ok == pdPASS) g_tcp_created = 3;
+    } else {
+        g_tcp_created = 1;
+    }
+    g_nav_init_stage = 2;
 
+    // 2) 有界获取 LVGL 锁创建定时器；若暂时拿不到则后台重试，绝不阻塞 app_main -> app.Run()（小智激活主循环）
+    if (!setup_nav_lvgl_timers_locked()) {
+        xTaskCreate(nav_lvgl_init_retry_task, "nav_lv_init", 4096, nullptr, 4, nullptr);
+    }
+
+    // 3) 注册 MCP 工具（纯内存操作不阻塞）
     McpServer::GetInstance().AddTool(
         "self.nav.start",
         "打开车载导航副屏界面。当用户说“开始导航”“打开导航”时调用。静默执行，不要口头播报任何说明。",
@@ -6594,12 +6704,10 @@ void nav_panel_init(void) {
             return std::string("已退出导航。");
         });
 
-    nav_diag_mark(20, 1);
-    xTaskCreate(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr);
-    // nav_ble_init 已提前在 app_main 的 WiFi/音频初始化之前完成
-    // 延迟 8 秒初始化 TF 卡模块，确保 WiFi/BLE/HTTP 先完全上线（由 nav_tf_init 内部任务完成延迟）
-    nav_diag_mark(24, 0);
+
+    g_nav_init_done = 1;
+    g_nav_init_stage = 5;
+    xTaskCreate(nav_tcp_init_check_task, "nav_tcp_chk", 3072, nullptr, 3, nullptr);
     nav_tf_init();
-    nav_diag_mark(25, 0);
     ESP_LOGI(TAG, "nav panel initialized");
 }

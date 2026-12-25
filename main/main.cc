@@ -54,6 +54,7 @@ extern "C" void app_main(void)
     nav_ble_init();
     nav_diag_mark(23, 0);
     nav_panel_init();   // 导航覆盖层：8080 接收手机推送 + LVGL 导航页
+    { extern volatile int g_app_main_after_init; g_app_main_after_init = 1; }
     nav_diag_mark(13, 0);
     nav_diag_mark(16, 0);
     app.Run();  // This function runs the main event loop and never returns
