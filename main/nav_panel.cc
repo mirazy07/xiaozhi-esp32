@@ -35,7 +35,10 @@ void custom_lcd_apply_stopwatch_home(void);
 #include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "esp_wifi.h"
+#include "esp_event.h"
+#include <stdlib.h>
 #include "esp_netif.h"
+#include <ssid_manager.h>
 #include "board.h"
 #include "audio_codec.h"
 #include "backlight.h"
@@ -198,6 +201,7 @@ static lv_obj_t* g_turn_prog_fill = nullptr;
 static lv_obj_t*  g_scale_line = nullptr;
 static lv_obj_t*  g_scale_tick2 = nullptr;
 static lv_obj_t*  g_scale_lab  = nullptr;
+static uint8_t*   g_scale_buf = nullptr; static int g_scale_stride = 0;
 static int        g_scale_m    = 50;
 static float      g_cur_ppm    = 1.0f;
 static uint32_t   g_music_rx_cnt = 0;
@@ -232,13 +236,16 @@ static int       g_music_state_stride = 110;
 static bool      g_music_open    = false;
 static bool      g_music_playing = false;
 static lv_obj_t* g_music_src_lbl = nullptr;
+static uint8_t*  g_music_src_buf = nullptr; static int g_music_src_stride = 0;
 static lv_obj_t* g_music_prog_bg = nullptr;
 static lv_obj_t* g_music_prog_fill = nullptr;
 static lv_obj_t* g_music_time_lbl = nullptr;
+static uint8_t*  g_music_time_buf = nullptr; static int g_music_time_stride = 0;
 static lv_obj_t* g_nav_home_btn = nullptr;
 static lv_obj_t* g_lch_layer = nullptr;
 static lv_obj_t* g_lch_tiles[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 static lv_obj_t* g_lch_clk = nullptr;
+static uint8_t*  g_lch_clk_buf = nullptr; static int g_lch_clk_stride = 0;
 static uint8_t*  g_lch_stat_buf = nullptr;
 static int       g_lch_stat_stride = 0;
 static lv_obj_t* g_lch_stat_c = nullptr;
@@ -777,19 +784,6 @@ static void apply_home_wallpaper(lv_obj_t* scr) {
 // ---------------------------------------------------------------------------
 // 控件构建（320x480 竖屏逻辑坐标，flush 旋正到物理玻璃）
 // ---------------------------------------------------------------------------
-static lv_obj_t* make_label(lv_obj_t* parent, const char* text,
-                            int x, int y, int w, int h, uint32_t hex_color, const lv_font_t* font) {
-    lv_obj_t* lab = lv_label_create(parent);
-    lv_label_set_text(lab, text);
-    lv_obj_set_pos(lab, x, y);
-    lv_obj_set_size(lab, w, h);
-    lv_obj_set_style_text_color(lab, lv_color_hex(hex_color), 0);
-    lv_obj_set_style_text_opa(lab, LV_OPA_COVER, 0);
-    lv_obj_set_style_text_font(lab, font, 0);
-    lv_obj_set_style_pad_all(lab, 0, 0);
-    return lab;
-}
-
 static lv_obj_t* make_img(lv_obj_t* parent, const NavBmp& b, int x, int y) {
     lv_obj_t* im = lv_image_create(parent);
     lv_image_set_src(im, b.dsc);
@@ -909,6 +903,7 @@ static void moto_cjk_center(uint16_t* dst, int stride, int w, int h,
     // 先量宽与垂直边界
     const char* p = txt;
     int tw = 0, min_oy = 0, max_bot = 0;
+    bool first_glyph = true;
     while (*p) {
         uint32_t cp = utf8_next(&p);
         if (cp < 32) continue;
@@ -917,7 +912,7 @@ static void moto_cjk_center(uint16_t* dst, int stride, int w, int h,
         tw += g->adv;
         if (g->h > 0) {
             int b0 = g->oy, b1 = g->oy + g->h;
-            if (tw == g->adv && min_oy == 0 && max_bot == 0) { min_oy = b0; max_bot = b1; }
+            if (first_glyph) { min_oy = b0; max_bot = b1; first_glyph = false; }
             else {
                 if (b0 < min_oy) min_oy = b0;
                 if (b1 > max_bot) max_bot = b1;
@@ -990,7 +985,7 @@ static void moto_draw_lyric(uint16_t* dst, int stride, int w, int h, const char*
 }
 
 // ---- 纯矢量图标（LV_EVENT_DRAW_MAIN 原生 lv_draw_*，带抗锯齿与圆角线帽） ----
-struct VecIconCfg { int id; uint32_t hex; };
+struct VecIconCfg { int id; uint32_t hex; uint32_t bg_hex; };
 static VecIconCfg s_vec_cfg[512];
 static int s_vec_cfg_cnt = 0;
 
@@ -1015,10 +1010,20 @@ static void vdisc(lv_layer_t* layer, lv_color_t col, float cx, float cy, float d
     d.bg_color = col;
     d.bg_opa = LV_OPA_COVER;
     d.border_opa = LV_OPA_TRANSP;
-    int x1 = (int)(cx - dia * 0.5f + 0.5f), y1 = (int)(cy - dia * 0.5f + 0.5f);
-    int x2 = (int)(cx + dia * 0.5f + 0.5f), y2 = (int)(cy + dia * 0.5f + 0.5f);
-    lv_area_t a = {x1, y1, x2, y2};
+    int sz = (int)(dia + 0.5f);
+    if (sz < 1) sz = 1;
+    int icx = (int)(cx + 0.5f), icy = (int)(cy + 0.5f);
+    int x1 = icx - sz / 2, y1 = icy - sz / 2;
+    lv_area_t a = {x1, y1, x1 + sz - 1, y1 + sz - 1};
     lv_draw_rect(layer, &d, &a);
+}
+
+// 圆环用同心圆盘挖空绘制，避免 lv_draw_arc(0..360,rounded=1) 在 0 度端点叠出鼓包导致「圆圈歪」
+static void vring(lv_layer_t* layer, lv_color_t col, uint32_t bg_hex,
+                  float cx, float cy, float dia, float thick) {
+    vdisc(layer, col, cx, cy, dia);
+    float inner = dia - 2.0f * thick;
+    if (inner > 1.0f) vdisc(layer, lv_color_hex(bg_hex), cx, cy, inner);
 }
 
 static void vtri(lv_layer_t* layer, lv_color_t col,
@@ -1119,13 +1124,8 @@ static void on_vec_icon_draw(lv_event_t* e) {
         vline_seg(layer, col, (int)(3.0f * s + 0.5f), cx + 5 * s, cy - 11 * s, cx + 14 * s, cy - 5 * s);
         vdisc(layer, col, cx + 1.5f * s, cy + 8 * s, 11 * s);
         break;
-    case 10: { // 小智 AI：圆润团子脸（圆环 + 双眼）
-        lv_draw_arc_dsc_t ad;
-        lv_draw_arc_dsc_init(&ad);
-        ad.color = col; ad.width = (int32_t)(2.8f * s + 0.5f); ad.rounded = 1;
-        ad.center.x = (int32_t)(cx + 0.5f); ad.center.y = (int32_t)(cy + 0.5f);
-        ad.radius = (uint16_t)(13 * s); ad.start_angle = 0; ad.end_angle = 360; ad.opa = LV_OPA_COVER;
-        lv_draw_arc(layer, &ad);
+    case 10: { // 小智 AI：圆润团子脸（同心正圆环 + 双眼）
+        vring(layer, col, cfg->bg_hex, cx, cy, 28.0f * s, 2.8f * s);
         vdisc(layer, col, cx - 5 * s, cy - 1 * s, 2.6f * s);
         vdisc(layer, col, cx + 5 * s, cy - 1 * s, 2.6f * s);
         break;
@@ -1158,13 +1158,8 @@ static void on_vec_icon_draw(lv_event_t* e) {
         vline_seg(layer, col, (int)(2.5f * s + 0.5f), cx - 13 * s, cy - 1 * s, cx + 6 * s, cy - 4 * s);
         break;
     }
-    case 14: { // 设置齿轮
-        lv_draw_arc_dsc_t ad;
-        lv_draw_arc_dsc_init(&ad);
-        ad.color = col; ad.width = (int32_t)(3.0f * s + 0.5f); ad.rounded = 1;
-        ad.center.x = (int32_t)(cx + 0.5f); ad.center.y = (int32_t)(cy + 0.5f);
-        ad.radius = (uint16_t)(6 * s); ad.start_angle = 0; ad.end_angle = 360; ad.opa = LV_OPA_COVER;
-        lv_draw_arc(layer, &ad);
+    case 14: { // 设置齿轮（同心正圆环 + 8 齿）
+        vring(layer, col, cfg->bg_hex, cx, cy, 14.0f * s, 3.0f * s);
         for (int k = 0; k < 8; k++) {
             float a = (float)(k * 45) * 0.01745329f;
             vline_seg(layer, col, (int)(2.8f * s + 0.5f),
@@ -1208,6 +1203,7 @@ static lv_obj_t* make_vec_icon(lv_obj_t* parent, int x, int y, int w, int h,
     VecIconCfg* cfg = &s_vec_cfg[s_vec_cfg_cnt++];
     cfg->id = icon_id;
     cfg->hex = color_hex;
+    cfg->bg_hex = MC_CARD;
     lv_obj_t* o = make_rect(parent, x, y, w, h, MC_BG, 0);
     lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
     lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, LV_STATE_PRESSED);
@@ -1303,9 +1299,10 @@ static void on_speed_dial_draw(lv_event_t* e) {
     lv_obj_get_coords(obj, &a);
     lv_draw_arc_dsc_t arc;
     lv_draw_arc_dsc_init(&arc);
-    arc.center.x = (lv_value_precise_t)(a.x1 + 40);
-    arc.center.y = (lv_value_precise_t)(a.y1 + 40);
-    arc.radius = 32;
+    float dlw = (float)lv_area_get_width(&a), dlh = (float)lv_area_get_height(&a);
+    arc.center.x = (lv_value_precise_t)(a.x1 + (int)(dlw * 0.5f + 0.5f));
+    arc.center.y = (lv_value_precise_t)(a.y1 + (int)(dlh * 0.5f + 0.5f));
+    arc.radius = (uint16_t)((dlw < dlh ? dlw : dlh) * 0.5f - 8.0f + 0.5f);
     arc.width = 7;
     arc.rounded = 1;
     arc.opa = LV_OPA_COVER;
@@ -1491,7 +1488,12 @@ static void music_update_tf_live(void) {
     char tb[40];
     snprintf(tb, sizeof(tb), "%02lu:%02lu / %02lu:%02lu", (unsigned long)(ps / 60), (unsigned long)(ps % 60),
              (unsigned long)(ds / 60), (unsigned long)(ds % 60));
-    if (strcmp(lv_label_get_text(g_music_time_lbl), tb) != 0) lv_label_set_text(g_music_time_lbl, tb);
+    static char s_last_mtime[40] = "";
+    if (strcmp(s_last_mtime, tb) != 0) {
+        snprintf(s_last_mtime, sizeof(s_last_mtime), "%s", tb);
+        moto_canvas_text(g_music_time_lbl, g_music_time_buf, g_music_time_stride, 280, 16,
+                         MC_BG, tb, MC_QUIET, true, false);
+    }
     static uint32_t last_viz_ms = 0;
     uint32_t nowm = now_ms();
     if (nowm - last_viz_ms > 600) { last_viz_ms = nowm; music_draw_tf_cover(); }
@@ -1536,8 +1538,8 @@ static void music_redraw(void) {
         }
     }
     if (g_music_src_lbl) {
-        lv_label_set_text(g_music_src_lbl, tf_src ? "TF LOCAL" : "PHONE MUSIC");
-        lv_obj_set_style_text_color(g_music_src_lbl, lv_color_hex(tf_src ? MC_ICE : MC_QUIET), 0);
+        moto_canvas_text(g_music_src_lbl, g_music_src_buf, g_music_src_stride, 132, 22,
+                         MC_BG, tf_src ? "TF LOCAL" : "PHONE MUSIC", tf_src ? MC_ICE : MC_QUIET, false, false);
     }
     moto_canvas_text(g_music_title_c, g_music_title_buf, g_music_title_stride, 300, 26,
                      MC_BG, tf_src ? nav_tf_title() : (g_music_title[0] ? g_music_title : "未播放音乐"), MC_WHITE, true, true);
@@ -1573,9 +1575,8 @@ static void build_music_layer(lv_obj_t* scr) {
     // 顶部：状态圆点 + 字距拉开的英文源标签 + 石墨圆形关闭钮
     g_music_dot = make_rect(g_music_layer, 24, 24, 8, 8, MC_GREEN, LV_RADIUS_CIRCLE);
     moto_style_obj(g_music_dot, MC_GREEN, MC_GREEN, 0, LV_RADIUS_CIRCLE);
-    g_music_src_lbl = make_label(g_music_layer, "PHONE MUSIC", 40, 17, 132, 22, MC_QUIET, &font_noto_sans_basic_16_4);
-    lv_obj_set_style_text_letter_space(g_music_src_lbl, 1, 0);
-    lv_obj_set_style_text_align(g_music_src_lbl, LV_TEXT_ALIGN_LEFT, 0);
+    g_music_src_lbl = moto_make_cjk(g_music_layer, 40, 15, 132, 22, "PHONE MUSIC",
+                                    MC_QUIET, MC_BG, false, false, &g_music_src_buf, &g_music_src_stride);
 
     g_music_close_btn = moto_round_btn(g_music_layer, 274, 10, 32, MC_PANEL, MC_GRAF, 1);
     make_vec_icon(g_music_close_btn, 8, 8, 16, 16, 8, MC_WHITE);
@@ -1612,8 +1613,8 @@ static void build_music_layer(lv_obj_t* scr) {
     lv_obj_remove_flag(g_music_prog_bg, LV_OBJ_FLAG_CLICKABLE);
     g_music_prog_fill = make_rect(g_music_layer, 20, 410, 0, 4, MC_ICE, 2);
     lv_obj_remove_flag(g_music_prog_fill, LV_OBJ_FLAG_CLICKABLE);
-    g_music_time_lbl = make_label(g_music_layer, "00:00 / 00:00", 20, 416, 280, 16, MC_QUIET, &font_noto_sans_basic_16_4);
-    lv_obj_set_style_text_align(g_music_time_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    g_music_time_lbl = moto_make_cjk(g_music_layer, 20, 414, 280, 20, "00:00 / 00:00",
+                                     MC_QUIET, MC_BG, true, false, &g_music_time_buf, &g_music_time_stride);
     lv_obj_add_flag(g_music_prog_bg, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(g_music_prog_fill, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(g_music_time_lbl, LV_OBJ_FLAG_HIDDEN);
@@ -1705,7 +1706,8 @@ static void build_layer(lv_timer_t* /*timer*/) {
     make_zoom_btn(g_layer, 274, 122, "-", -1);
 
     // 3) 比例尺（地图左下角，随缩放实时换算）
-    g_scale_lab = make_label(g_layer, "50m", 14, 344, 70, 20, MC_SOFT, &font_noto_sans_basic_16_4);
+    g_scale_lab = moto_make_cjk(g_layer, 14, 342, 70, 22, "50m",
+                                MC_SOFT, MC_BG, false, false, &g_scale_buf, &g_scale_stride);
     lv_obj_remove_flag(g_scale_lab, LV_OBJ_FLAG_CLICKABLE);
     make_rect(g_layer, 14, 368, 2, 9, MC_SOFT, 1);
     g_scale_line = make_rect(g_layer, 14, 375, 46, 2, MC_SOFT, 1);
@@ -1719,7 +1721,7 @@ static void build_layer(lv_timer_t* /*timer*/) {
     lv_obj_set_style_bg_opa(g_speed_dial, LV_OPA_TRANSP, 0);
     lv_obj_add_event_cb(g_speed_dial, on_speed_dial_draw, LV_EVENT_DRAW_MAIN, nullptr);
     g_speed_num_c = moto_make_canvas(sp, &g_speed_num_buf, &g_speed_num_stride, 18, 23, 52, 34);
-    make_label(sp, "km/h", 25, 68, 36, 16, MC_QUIET, &font_noto_sans_basic_16_4);
+    moto_make_cjk(sp, 25, 66, 36, 20, "km/h", MC_QUIET, MC_CARD, false, false, nullptr, nullptr);
 
     g_dot = make_rect(sp, 280, 13, 8, 8, MC_AMBER, LV_RADIUS_CIRCLE);
     lv_obj_remove_flag(g_dot, LV_OBJ_FLAG_CLICKABLE);
@@ -1935,7 +1937,7 @@ static void update_nav_widgets(const NavData& d) {
             char sl[16];
             if (g_scale_m >= 1000) snprintf(sl, sizeof(sl), "%dkm", g_scale_m / 1000);
             else snprintf(sl, sizeof(sl), "%dm", g_scale_m);
-            lv_label_set_text(g_scale_lab, sl);
+            moto_canvas_text(g_scale_lab, g_scale_buf, g_scale_stride, 70, 22, MC_BG, sl, MC_SOFT, false, false);
         }
     }
 }
@@ -2085,8 +2087,25 @@ static void touch_poll(lv_timer_t* /*timer*/) {
             s_sx = ix; s_sy = iy; s_lx = ix; s_ly = iy;
             ESP_LOGI(TAG, "touch down raw=(%d,%d) lv=(%d,%d) set=%d music=%d",
                      tx[0], ty[0], ix, iy, (int)g_set_open, (int)g_music_open);
-            if (g_set_open) {
-                if (slider_hit(g_vol_track_bg, ix, iy)) {
+            if (g_wifi_list_open) {
+                int W = (int)lv_display_get_horizontal_resolution(lv_display_get_default());
+                int H = (int)lv_display_get_vertical_resolution(lv_display_get_default());
+                if (obj_hit(g_wifi_list_back, ix, iy, 8)) {
+                    wifi_list_hide();
+                } else {
+                    for (int i = 0; i < 8; i++) {
+                        if (g_wifi_row_buf[i] && obj_hit(g_wifi_rows[i], ix, iy, 6)) {
+                            wifi_row_tap(i, W, H);
+                            break;
+                        }
+                    }
+                }
+            } else if (g_set_open) {
+                if (obj_hit(g_set_scan_btn, ix, iy, 8)) {
+                    int W = (int)lv_display_get_horizontal_resolution(lv_display_get_default());
+                    int H = (int)lv_display_get_vertical_resolution(lv_display_get_default());
+                    wifi_begin_scan(W, H);
+                } else if (slider_hit(g_vol_track_bg, ix, iy)) {
                     s_act = 1; g_slider_drag_act = 1;
                     int pv = slider_pct_from_x(g_vol_track_bg, ix);
                     settings_preview_vol_ui(pv);
@@ -2614,6 +2633,195 @@ static void serve_web_page_impl(int fd) {
         off += chunk;
     }
 }
+
+// ---------------------------------------------------------------------------
+// WiFi 扫描与连接（设置面板 + 网页配网共用）
+// ---------------------------------------------------------------------------
+static volatile int s_wifi_scan_state = 0; // 0=idle 1=scanning 2=done
+static wifi_ap_record_t s_wifi_scan_aps[8];
+static int s_wifi_scan_cnt = 0;
+static char s_wifi_last_err[64] = "";
+
+static void on_wifi_scan_done(void* arg, esp_event_base_t base, int32_t id, void* data) {
+    (void)arg; (void)base; (void)id; (void)data;
+    s_wifi_scan_state = 2;
+}
+
+static bool wifi_start_scan(void) {
+    if (s_wifi_scan_state == 1) return true;
+    wifi_scan_config_t sc = {};
+    sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    sc.show_hidden = false;
+    esp_err_t e = esp_wifi_scan_start(&sc, false);
+    if (e != ESP_OK) {
+        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "scan_start err=%d", (int)e);
+        return false;
+    }
+    s_wifi_scan_state = 1;
+    s_wifi_scan_cnt = 0;
+    return true;
+}
+
+static int wifi_refresh_scan_results(void) {
+    if (s_wifi_scan_state != 2) return s_wifi_scan_cnt;
+    uint16_t n = 0;
+    esp_wifi_scan_get_ap_num(&n);
+    if (n > 8) n = 8;
+    wifi_ap_record_t tmp[8];
+    uint16_t tn = n;
+    if (tn > 0 && esp_wifi_scan_get_ap_records(&tn, tmp) == ESP_OK) {
+        for (int i = 0; i < (int)tn; i++) {
+            int j = i;
+            while (j > 0 && tmp[j - 1].rssi < tmp[j].rssi) {
+                wifi_ap_record_t t = tmp[j - 1];
+                tmp[j - 1] = tmp[j];
+                tmp[j] = t;
+                j--;
+            }
+        }
+        memcpy(s_wifi_scan_aps, tmp, tn * sizeof(wifi_ap_record_t));
+        s_wifi_scan_cnt = (int)tn;
+    } else {
+        s_wifi_scan_cnt = 0;
+    }
+    s_wifi_scan_state = 0;
+    return s_wifi_scan_cnt;
+}
+
+static bool wifi_has_saved_pwd(const char* ssid, char* out, size_t cap) {
+    if (!ssid) return false;
+    auto& sm = SsidManager::GetInstance();
+    for (const auto& it : sm.GetSsidList()) {
+        if (it.ssid == ssid) {
+            if (out && cap) snprintf(out, cap, "%s", it.password.c_str());
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool wifi_connect_ap(const char* ssid, const char* pass, int authmode) {
+    if (!ssid || !ssid[0]) return false;
+    char pw[65] = "";
+    if (pass && pass[0]) snprintf(pw, sizeof(pw), "%s", pass);
+    else wifi_has_saved_pwd(ssid, pw, sizeof(pw));
+    if (!pw[0] && authmode > 0) return false; // 加密网络但未给密码
+    auto& sm = SsidManager::GetInstance();
+    sm.AddSsid(ssid, pw);
+    wifi_config_t cfg = {};
+    snprintf((char*)cfg.sta.ssid, sizeof(cfg.sta.ssid), "%s", ssid);
+    snprintf((char*)cfg.sta.password, sizeof(cfg.sta.password), "%s", pw);
+    cfg.sta.threshold.authmode = (pw[0] == '\0') ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+    esp_err_t e = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    if (e != ESP_OK) {
+        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "set_config err=%d", (int)e);
+        return false;
+    }
+    esp_wifi_disconnect();
+    e = esp_wifi_connect();
+    if (e != ESP_OK && e != ESP_ERR_WIFI_CONN) {
+        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "connect err=%d", (int)e);
+        return false;
+    }
+    return true;
+}
+
+static int url_decode(const char* src, char* dst, int cap) {
+    int n = 0;
+    while (*src && n < cap - 1) {
+        if (*src == '%' && src[1] && src[2]) {
+            char h[3] = {src[1], src[2], 0};
+            dst[n++] = (char)strtol(h, nullptr, 16);
+            src += 3;
+        } else if (*src == '+') {
+            dst[n++] = ' ';
+            src++;
+        } else {
+            dst[n++] = *src++;
+        }
+    }
+    dst[n] = 0;
+    return n;
+}
+
+static const char WIFI_CFG_HTML[] = R"html(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>副屏 WiFi 配网</title><style>body{background:#000;color:#f3f4ef;font:15px system-ui;margin:16px}.c{background:#12151c;border:1px solid #262c38;border-radius:12px;padding:14px;margin-bottom:12px}h1{font-size:18px;color:#ff5500;margin:0 0 10px}button{background:#ff5500;color:#000;border:0;border-radius:8px;padding:9px 16px;font-weight:700}input{background:#05070a;color:#fff;border:1px solid #262c38;border-radius:8px;padding:9px;width:calc(100% - 20px);margin:6px 0}.row{padding:9px 10px;border-bottom:1px solid #262c38;cursor:pointer}.row:hover{background:#1c2230}.m{color:#8b95a5;font-size:12px}</style></head><body><div class="c"><h1>副屏 WiFi 配网</h1><button onclick="scan()">扫描附近网络</button><div id="st" class="m">点扫描后等待结果</div><div id="list"></div></div><div class="c"><div>连接指定网络</div><input id="ssid" placeholder="WiFi 名称 (SSID)"><input id="pass" type="password" placeholder="密码（开放网络留空）"><button onclick="connect()">连接</button><div id="msg" class="m"></div></div><script>let aps=[];async function scan(){document.getElementById('st').textContent='扫描中...';let r=await fetch('/api/wifi/scan').then(x=>x.json());if(r.scanning){setTimeout(scan,1800);return}aps=r.aps||[];document.getElementById('st').textContent='找到 '+aps.length+' 个网络';document.getElementById('list').innerHTML=aps.map((a,i)=>'<div class="row" onclick="pick('+i+')"><b>'+a.ssid+'</b> <span class="m">'+a.rssi+'dBm '+(a.saved?'[已保存]':(a.auth===0?'[开放]':'[加密]'))+'</span></div>').join('')}function pick(i){document.getElementById('ssid').value=aps[i].ssid;document.getElementById('pass').value='';document.getElementById('msg').textContent=aps[i].auth===0?'开放网络，点连接':(aps[i].saved?'已保存密码，点连接':'请输入密码后点连接')}async function connect(){let s=encodeURIComponent(document.getElementById('ssid').value),p=encodeURIComponent(document.getElementById('pass').value);let r=await fetch('/api/wifi/connect?ssid='+s+'&pass='+p).then(x=>x.json());document.getElementById('msg').textContent=r.ok?'已下发连接，请稍候':('连接失败: '+(r.err||'未知'))}</script></body></html>)html";
+
+static void handle_wifi_api(int fd, const char* req) {
+    if (strncmp(req, "GET /api/wifi/scan", 18) == 0) {
+        char body[1280] = "{\"ok\":true,\"scanning\":true,\"aps\":[]}";
+        if (s_wifi_scan_state == 2) {
+            int n = wifi_refresh_scan_results();
+            int len = snprintf(body, sizeof(body), "{\"ok\":true,\"scanning\":false,\"aps\":[");
+            for (int i = 0; i < n && len < (int)sizeof(body) - 120; i++) {
+                const wifi_ap_record_t& a = s_wifi_scan_aps[i];
+                char saved_pw[65] = "";
+                bool saved = wifi_has_saved_pwd((const char*)a.ssid, saved_pw, sizeof(saved_pw));
+                int w = snprintf(body + len, sizeof(body) - len, "%s{\"ssid\":\"%s\",\"rssi\":%d,\"auth\":%u,\"saved\":%s}",
+                                 i ? "," : "", (const char*)a.ssid, (int)a.rssi, (unsigned)a.authmode,
+                                 saved ? "true" : "false");
+                if (w > 0) len += w;
+            }
+            snprintf(body + len, sizeof(body) - len, "]}");
+        } else if (s_wifi_scan_state == 0) {
+            if (!wifi_start_scan()) {
+                snprintf(body, sizeof(body), "{\"ok\":false,\"err\":\"%s\"}", s_wifi_last_err);
+            }
+        }
+        char r[1600];
+        int n = snprintf(r, sizeof(r),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+            CORS_HDR, (int)strlen(body), body);
+        if (n > 0 && n <= (int)sizeof(r)) send_all_blocking(fd, r, n);
+        return;
+    }
+    if (strncmp(req, "GET /api/wifi/connect", 21) == 0) {
+        char ssid[64] = "", pass[64] = "";
+        const char* q = strchr(req, '?');
+        if (q) {
+            const char* ps = strstr(q, "ssid=");
+            if (ps) {
+                ps += 5;
+                const char* end = ps;
+                while (*end && *end != '&' && *end != ' ') end++;
+                char tmp[128] = "";
+                int l = (int)(end - ps);
+                if (l > 120) l = 120;
+                memcpy(tmp, ps, l);
+                url_decode(tmp, ssid, sizeof(ssid));
+            }
+            const char* pp = strstr(q, "pass=");
+            if (pp) {
+                pp += 5;
+                const char* end = pp;
+                while (*end && *end != '&' && *end != ' ') end++;
+                char tmp[128] = "";
+                int l = (int)(end - pp);
+                if (l > 120) l = 120;
+                memcpy(tmp, pp, l);
+                url_decode(tmp, pass, sizeof(pass));
+            }
+        }
+        bool ok = wifi_connect_ap(ssid, pass, -1);
+        char body[256];
+        snprintf(body, sizeof(body), "{\"ok\":%s,\"err\":\"%s\"}", ok ? "true" : "false", ok ? "" : s_wifi_last_err);
+        char r[512];
+        int n = snprintf(r, sizeof(r),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+            CORS_HDR, (int)strlen(body), body);
+        if (n > 0 && n <= (int)sizeof(r)) send_all_blocking(fd, r, n);
+        return;
+    }
+    if (strncmp(req, "GET /wifi", 9) == 0) {
+        char r[256];
+        int n = snprintf(r, sizeof(r),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n",
+            CORS_HDR, (int)sizeof(WIFI_CFG_HTML) - 1);
+        if (n > 0 && n <= (int)sizeof(r)) send_all_blocking(fd, r, n);
+        send_all_blocking(fd, WIFI_CFG_HTML, (int)sizeof(WIFI_CFG_HTML) - 1);
+        return;
+    }
+}
+
 static void process_request(int fd, const char* req, int req_len) {
     if (strncmp(req, "OPTIONS", 7) == 0) {
         char r[512];
@@ -2623,6 +2831,10 @@ static void process_request(int fd, const char* req, int req_len) {
         return;
     }
 
+    if (strncmp(req, "GET /api/wifi/", 14) == 0 || strncmp(req, "GET /wifi ", 10) == 0 || strncmp(req, "GET /wifi?", 10) == 0) {
+        handle_wifi_api(fd, req);
+        return;
+    }
     if (nav_tf_handle_http(fd, req, req_len)) return;
 
     if (strncmp(req, "GET /ping", 9) == 0) {
@@ -2976,22 +3188,43 @@ LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 
 static lv_obj_t* g_set_vol_val = nullptr;
 static lv_obj_t* g_set_bri_val = nullptr;
+static uint8_t*  g_set_vol_buf = nullptr; static int g_set_vol_stride = 0;
+static uint8_t*  g_set_bri_buf = nullptr; static int g_set_bri_stride = 0;
 static lv_obj_t* g_set_vol_fill = nullptr;
 static lv_obj_t* g_set_bri_fill = nullptr;
 static lv_obj_t* g_set_sig[4] = {nullptr, nullptr, nullptr, nullptr};
 static int g_set_vol_bar_w = 100;
+
+static lv_obj_t* g_set_scan_btn = nullptr;
+static uint8_t*  g_set_scan_buf = nullptr; static int g_set_scan_stride = 0;
+static lv_obj_t* g_wifi_list_layer = nullptr;
+static lv_obj_t* g_wifi_list_back = nullptr;
+static lv_obj_t* g_wifi_title_c = nullptr;
+static uint8_t*  g_wifi_title_buf = nullptr; static int g_wifi_title_stride = 0;
+static lv_obj_t* g_wifi_rows[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+static uint8_t*  g_wifi_row_buf[8] = {nullptr};
+static int       g_wifi_row_stride[8] = {0};
+static lv_obj_t* g_wifi_hint_c = nullptr;
+static uint8_t*  g_wifi_hint_buf = nullptr; static int g_wifi_hint_stride = 0;
+static bool      g_wifi_list_open = false;
+static char      s_wifi_hint[120] = "";
+static void wifi_list_hide(void);
+static void wifi_list_refresh(int W, int H);
+static void wifi_begin_scan(int W, int H);
+static void wifi_row_tap(int i, int W, int H);
+
 static int g_set_bri_bar_w = 100;
 
 bool nav_settings_is_open(void) { return g_set_open; }
 void nav_settings_toggle(void) { g_set_open = !g_set_open; ESP_LOGI(TAG, "nav settings toggle -> %d", (int)g_set_open); }
-void nav_settings_set(bool open) { g_set_open = open; ESP_LOGI(TAG, "nav settings set -> %d", (int)g_set_open); }
+void nav_settings_set(bool open) { if (!open) wifi_list_hide(); g_set_open = open; ESP_LOGI(TAG, "nav settings set -> %d", (int)g_set_open); }
 
 static void refresh_vol_ui(int v) {
     if (v < 0) v = 0;
     if (v > 100) v = 100;
     char b[16];
     snprintf(b, sizeof(b), "%d%%", v);
-    if (g_set_vol_val) lv_label_set_text(g_set_vol_val, b);
+    if (g_set_vol_val) moto_canvas_text(g_set_vol_val, g_set_vol_buf, g_set_vol_stride, 82, 26, MC_CARD, b, MC_ICE, true, false);
     if (g_vol_track_bg) {
         int tw = lv_obj_get_width(g_vol_track_bg);
         int fw = tw * v / 100;
@@ -3005,7 +3238,7 @@ static void refresh_bri_ui(int v) {
     if (v > 100) v = 100;
     char b[16];
     snprintf(b, sizeof(b), "%d%%", v);
-    if (g_set_bri_val) lv_label_set_text(g_set_bri_val, b);
+    if (g_set_bri_val) moto_canvas_text(g_set_bri_val, g_set_bri_buf, g_set_bri_stride, 82, 26, MC_CARD, b, MC_ICE, true, false);
     if (g_bri_track_bg) {
         int tw = lv_obj_get_width(g_bri_track_bg);
         int fw = tw * v / 100;
@@ -3134,8 +3367,9 @@ static lv_obj_t* build_slider_card(lv_obj_t* parent, int x, int y, int cw, int c
     make_vec_icon(card, 14, 12, 30, 30, icon_id, icon_id == 3 ? MC_AMBER : accent);
     moto_make_cjk(card, 50, 12, 80, 28, title, MC_WHITE, MC_CARD, false, true, nullptr, nullptr);
 
-    lv_obj_t* val = make_label(card, "0%",  cw - 96, 14, 82, 26, accent, &font_noto_sans_basic_16_4);
-    lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_t* val = moto_make_cjk(card, cw - 96, 13, 82, 26, "0%", accent, MC_CARD,
+                                  true, false, is_vol ? &g_set_vol_buf : &g_set_bri_buf,
+                                  is_vol ? &g_set_vol_stride : &g_set_bri_stride);
 
     int btn_d = 36;
     int btn_y = 66;
@@ -3174,6 +3408,109 @@ static lv_obj_t* build_slider_card(lv_obj_t* parent, int x, int y, int cw, int c
     return card;
 }
 
+
+static void wifi_list_hide(void) {
+    g_wifi_list_open = false;
+    if (g_wifi_list_layer) lv_obj_add_flag(g_wifi_list_layer, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void wifi_list_build(int W, int H) {
+    if (g_wifi_list_layer && lv_obj_get_width(g_wifi_list_layer) == W &&
+        lv_obj_get_height(g_wifi_list_layer) == H) return;
+    if (g_wifi_list_layer) {
+        lv_obj_delete(g_wifi_list_layer);
+        g_wifi_list_layer = nullptr;
+        for (int i = 0; i < 8; i++) { g_wifi_rows[i] = nullptr; g_wifi_row_buf[i] = nullptr; }
+    }
+    g_wifi_list_layer = make_rect_simple(lv_screen_active(), 0, 0, W, H, MC_BG, 0);
+    moto_style_obj(g_wifi_list_layer, MC_BG, MC_GRAF, 0, 0);
+    lv_obj_add_flag(g_wifi_list_layer, LV_OBJ_FLAG_CLICKABLE);
+    make_rect_simple(g_wifi_list_layer, 12, 14, 5, 22, MC_ICE, 3);
+    g_wifi_title_c = moto_make_cjk(g_wifi_list_layer, 24, 10, W - 124, 30, "WiFi 网络 · 扫描中",
+                                   MC_WHITE, MC_BG, false, true, &g_wifi_title_buf, &g_wifi_title_stride);
+    g_wifi_list_back = make_rect_simple(g_wifi_list_layer, W - 88, 11, 74, 32, MC_PANEL, 16);
+    moto_style_obj(g_wifi_list_back, MC_PANEL, MC_GRAF, 1, 16);
+    moto_make_cjk(g_wifi_list_back, 0, 0, 74, 32, "返回", MC_WHITE, MC_PANEL, true, true, nullptr, nullptr);
+    int row_h = 30;
+    for (int i = 0; i < 8; i++) {
+        int y = 50 + i * (row_h + 2);
+        if (y + row_h > H - 30) break;
+        lv_obj_t* row_bg = make_rect_simple(g_wifi_list_layer, 12, y, W - 24, row_h, MC_CARD, 10);
+        moto_style_obj(row_bg, MC_CARD, MC_GRAF, 1, 10);
+        g_wifi_rows[i] = moto_make_cjk(g_wifi_list_layer, 22, y + 2, W - 44, row_h - 4, "",
+                                       MC_WHITE, MC_CARD, false, false, &g_wifi_row_buf[i], &g_wifi_row_stride[i]);
+    }
+    g_wifi_hint_c = moto_make_cjk(g_wifi_list_layer, 8, H - 28, W - 16, 22, "", MC_QUIET, MC_BG,
+                                  true, false, &g_wifi_hint_buf, &g_wifi_hint_stride);
+    lv_obj_add_flag(g_wifi_list_layer, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void wifi_list_refresh(int W, int H) {
+    if (!g_wifi_list_layer) return;
+    if (s_wifi_scan_state == 2) wifi_refresh_scan_results();
+    const char* title = (s_wifi_scan_state == 1) ? "WiFi 网络 · 扫描中" : "WiFi 网络";
+    moto_canvas_text(g_wifi_title_c, g_wifi_title_buf, g_wifi_title_stride, W - 124, 30,
+                     MC_BG, title, MC_WHITE, false, true);
+    for (int i = 0; i < 8; i++) {
+        if (!g_wifi_rows[i] || !g_wifi_row_buf[i]) continue;
+        char line[96] = "";
+        if (s_wifi_scan_state == 1) {
+            if (i == 0) snprintf(line, sizeof(line), "正在扫描附近网络...");
+        } else if (i < s_wifi_scan_cnt) {
+            const wifi_ap_record_t& ap = s_wifi_scan_aps[i];
+            char saved_pw[65] = "";
+            bool saved = wifi_has_saved_pwd((const char*)ap.ssid, saved_pw, sizeof(saved_pw));
+            const char* tag = saved ? "[已存]" : (ap.authmode == WIFI_AUTH_OPEN ? "[开放]" : "[加密]");
+            snprintf(line, sizeof(line), "%s  %s  %ddBm", (const char*)ap.ssid, tag, (int)ap.rssi);
+        }
+        moto_canvas_text(g_wifi_rows[i], g_wifi_row_buf[i], g_wifi_row_stride[i], W - 44, 26,
+                         MC_CARD, line, MC_WHITE, false, false);
+    }
+    char hint[120] = "";
+    if (s_wifi_hint[0]) snprintf(hint, sizeof(hint), "%s", s_wifi_hint);
+    else snprintf(hint, sizeof(hint), "点已存/开放网络直连 · 加密网络用网页配网");
+    moto_canvas_text(g_wifi_hint_c, g_wifi_hint_buf, g_wifi_hint_stride, W - 16, 22,
+                     MC_BG, hint, MC_QUIET, true, false);
+}
+
+static void wifi_row_tap(int i, int W, int H) {
+    if (i < 0 || i >= s_wifi_scan_cnt) return;
+    const wifi_ap_record_t& ap = s_wifi_scan_aps[i];
+    char saved_pw[65] = "";
+    bool saved = wifi_has_saved_pwd((const char*)ap.ssid, saved_pw, sizeof(saved_pw));
+    if (ap.authmode == WIFI_AUTH_OPEN || saved) {
+        if (wifi_connect_ap((const char*)ap.ssid, saved_pw, ap.authmode)) {
+            snprintf(s_wifi_hint, sizeof(s_wifi_hint), "正在连接 %s", (const char*)ap.ssid);
+        } else {
+            snprintf(s_wifi_hint, sizeof(s_wifi_hint), "连接失败: %s", s_wifi_last_err);
+        }
+        wifi_list_refresh(W, H);
+        wifi_list_hide();
+    } else {
+        esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        char ip[32] = "0.0.0.0";
+        if (netif) {
+            esp_netif_ip_info_t ii;
+            if (esp_netif_get_ip_info(netif, &ii) == ESP_OK) esp_ip4addr_ntoa(&ii.ip, ip, (int)sizeof(ip));
+        }
+        snprintf(s_wifi_hint, sizeof(s_wifi_hint), "加密网络请在网页 http://%s:8080/wifi 输密码", ip);
+        wifi_list_refresh(W, H);
+    }
+}
+
+static void wifi_begin_scan(int W, int H) {
+    wifi_list_build(W, H);
+    s_wifi_hint[0] = '\0';
+    g_wifi_list_open = true;
+    lv_obj_remove_flag(g_wifi_list_layer, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_to_index(g_wifi_list_layer, -1);
+    wifi_list_refresh(W, H);
+    if (!wifi_start_scan()) {
+        snprintf(s_wifi_hint, sizeof(s_wifi_hint), "扫描启动失败: %s", s_wifi_last_err);
+        wifi_list_refresh(W, H);
+    }
+}
+
 static void build_settings_layer(int W, int H) {
     lv_obj_t* scr = lv_screen_active();
     g_set_layer = lv_obj_create(scr);
@@ -3203,8 +3540,12 @@ static void build_settings_layer(int W, int H) {
         int card_w = lv_obj_get_width(wc);
         for (int k = 0; k < 4; k++) {
             int bh = 9 + k * 5;
-            g_set_sig[k] = make_rect(wc, card_w - 50 + k * 10, 48 - bh, 6, bh, MC_GRAF, 2);
+            g_set_sig[k] = make_rect(wc, card_w - 128 + k * 8, 48 - bh, 6, bh, MC_GRAF, 2);
         }
+        g_set_scan_btn = make_rect_simple(wc, card_w - 86, 20, 72, 28, MC_PANEL, 14);
+        moto_style_obj(g_set_scan_btn, MC_PANEL, MC_ICE, 1, 14);
+        moto_make_cjk(g_set_scan_btn, 2, 1, 68, 26, "扫描", MC_ICE, MC_PANEL,
+                      true, true, &g_set_scan_buf, &g_set_scan_stride);
 
         int cw = (W - 36) / 2;
         build_slider_card(g_set_layer, 12, 124, cw, 142, "音量", 2, MC_ICE, true);
@@ -3223,8 +3564,12 @@ static void build_settings_layer(int W, int H) {
                                    false, false, &g_set_ip_buf, &g_set_ip_stride);
         for (int k = 0; k < 4; k++) {
             int bh = 10 + k * 6;
-            g_set_sig[k] = make_rect(wc, (W - 24) - 52 + k * 10, 72 - bh, 6, bh, MC_GRAF, 2);
+            g_set_sig[k] = make_rect(wc, (W - 24) - 128 + k * 8, 72 - bh, 6, bh, MC_GRAF, 2);
         }
+        g_set_scan_btn = make_rect_simple(wc, (W - 24) - 86, 34, 72, 28, MC_PANEL, 14);
+        moto_style_obj(g_set_scan_btn, MC_PANEL, MC_ICE, 1, 14);
+        moto_make_cjk(g_set_scan_btn, 2, 1, 68, 26, "扫描", MC_ICE, MC_PANEL,
+                      true, true, &g_set_scan_buf, &g_set_scan_stride);
 
         int cw = W - 24;
         build_slider_card(g_set_layer, 12, 156, cw, 126, "音量", 2, MC_ICE, true);
@@ -3260,6 +3605,11 @@ static void settings_poll(lv_timer_t* /*timer*/) {
         g_set_open = was_open;
     }
     if (!g_set_layer) return;
+    if (g_wifi_list_open && (s_wifi_scan_state == 2 || s_wifi_scan_state == 1)) {
+        if (lv_obj_get_parent(g_wifi_list_layer) != scr) lv_obj_set_parent(g_wifi_list_layer, scr);
+        lv_obj_move_to_index(g_wifi_list_layer, -1);
+        wifi_list_refresh(W, H);
+    }
     static bool s_last_logged_open = false;
     if (g_set_open) {
         if (lv_obj_get_parent(g_set_layer) != scr) lv_obj_set_parent(g_set_layer, scr);
@@ -3318,7 +3668,8 @@ static void build_launcher_layer(lv_obj_t* scr) {
     lv_obj_t* sb = make_rect_simple(g_lch_layer, 10, 6, 460, 32, MC_CARD, 12);
     moto_style_obj(sb, MC_CARD, MC_GRAF, 1, 12);
     make_rect_simple(sb, 12, 12, 8, 8, MC_ICE, LV_RADIUS_CIRCLE);
-    g_lch_clk = make_label(sb, "00:00", 28, 5, 76, 22, MC_WHITE, &font_noto_sans_basic_16_4);
+    g_lch_clk = moto_make_cjk(sb, 28, 3, 76, 26, "00:00", MC_WHITE, MC_CARD, false, true,
+                              &g_lch_clk_buf, &g_lch_clk_stride);
     g_lch_stat_c = moto_make_cjk(sb, 120, 3, 328, 26, "TF 检测中", MC_SOFT, MC_CARD,
                                  false, false, &g_lch_stat_buf, &g_lch_stat_stride);
 
@@ -3338,11 +3689,12 @@ static void build_launcher_layer(lv_obj_t* scr) {
         int icon_id = (i < 7) ? (10 + i) : 16;
         if (i == 6) icon_id = 16;
         make_vec_icon(ring, 8, 8, 38, 38, icon_id, (i < 3 || i == 5) ? MC_ICE : MC_WHITE);
+        s_vec_cfg[s_vec_cfg_cnt - 1].bg_hex = MC_PANEL;
 
         moto_make_cjk(g_lch_tiles[i], 4, 68, 100, 26, LCH_LABELS[i], MC_WHITE, MC_CARD,
                       true, true, nullptr, nullptr);
-        lv_obj_t* enl = make_label(g_lch_tiles[i], LCH_EN[i], 4, 95, 100, 20, MC_QUIET, &font_noto_sans_basic_16_4);
-        lv_obj_set_style_text_align(enl, LV_TEXT_ALIGN_CENTER, 0);
+        moto_make_cjk(g_lch_tiles[i], 4, 95, 100, 20, LCH_EN[i], MC_QUIET, MC_CARD,
+                      true, false, nullptr, nullptr);
     }
 
     moto_make_cjk(g_lch_layer, 10, 296, 460, 22, "点选单元进入 · BOOT单击小智 双击音乐 长按设置", MC_QUIET, MC_BG,
@@ -3363,7 +3715,7 @@ static void launcher_refresh_status(void) {
         if (localtime_r(&tnow, &ti) && ti.tm_year + 1900 >= 2024) {
             snprintf(cb, sizeof(cb), "%02d:%02d", ti.tm_hour, ti.tm_min);
         }
-        lv_label_set_text(g_lch_clk, cb);
+        moto_canvas_text(g_lch_clk, g_lch_clk_buf, g_lch_clk_stride, 76, 26, MC_CARD, cb, MC_WHITE, false, true);
     }
     if (g_lch_stat_c && g_lch_stat_buf) {
         char sb[120];
@@ -3600,6 +3952,7 @@ bool nav_music_phone_connected_bridge(void) {
 
 
 void nav_panel_init(void) {
+    (void)esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, on_wifi_scan_done, nullptr, nullptr);
     g_nav_mux = xSemaphoreCreateMutex();
     g_map_mux = xSemaphoreCreateMutex();
     memset(&g_nav, 0, sizeof(g_nav));
