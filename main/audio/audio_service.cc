@@ -168,7 +168,7 @@ void AudioService::Start() {
             audio_service->OpusCodecTask();
             vTaskDelete(NULL);
         },
-        "opus_codec", 16384, this, 2, &opus_codec_task_handle_, MALLOC_CAP_SPIRAM);
+        "opus_codec", 49152, this, 2, &opus_codec_task_handle_, MALLOC_CAP_SPIRAM);
     if (opus_ok != pdPASS) {
         xTaskCreate(
             [](void* arg) {
