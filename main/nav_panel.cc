@@ -2711,11 +2711,9 @@ static void on_wifi_scan_done(void* arg, esp_event_base_t base, int32_t id, void
     }
     uint16_t n = 0;
     esp_err_t e = esp_wifi_scan_get_ap_num(&n);
-    if (e != ESP_OK) {
-        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "ap_num err=%d st=%d ev=%d", (int)e, ev_status, ev_num);
-        s_wifi_scan_state = 2;
-        return;
-    }
+    // IDF v6.x 中事件回调内 esp_wifi_scan_get_ap_num 可能仍返回 0，
+    // 但事件数据 ev->number 是驱动报告的真实 AP 数，直接用它读取记录。
+    if (ev_num > 0 && (int)n < ev_num) n = (uint16_t)ev_num;
     if (n > 8) n = 8;
     uint16_t tn = n;
     if (tn > 0) {
@@ -2733,10 +2731,10 @@ static void on_wifi_scan_done(void* arg, esp_event_base_t base, int32_t id, void
             memcpy(s_wifi_scan_aps, s_scan_tmp, tn * sizeof(wifi_ap_record_t));
             s_wifi_scan_cnt = (int)tn;
         } else {
-            snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "ap_rec err=%d st=%d ev=%d", (int)e2, ev_status, ev_num);
+            snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "ap_rec err=%d num=%d ev=%d st=%d", (int)e2, (int)n, ev_status, ev_num);
         }
     } else if (ev_num > 0 || ev_status != 0) {
-        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "num=0 ev=%d st=%d", ev_num, ev_status);
+        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "num=0 ev=%d st=%d get_num=%d", ev_num, ev_status, (int)e);
     }
     s_wifi_scan_state = 2;
 }
