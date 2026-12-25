@@ -6612,31 +6612,6 @@ static void nav_tcp_init_check_task(void* /*arg*/) {
     vTaskDelete(nullptr);
 }
 
-static bool setup_nav_lvgl_timers_locked(void) {
-    if (g_lvgl_timers_ok) return true;
-    if (!lvgl_port_lock(3000)) return false;
-    lv_timer_t* bt = lv_timer_create(build_layer, 1000, nullptr);
-    lv_timer_set_repeat_count(bt, 1);
-    lv_timer_create(nav_poll, 150, nullptr);
-    lv_timer_create(touch_poll, 50, nullptr);
-    lv_timer_create(weather_poll, 120, nullptr);
-    lv_timer_create(dash_poll, 100, nullptr);
-    lv_timer_create(music_live_poll, 100, nullptr);
-    lv_timer_create(settings_poll, 500, nullptr);
-    lvgl_port_unlock();
-    g_lvgl_timers_ok = 1;
-    g_nav_init_stage = 3;
-    return true;
-}
-
-static void nav_lvgl_init_retry_task(void* /*arg*/) {
-    for (int i = 0; i < 120; ++i) {
-        if (setup_nav_lvgl_timers_locked()) break;
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-    vTaskDelete(nullptr);
-}
-
 void nav_panel_init(void) {
     xTaskCreate(nav_ui_watchdog_task, "nav_ui_wd", 3072, nullptr, 4, nullptr);
     setenv("TZ", "CST-8", 1);
@@ -6655,22 +6630,21 @@ void nav_panel_init(void) {
     if (g_map) g_map->mpp = 2.2f;
     g_nav_init_stage = 1;
 
-    // 1) 先启动 HTTP 服务（绝不依赖 LVGL 锁或 app.Run 时序），确保 8080 第一时间可连
-    BaseType_t ok = xTaskCreate(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr);
-    if (ok != pdPASS) {
-        ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
-        if (ok == pdPASS) g_tcp_created = 3;
-    } else {
-        g_tcp_created = 1;
-    }
-    g_nav_init_stage = 2;
+    // 保持 v40.3 已实测稳定通过的原始启动顺序：LVGL 定时器创建 -> MCP 注册 -> nav_tcp 任务
+    lvgl_port_lock(portMAX_DELAY);
+    lv_timer_t* bt = lv_timer_create(build_layer, 1000, nullptr);
+    lv_timer_set_repeat_count(bt, 1);
+    lv_timer_create(nav_poll, 150, nullptr);
+    lv_timer_create(touch_poll, 50, nullptr);
+    lv_timer_create(weather_poll, 120, nullptr);
+    lv_timer_create(dash_poll, 100, nullptr);
+    lv_timer_create(music_live_poll, 100, nullptr);
+    lv_timer_create(settings_poll, 500, nullptr);
+    lvgl_port_unlock();
+    g_lvgl_timers_ok = 1;
+    g_nav_init_stage = 3;
+    nav_diag_mark(21, 0);
 
-    // 2) 有界获取 LVGL 锁创建定时器；若暂时拿不到则后台重试，绝不阻塞 app_main -> app.Run()（小智激活主循环）
-    if (!setup_nav_lvgl_timers_locked()) {
-        xTaskCreate(nav_lvgl_init_retry_task, "nav_lv_init", 4096, nullptr, 4, nullptr);
-    }
-
-    // 3) 注册 MCP 工具（纯内存操作不阻塞）
     McpServer::GetInstance().AddTool(
         "self.nav.start",
         "打开车载导航副屏界面。当用户说“开始导航”“打开导航”时调用。静默执行，不要口头播报任何说明。",
@@ -6711,9 +6685,22 @@ void nav_panel_init(void) {
         });
 
 
+    nav_diag_mark(20, 1);
+    BaseType_t ok = xTaskCreate(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr);
+    if (ok == pdPASS) g_tcp_created = 1;
+    else {
+        ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
+        if (ok == pdPASS) g_tcp_created = 3;
+        else {
+            ok = xTaskCreate(nav_tcp_task, "nav_tcp", 6144, nullptr, 5, nullptr);
+            if (ok == pdPASS) g_tcp_created = 4;
+        }
+    }
+    if (g_tcp_created == 0) g_tcp_created = -1; // 标记全部创建失败
+    g_nav_init_stage = 4;
     g_nav_init_done = 1;
-    g_nav_init_stage = 5;
-    xTaskCreate(nav_tcp_init_check_task, "nav_tcp_chk", 3072, nullptr, 3, nullptr);
+    nav_diag_mark(24, 0);
     nav_tf_init();
+    nav_diag_mark(25, 0);
     ESP_LOGI(TAG, "nav panel initialized");
 }
