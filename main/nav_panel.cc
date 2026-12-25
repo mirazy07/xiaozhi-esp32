@@ -5013,7 +5013,7 @@ static void process_request(int fd, const char* req, int req_len) {
     if (strncmp(req, "GET /weather", 12) == 0) {
         int c = query_int(req, "open", 1);
         g_req_w_cmd.store(c);
-        char r[192];
+        char r[512];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"cmd\":%d}", CORS_HDR, c);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
@@ -5029,7 +5029,7 @@ static void process_request(int fd, const char* req, int req_len) {
             if (clp) { long cl = atol(clp + 15); if (cl >= 0 && cl < blen) blen = (int)cl; }
             if (blen >= 8 && blen <= 32768) nav_ble_handle_music_payload((const uint8_t*)(req + hdr_len), blen);
         }
-        char r[160];
+        char r[512];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true}", CORS_HDR);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
@@ -5038,15 +5038,21 @@ static void process_request(int fd, const char* req, int req_len) {
     if (strncmp(req, "GET /cfg", 8) == 0) {
         int cur_br = g_bri_target_ui >= 0 ? g_bri_target_ui : 80;
         BoardCfgPend pc;
-        pc.th = query_int(req, "th", -1); if (pc.th < 0) pc.th = g_map_preset_idx;
-        pc.br = query_int(req, "br", -1); if (pc.br < 0) pc.br = cur_br;
-        pc.nu = query_int(req, "nu", -1); if (pc.nu < 0) pc.nu = g_north_up ? 1 : 0;
-        pc.cl = query_int(req, "cl", -1); if (pc.cl < 0) pc.cl = g_cfg_clean_mode ? 1 : 0;
-        pc.tm = query_int(req, "tm", -1); if (pc.tm < 0) pc.tm = g_cfg_trail_mode;
-        pc.am = query_int(req, "am", -1); if (pc.am < 0) pc.am = g_cfg_area_mask;
+        pc.th = query_int(req, "th", -1);
+        if (pc.th < 0) pc.th = g_map_preset_idx;
+        pc.br = query_int(req, "br", -1);
+        if (pc.br < 0) pc.br = cur_br;
+        pc.nu = query_int(req, "nu", -1);
+        if (pc.nu < 0) pc.nu = g_north_up ? 1 : 0;
+        pc.cl = query_int(req, "cl", -1);
+        if (pc.cl < 0) pc.cl = g_cfg_clean_mode ? 1 : 0;
+        pc.tm = query_int(req, "tm", -1);
+        if (pc.tm < 0) pc.tm = g_cfg_trail_mode;
+        pc.am = query_int(req, "am", -1);
+        if (pc.am < 0) pc.am = g_cfg_area_mask;
         s_pend_cfg = pc;
         g_cfg_seq.fetch_add(1);
-        char r[224];
+        char r[512];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"th\":%d,\"br\":%d,\"nu\":%d,\"cl\":%d,\"tm\":%d,\"am\":%d}",
                          CORS_HDR, pc.th, pc.br, pc.nu, pc.cl, pc.tm, pc.am);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
@@ -5058,7 +5064,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int d = query_int(req, "d", 0);
         int v = query_int(req, "v", -1);
         nav_panel_ble_media_state((uint32_t)(p > 0 ? p : 0), (uint32_t)(d > 0 ? d : 0), v);
-        char r[192];
+        char r[512];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"vol\":%d}", CORS_HDR, g_phone_vol_pct);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
@@ -5069,7 +5075,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int pct = query_int(req, "pct", -1);
         if (cmd == 7 && pct >= 0) music_set_vol_pct(pct, 1);
         else music_exec_cmd(cmd);
-        char r[192];
+        char r[512];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"vol\":%d}", CORS_HDR, g_phone_vol_pct);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
