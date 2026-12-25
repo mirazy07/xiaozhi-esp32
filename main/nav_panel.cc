@@ -3642,8 +3642,6 @@ static void settings_poll(lv_timer_t* /*timer*/) {
     }
     if (!g_set_layer) return;
     if (g_wifi_list_open && (s_wifi_scan_state == 2 || s_wifi_scan_state == 1)) {
-        if (lv_obj_get_parent(g_wifi_list_layer) != scr) lv_obj_set_parent(g_wifi_list_layer, scr);
-        lv_obj_move_to_index(g_wifi_list_layer, -1);
         wifi_list_refresh(W, H);
     }
     static bool s_last_logged_open = false;
@@ -3654,6 +3652,12 @@ static void settings_poll(lv_timer_t* /*timer*/) {
         lv_obj_remove_flag(g_set_layer, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_to_index(g_set_layer, -1);
         settings_update();
+        // WiFi 扫描结果页始终盖在设置层之上，扫描完成后也不会被设置层刷回遮住
+        if (g_wifi_list_open && g_wifi_list_layer) {
+            if (lv_obj_get_parent(g_wifi_list_layer) != scr) lv_obj_set_parent(g_wifi_list_layer, scr);
+            lv_obj_remove_flag(g_wifi_list_layer, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_to_index(g_wifi_list_layer, -1);
+        }
         if (!s_last_logged_open) {
             ESP_LOGI(TAG, "settings layer SHOWN %dx%d index=%d child_cnt=%d",
                      W, H, (int)lv_obj_get_index(g_set_layer), (int)lv_obj_get_child_count(scr));
