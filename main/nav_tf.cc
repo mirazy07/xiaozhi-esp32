@@ -319,12 +319,15 @@ static bool try_mount_sd(void) {
 }
 
 static void sd_mount_task(void* /*arg*/) {
-    while (true) {
+    // 挂载成功（或有限重试失败）后即退出释放内部栈，不做永久空转任务
+    for (int attempt = 0; attempt < 6; ++attempt) {
         nav_diag_mark(50, g_sd_ok.load() ? 1 : 0);
         if (!g_sd_ok.load()) try_mount_sd();
         nav_diag_mark(51, g_sd_ok.load() ? 1 : 0);
+        if (g_sd_ok.load()) break;
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
+    vTaskDelete(nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -1946,7 +1949,8 @@ static void tf_delayed_init_task(void*) {
     }
     nav_diag_mark(41, s_job ? 1 : 0);
     BaseType_t t1 = xTaskCreate(sd_mount_task, "sd_mount", 5120, nullptr, 4, nullptr);
-    BaseType_t t2 = xTaskCreate(music_play_task, "tf_music", 4096, nullptr, 5, nullptr);
+    (void)music_play_task; // 副屏喇叭不外放 TF：不再创建本地 MP3 常驻播放任务，节省内部栈
+    BaseType_t t2 = pdPASS;
     nav_diag_mark(42, (uint32_t)t1 | ((uint32_t)t2 << 8));
 
     lvgl_port_lock(portMAX_DELAY);
@@ -1960,7 +1964,7 @@ static void tf_delayed_init_task(void*) {
 }
 
 void nav_tf_init(void) {
-    xTaskCreate(tf_delayed_init_task, "tf_init_d", 8192, nullptr, 4, nullptr);
+    xTaskCreate(tf_delayed_init_task, "tf_init_d", 4096, nullptr, 4, nullptr);
 }
 
 

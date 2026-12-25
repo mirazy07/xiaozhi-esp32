@@ -167,7 +167,7 @@ void AudioService::Start() {
             audio_service->OpusCodecTask();
             vTaskDelete(NULL);
         },
-        "opus_codec", 2048 * 6, this, 2, &opus_codec_task_handle_);
+        "opus_codec", 2048 * 4, this, 2, &opus_codec_task_handle_);
 }
 
 void AudioService::Stop() {

@@ -6725,16 +6725,12 @@ static bool board_has_wifi_ip(void) {
 
 static void start_nav_tcp_once(void) {
     if (g_tcp_created > 0) return;
-    BaseType_t ok = xTaskCreate(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr);
+    BaseType_t ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
     if (ok == pdPASS) g_tcp_created = 1;
     else {
-        ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
-        if (ok == pdPASS) g_tcp_created = 4;
-        else {
-            ok = xTaskCreate(nav_tcp_task, "nav_tcp", 6144, nullptr, 5, nullptr);
-            if (ok == pdPASS) g_tcp_created = 3;
-            else g_tcp_created = -1;
-        }
+        ok = xTaskCreate(nav_tcp_task, "nav_tcp", 6144, nullptr, 5, nullptr);
+        if (ok == pdPASS) g_tcp_created = 3;
+        else g_tcp_created = -1;
     }
 }
 
@@ -6885,7 +6881,7 @@ extern "C" void nav_panel_ble_trace_query(void) {
 }
 
 void nav_panel_init(void) {
-    xTaskCreate(nav_ui_watchdog_task, "nav_ui_wd", 3072, nullptr, 4, nullptr);
+    xTaskCreate(nav_ui_watchdog_task, "nav_ui_wd", 2048, nullptr, 4, nullptr);
     setenv("TZ", "CST-8", 1);
     tzset();
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
@@ -6961,7 +6957,7 @@ void nav_panel_init(void) {
     g_nav_init_stage = 4;
     // HTTP 服务延后到 WiFi 拿到 IP 后由 net_bootstrap 拉起，避免启动期占用内部 SRAM 栈挤占 WiFi/BLE
     g_nav_init_done = 1;
-    xTaskCreate(nav_net_bootstrap_task, "nav_net_boot", 6144, nullptr, 5, nullptr);
+    xTaskCreate(nav_net_bootstrap_task, "nav_net_boot", 4096, nullptr, 5, nullptr);
     nav_diag_mark(24, 0);
     nav_tf_init();
     nav_diag_mark(25, 0);

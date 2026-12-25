@@ -541,7 +541,7 @@ static void on_sync(void) {
 #define NAV_BLE_HOST_STACK_SZ 6144
 static DRAM_ATTR uint8_t s_ble_host_stack[NAV_BLE_HOST_STACK_SZ] __attribute__((aligned(16)));
 static StaticTask_t s_ble_host_tcb;
-static DRAM_ATTR uint8_t s_ble_hb_stack[2560] __attribute__((aligned(16)));
+static DRAM_ATTR uint8_t s_ble_hb_stack[1536] __attribute__((aligned(16)));
 static StaticTask_t s_ble_hb_tcb;
 
 static void nimble_host_task(void* param) {
