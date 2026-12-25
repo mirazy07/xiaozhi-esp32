@@ -45,6 +45,7 @@ void nav_tf_gallery_touch_up(int x, int y);
 // HTTP 扩展与状态字段
 bool nav_tf_handle_http(int fd, const char* req, int req_len);
 void nav_tf_status_fields(char* out, int out_sz);
+void nav_tf_refresh_theme(void);
 
 // ---- 由 nav_panel.cc 实现的桥接函数（供 nav_tf.cc 调用）----
 void nav_music_open_manual_bridge(void);

@@ -54,14 +54,15 @@ LV_FONT_DECLARE(font_noto_sans_basic_16_4);
 #define TF_MAX_SONGS 64
 #define TF_MAX_PICS 64
 
-#define TF_C_BG    0x000000
-#define TF_C_CARD  0x12151C
-#define TF_C_PANEL 0x1C2029
-#define TF_C_GRAF  0x262C38
-#define TF_C_ICE   0xFF5500
-#define TF_C_WHITE 0xFFFFFF
-#define TF_C_QUIET 0x707888
-#define TF_C_GREEN 0x00E676
+#define TF_C_BG    (nav_ui_is_light() ? 0xF2F4F7u : 0x000000u)
+#define TF_C_CARD  (nav_ui_is_light() ? 0xFFFFFFu : 0x12151Cu)
+#define TF_C_PANEL (nav_ui_is_light() ? 0xE6EAF2u : 0x1C2029u)
+#define TF_C_GRAF  (nav_ui_is_light() ? 0xB8C2D2u : 0x262C38u)
+#define TF_C_ICE   (nav_ui_is_light() ? 0xD84300u : 0xFF5500u)
+#define TF_C_WHITE (nav_ui_is_light() ? 0x11141Bu : 0xFFFFFFu)
+#define TF_C_QUIET (nav_ui_is_light() ? 0x4D586Cu : 0x707888u)
+#define TF_C_GREEN (nav_ui_is_light() ? 0x007A36u : 0x00E676u)
+#define TF_C_SOFT  (nav_ui_is_light() ? 0x2B3442u : 0xD0D4DCu)
 
 struct TfTrack {
     char path[192];
@@ -1172,20 +1173,39 @@ static bool gal_build_objs(void) {
                                true, true, nullptr, nullptr);
 
     g_gal_empty = (lv_obj_t*)nav_ui_make_cjk_text(g_gal_layer, 20, 122, GAL_W - 40, 28,
-                        "TF 卡暂无照片", 0xD0D4DC, TF_C_BG, true, false, nullptr, nullptr);
+                        "TF 卡暂无照片", TF_C_SOFT, TF_C_BG, true, false, nullptr, nullptr);
     (void)nav_ui_make_cjk_text(g_gal_layer, 20, 154, GAL_W - 40, 26,
-                        "请在网页上传页上传或放入 /pics 目录", 0xD0D4DC, TF_C_BG, true, false, nullptr, nullptr);
+                        "请在网页上传页上传或放入 /pics 目录", TF_C_SOFT, TF_C_BG, true, false, nullptr, nullptr);
     lv_obj_add_flag(g_gal_empty, LV_OBJ_FLAG_HIDDEN);
 
     // 顶部左下角提示胶囊
     lv_obj_t* tip = tf_rect(g_gal_layer, 12, 10, 236, 28, TF_C_CARD, 14);
     lv_obj_set_style_bg_opa(tip, LV_OPA_80, 0);
-    (void)nav_ui_make_cjk_text(tip, 4, 3, 228, 22, "左右滑动切图 · 右上关闭", 0xD0D4DC,
+    (void)nav_ui_make_cjk_text(tip, 4, 3, 228, 22, "左右滑动切图 · 右上关闭", TF_C_SOFT,
                                TF_C_CARD, true, false, nullptr, nullptr);
 
     lv_obj_add_flag(g_gal_layer, LV_OBJ_FLAG_HIDDEN);
     g_gal_objs_built = true;
     return true;
+}
+
+void nav_tf_refresh_theme(void) {
+    if (!g_gal_objs_built || !g_gal_layer) return;
+    bool vis = !lv_obj_has_flag(g_gal_layer, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_delete(g_gal_layer);
+    g_gal_layer = nullptr;
+    g_gal_img[0] = g_gal_img[1] = nullptr;
+    g_gal_bar = nullptr;
+    g_gal_back = nullptr;
+    g_gal_lbl = nullptr;
+    g_gal_cnt = nullptr;
+    g_gal_empty = nullptr;
+    g_gal_objs_built = false;
+    if (vis && gal_build_objs()) {
+        gal_update_caption();
+        lv_obj_remove_flag(g_gal_layer, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_to_index(g_gal_layer, -1);
+    }
 }
 
 static void gal_start_slide_to(int target_idx, bool commit, float from_dx) {
