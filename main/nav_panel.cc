@@ -945,7 +945,7 @@ static void moto_cjk_center(uint16_t* dst, int stride, int w, int h,
         }
     }
     if (tw <= 0) return;
-    int x0 = center ? (w - tw) / 2 : 0;
+    int x0 = center ? (w - tw - (bold ? 1 : 0)) / 2 : 0;
     if (x0 < 0) x0 = 0;
     int span = max_bot - min_oy;
     int y0 = span > 4 ? (h - span) / 2 - min_oy : 0;
@@ -973,6 +973,20 @@ static lv_obj_t* moto_make_cjk(lv_obj_t* parent, int x, int y, int w, int h,
     if (stride_out) *stride_out = stride;
     moto_canvas_text(cv, buf, stride, w, h, bg, txt, fg, center, bold);
     return cv;
+}
+
+void* nav_ui_make_cjk_text(void* parent, int x, int y, int w, int h,
+                           const char* txt, uint32_t fg, uint32_t bg,
+                           bool center, bool bold,
+                           uint8_t** buf_out, int* stride_out) {
+    return (void*)moto_make_cjk((lv_obj_t*)parent, x, y, w, h, txt, fg, bg,
+                                center, bold, buf_out, stride_out);
+}
+
+void nav_ui_set_cjk_text(void* cv, uint8_t* buf, int stride, int w, int h,
+                         uint32_t bg, const char* txt, uint32_t fg,
+                         bool center, bool bold) {
+    moto_canvas_text((lv_obj_t*)cv, buf, stride, w, h, bg, txt, fg, center, bold);
 }
 
 static void moto_draw_lyric(uint16_t* dst, int stride, int w, int h, const char* txt) {
@@ -1035,20 +1049,22 @@ static void vdisc(lv_layer_t* layer, lv_color_t col, float cx, float cy, float d
     d.bg_color = col;
     d.bg_opa = LV_OPA_COVER;
     d.border_opa = LV_OPA_TRANSP;
-    int sz = (int)(dia + 0.5f);
-    if (sz < 1) sz = 1;
     int icx = (int)(cx + 0.5f), icy = (int)(cy + 0.5f);
-    int x1 = icx - sz / 2, y1 = icy - sz / 2;
-    lv_area_t a = {x1, y1, x1 + sz - 1, y1 + sz - 1};
+    int r = (int)(dia * 0.5f + 0.5f);
+    if (r < 0) r = 0;
+    // 奇数边长 2r+1，几何中心严格落在 (icx, icy)，消除奇偶取整导致的 0.5px 偏心
+    lv_area_t a = {icx - r, icy - r, icx + r, icy + r};
     lv_draw_rect(layer, &d, &a);
 }
 
-// 圆环用同心圆盘挖空绘制，避免 lv_draw_arc(0..360,rounded=1) 在 0 度端点叠出鼓包导致「圆圈歪」
+// 圆环用同心圆盘挖空绘制，外/内盘共用同一整数中心与整数半径，四边厚度完全一致
 static void vring(lv_layer_t* layer, lv_color_t col, uint32_t bg_hex,
                   float cx, float cy, float dia, float thick) {
-    vdisc(layer, col, cx, cy, dia);
-    float inner = dia - 2.0f * thick;
-    if (inner > 1.0f) vdisc(layer, lv_color_hex(bg_hex), cx, cy, inner);
+    int icx = (int)(cx + 0.5f), icy = (int)(cy + 0.5f);
+    int ro = (int)(dia * 0.5f + 0.5f);
+    int ri = ro - (int)(thick + 0.5f);
+    vdisc(layer, col, (float)icx, (float)icy, (float)(2 * ro));
+    if (ri > 0) vdisc(layer, lv_color_hex(bg_hex), (float)icx, (float)icy, (float)(2 * ri));
 }
 
 static void vtri(lv_layer_t* layer, lv_color_t col,
@@ -1155,13 +1171,13 @@ static void on_vec_icon_draw(lv_event_t* e) {
         vdisc(layer, col, cx + 5 * s, cy - 1 * s, 2.6f * s);
         break;
     }
-    case 11: { // 音乐双音符
+    case 11: { // 音乐双音符（包围盒按中心对称校正）
         int lw = (int)(2.6f * s + 0.5f);
-        vline_seg(layer, col, lw, cx - 4 * s, cy + 5 * s, cx - 4 * s, cy - 10 * s);
-        vline_seg(layer, col, lw, cx - 4 * s, cy - 10 * s, cx + 11 * s, cy - 13 * s);
-        vline_seg(layer, col, lw, cx + 11 * s, cy - 13 * s, cx + 11 * s, cy + 2 * s);
-        vdisc(layer, col, cx - 8 * s, cy + 6 * s, 5.2f * s);
-        vdisc(layer, col, cx + 7 * s, cy + 3 * s, 5.2f * s);
+        vline_seg(layer, col, lw, cx - 5 * s, cy + 7 * s, cx - 5 * s, cy - 8 * s);
+        vline_seg(layer, col, lw, cx - 5 * s, cy - 8 * s, cx + 10 * s, cy - 11 * s);
+        vline_seg(layer, col, lw, cx + 10 * s, cy - 11 * s, cx + 10 * s, cy + 4 * s);
+        vdisc(layer, col, cx - 9 * s, cy + 8 * s, 5.2f * s);
+        vdisc(layer, col, cx + 6 * s, cy + 5 * s, 5.2f * s);
         break;
     }
     case 12: { // 相册：相框 + 山 + 太阳
@@ -1193,14 +1209,14 @@ static void on_vec_icon_draw(lv_event_t* e) {
         }
         break;
     }
-    case 15: { // 传图传歌上传箭头 + 托盘
+    case 15: { // 传图传歌上传箭头 + 托盘（上下包围盒对称）
         int lw = (int)(2.8f * s + 0.5f);
-        vline_seg(layer, col, lw, cx, cy + 3 * s, cx, cy - 13 * s);
-        vline_seg(layer, col, lw, cx, cy - 13 * s, cx - 7 * s, cy - 5 * s);
-        vline_seg(layer, col, lw, cx, cy - 13 * s, cx + 7 * s, cy - 5 * s);
-        vline_seg(layer, col, lw, cx - 12 * s, cy + 1 * s, cx - 12 * s, cy + 11 * s);
-        vline_seg(layer, col, lw, cx - 12 * s, cy + 11 * s, cx + 12 * s, cy + 11 * s);
-        vline_seg(layer, col, lw, cx + 12 * s, cy + 11 * s, cx + 12 * s, cy + 1 * s);
+        vline_seg(layer, col, lw, cx, cy + 4 * s, cx, cy - 12 * s);
+        vline_seg(layer, col, lw, cx, cy - 12 * s, cx - 7 * s, cy - 4 * s);
+        vline_seg(layer, col, lw, cx, cy - 12 * s, cx + 7 * s, cy - 4 * s);
+        vline_seg(layer, col, lw, cx - 12 * s, cy + 2 * s, cx - 12 * s, cy + 12 * s);
+        vline_seg(layer, col, lw, cx - 12 * s, cy + 12 * s, cx + 12 * s, cy + 12 * s);
+        vline_seg(layer, col, lw, cx + 12 * s, cy + 12 * s, cx + 12 * s, cy + 2 * s);
         break;
     }
     case 16: { // 重扫 TF 双弧循环
@@ -1215,6 +1231,20 @@ static void on_vec_icon_draw(lv_event_t* e) {
         }
         vtri(layer, col, cx + 5 * s, cy - 15 * s, cx + 15 * s, cy - 13 * s, cx + 9 * s, cy - 5 * s);
         vtri(layer, col, cx - 5 * s, cy + 15 * s, cx - 15 * s, cy + 13 * s, cx - 9 * s, cy + 5 * s);
+        break;
+    }
+    case 17: { // 设备信息：正圆 i 图标（与重扫 TF 区分，严格同心）
+        vring(layer, col, cfg->bg_hex, cx, cy, 27.0f * s, 2.8f * s);
+        vdisc(layer, col, cx, cy - 6.5f * s, 3.4f * s);
+        lv_draw_rect_dsc_t rd;
+        lv_draw_rect_dsc_init(&rd);
+        rd.radius = 2;
+        rd.bg_color = col;
+        rd.bg_opa = LV_OPA_COVER;
+        rd.border_opa = LV_OPA_TRANSP;
+        lv_area_t stem = {(int32_t)(cx - 1.6f * s), (int32_t)(cy - 2.5f * s),
+                          (int32_t)(cx + 1.6f * s), (int32_t)(cy + 9.5f * s)};
+        lv_draw_rect(layer, &rd, &stem);
         break;
     }
     default:
@@ -3682,12 +3712,11 @@ static void build_launcher_layer(lv_obj_t* scr) {
 
         // 图标圆环底座（StopWatch 石墨面板 + 橙色细环）
         lv_obj_t* ring = make_rect_simple(g_lch_tiles[i], 27, 10, 54, 54, MC_PANEL, LV_RADIUS_CIRCLE);
-        moto_style_obj(ring, MC_PANEL, (i == 0 || i == 1 || i == 2) ? MC_ICE : MC_GRAF, 2, LV_RADIUS_CIRCLE);
+        moto_style_obj(ring, MC_PANEL, (i == 0 || i == 1 || i == 2 || i == 5) ? MC_ICE : 0x3A4252, 2, LV_RADIUS_CIRCLE);
         lv_obj_remove_flag(ring, LV_OBJ_FLAG_CLICKABLE);
 
-        // 矢量图标 id 10..16
-        int icon_id = (i < 7) ? (10 + i) : 16;
-        if (i == 6) icon_id = 16;
+        // 8 个独立矢量图标 id 10..17，图标画布严格居中于 54x54 圆环内
+        int icon_id = 10 + i;
         make_vec_icon(ring, 8, 8, 38, 38, icon_id, (i < 3 || i == 5) ? MC_ICE : MC_WHITE);
         s_vec_cfg[s_vec_cfg_cnt - 1].bg_hex = MC_PANEL;
 

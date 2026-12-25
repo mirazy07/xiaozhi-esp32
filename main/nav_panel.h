@@ -6,6 +6,14 @@
 // 在 main.cc 的 app.Initialize() 之后调用一次。
 // 内部会启动一个 HTTP 服务(端口 8080)接收手机推送的导航数据，
 // 并在 LVGL 主线程上绘制一个覆盖式的导航页。
+// 统一 StopWatch 点阵字库画布标签（所有自定义页面共用同一套 16x16 中文 + 12px ASCII 字形）
+void* nav_ui_make_cjk_text(void* parent, int x, int y, int w, int h,
+                           const char* txt, uint32_t fg, uint32_t bg,
+                           bool center, bool bold,
+                           uint8_t** buf_out, int* stride_out);
+void nav_ui_set_cjk_text(void* cv, uint8_t* buf, int stride, int w, int h,
+                         uint32_t bg, const char* txt, uint32_t fg,
+                         bool center, bool bold);
 void nav_panel_init(void);
 void nav_settings_toggle(void);
 void nav_settings_set(bool open);

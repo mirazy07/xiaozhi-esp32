@@ -1106,12 +1106,12 @@ static void gal_update_caption(void) {
         xSemaphoreGive(g_sd_mux);
     }
     if (lv_obj_get_width(g_gal_layer) > 0) {
-        lv_obj_set_width(g_gal_lbl, GAL_W - 150);
-        lv_label_set_long_mode(g_gal_lbl, LV_LABEL_LONG_DOT);
-        lv_label_set_text(g_gal_lbl, nm);
+        nav_ui_set_cjk_text(g_gal_lbl, g_gal_lbl_buf, g_gal_lbl_stride, GAL_W - 164, 22,
+                            TF_C_CARD, nm, TF_C_WHITE, false, false);
         char cb[32];
         snprintf(cb, sizeof(cb), "%d / %d", idx + 1, n > 0 ? n : 0);
-        lv_label_set_text(g_gal_cnt, cb);
+        nav_ui_set_cjk_text(g_gal_cnt, g_gal_cnt_buf, g_gal_cnt_stride, 96, 22,
+                            TF_C_CARD, cb, TF_C_ICE, true, false);
         // 顶部居中轻提示
     }
 }
@@ -1152,38 +1152,32 @@ static bool gal_build_objs(void) {
     lv_obj_set_style_bg_opa(g_gal_bar, LV_OPA_90, 0);
     lv_obj_set_style_border_width(g_gal_bar, 1, 0);
     lv_obj_set_style_border_color(g_gal_bar, lv_color_hex(TF_C_GRAF), 0);
-    g_gal_lbl = lv_label_create(g_gal_bar);
-    lv_obj_set_style_text_color(g_gal_lbl, lv_color_hex(TF_C_WHITE), 0);
-    lv_obj_set_pos(g_gal_lbl, 14, 7);
-    g_gal_cnt = lv_label_create(g_gal_bar);
-    lv_obj_set_style_text_color(g_gal_cnt, lv_color_hex(TF_C_ICE), 0);
-    lv_obj_set_pos(g_gal_cnt, GAL_W - 32 - 110, 7);
+    g_gal_lbl = (lv_obj_t*)nav_ui_make_cjk_text(g_gal_bar, 12, 6, GAL_W - 164, 22,
+                                                "", TF_C_WHITE, TF_C_CARD, false, false,
+                                                &g_gal_lbl_buf, &g_gal_lbl_stride);
+    g_gal_cnt = (lv_obj_t*)nav_ui_make_cjk_text(g_gal_bar, GAL_W - 32 - 104, 6, 96, 22,
+                                                "", TF_C_ICE, TF_C_CARD, true, false,
+                                                &g_gal_cnt_buf, &g_gal_cnt_stride);
 
     // 右上角返回/关闭胶囊
     g_gal_back = tf_rect(g_gal_layer, GAL_W - 96, 10, 84, 32, TF_C_PANEL, 16);
     lv_obj_set_style_bg_opa(g_gal_back, LV_OPA_90, 0);
     lv_obj_set_style_border_width(g_gal_back, 1, 0);
     lv_obj_set_style_border_color(g_gal_back, lv_color_hex(TF_C_GRAF), 0);
-    lv_obj_t* bl = lv_label_create(g_gal_back);
-    lv_obj_set_style_text_color(bl, lv_color_hex(TF_C_WHITE), 0);
-    lv_label_set_text(bl, "关闭");
-    lv_obj_center(bl);
+    (void)nav_ui_make_cjk_text(g_gal_back, 5, 3, 74, 26, "关闭", TF_C_WHITE, TF_C_PANEL,
+                               true, true, nullptr, nullptr);
 
-    g_gal_empty = lv_label_create(g_gal_layer);
-    lv_obj_set_style_text_color(g_gal_empty, lv_color_hex(0xD0D4DC), 0);
-    lv_obj_set_pos(g_gal_empty, 20, 126);
-    lv_obj_set_size(g_gal_empty, GAL_W - 40, 70);
-    lv_obj_set_style_text_align(g_gal_empty, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(g_gal_empty, "TF 卡暂无照片\n请在网页上传页上传或放入 /pics 目录");
+    g_gal_empty = (lv_obj_t*)nav_ui_make_cjk_text(g_gal_layer, 20, 122, GAL_W - 40, 28,
+                        "TF 卡暂无照片", 0xD0D4DC, TF_C_BG, true, false, nullptr, nullptr);
+    (void)nav_ui_make_cjk_text(g_gal_layer, 20, 154, GAL_W - 40, 26,
+                        "请在网页上传页上传或放入 /pics 目录", 0xD0D4DC, TF_C_BG, true, false, nullptr, nullptr);
     lv_obj_add_flag(g_gal_empty, LV_OBJ_FLAG_HIDDEN);
 
     // 顶部左下角提示胶囊
     lv_obj_t* tip = tf_rect(g_gal_layer, 12, 10, 236, 28, TF_C_CARD, 14);
     lv_obj_set_style_bg_opa(tip, LV_OPA_80, 0);
-    lv_obj_t* tl = lv_label_create(tip);
-    lv_obj_set_style_text_color(tl, lv_color_hex(0xD0D4DC), 0);
-    lv_label_set_text(tl, "左右滑动切图 · 右上关闭");
-    lv_obj_center(tl);
+    (void)nav_ui_make_cjk_text(tip, 4, 3, 228, 22, "左右滑动切图 · 右上关闭", 0xD0D4DC,
+                               TF_C_CARD, true, false, nullptr, nullptr);
 
     lv_obj_add_flag(g_gal_layer, LV_OBJ_FLAG_HIDDEN);
     g_gal_objs_built = true;
