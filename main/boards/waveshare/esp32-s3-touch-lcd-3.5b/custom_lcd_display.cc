@@ -62,7 +62,11 @@ static void gb_extract_act_code(const char* msg) {
             if (cur_len == 0) cur_start = i;
             cur_len++;
         } else {
-            if (cur_len >= 4 && cur_len <= 6 && cur_len > best_len) { best_len = cur_len; best_pos = cur_start; }
+            bool after_colon = (cur_start > 0 && msg[cur_start - 1] == ':');
+            if (cur_len >= 4 && cur_len <= 6 && !after_colon && cur_len > best_len) {
+                best_len = cur_len;
+                best_pos = cur_start;
+            }
             cur_len = 0;
             if (msg[i] == '\0') break;
         }

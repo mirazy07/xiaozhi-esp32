@@ -59,6 +59,9 @@ static volatile uint32_t g_ui_hb = 0;
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "lwip/sockets.h"
+#include "lwip/netdb.h"
+#include "lwip/ip_addr.h"
+#include <sys/time.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -4977,6 +4980,65 @@ static void process_request(int fd, const char* req, int req_len) {
         return;
     }
 
+    if (strncmp(req, "GET /nettest", 12) == 0) {
+        char ipbuf[24] = {0};
+        uint32_t ip_net = 0;
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo* res = nullptr;
+        int gr = getaddrinfo("api.tenclass.net", nullptr, &hints, &res);
+        int d_err = gr;
+        if (gr == 0 && res) {
+            struct sockaddr_in* sa = (struct sockaddr_in*)res->ai_addr;
+            unsigned char b4[4];
+            memcpy(b4, &sa->sin_addr.s_addr, 4);
+            snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u", (unsigned)b4[0], (unsigned)b4[1], (unsigned)b4[2], (unsigned)b4[3]);
+            memcpy(&ip_net, &sa->sin_addr.s_addr, 4);
+            freeaddrinfo(res);
+        }
+        auto tcp_probe = [](uint32_t ipn, int port) -> int {
+            if (!ipn) return -9999;
+            int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (fd < 0) return -1000 - (int)errno;
+            struct timeval tv;
+            tv.tv_sec = 5; tv.tv_usec = 0;
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            struct sockaddr_in a;
+            memset(&a, 0, sizeof(a));
+            a.sin_family = AF_INET;
+            a.sin_port = htons((uint16_t)port);
+            memcpy(&a.sin_addr.s_addr, &ipn, 4);
+            int rc = connect(fd, (struct sockaddr*)&a, sizeof(a));
+            int e = (rc == 0) ? 0 : (int)errno;
+            close(fd);
+            return (rc == 0) ? 0 : -e;
+        };
+        int c443 = tcp_probe(ip_net, 443);
+        int c8883 = tcp_probe(ip_net, 8883);
+        int c53 = tcp_probe((uint32_t)ipaddr_addr("223.5.5.5"), 53);
+        static char s443[40], s8883[40], s53[40];
+        snprintf(s443, sizeof(s443), "%s", c443 == 0 ? "OK" : strerror(-c443));
+        snprintf(s8883, sizeof(s8883), "%s", c8883 == 0 ? "OK" : strerror(-c8883));
+        snprintf(s53, sizeof(s53), "%s", c53 == 0 ? "OK" : strerror(-c53));
+        for (char* q = s443; *q; ++q) if (*q == '"' || *q == '\\' || *q < 32) *q = ' ';
+        for (char* q = s8883; *q; ++q) if (*q == '"' || *q == '\\' || *q < 32) *q = ' ';
+        for (char* q = s53; *q; ++q) if (*q == '"' || *q == '\\' || *q < 32) *q = ' ';
+        uint16_t ikb = (uint16_t)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
+        uint16_t iblk = (uint16_t)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024);
+        static char r[1024];
+        int n = snprintf(r, sizeof(r),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
+            "{\"ok\":true,\"dns_ret\":%d,\"ip\":\"%s\",\"c443\":%d,\"s443\":\"%s\",\"c8883\":%d,\"s8883\":\"%s\",\"c53\":%d,\"s53\":\"%s\",\"ikb\":%u,\"iblk\":%u,\"ds\":%d}",
+            CORS_HDR, d_err, ipbuf, c443, s443, c8883, s8883, c53, s53, (unsigned)ikb, (unsigned)iblk,
+            (int)Application::GetInstance().GetDeviceState());
+        if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
+        send_all_blocking(fd, r, n);
+        return;
+    }
+
     if (strncmp(req, "GET /status", 11) == 0) {
         int roads_n = -1, route_pts = -1;
         if (g_map && g_map_mux && xSemaphoreTake(g_map_mux, pdMS_TO_TICKS(30)) == pdTRUE) {
@@ -5007,7 +5069,8 @@ static void process_request(int fd, const char* req, int req_len) {
         char xs[64], ac[16], ou[48];
         int xi = 0;
         for (const char* p = xraw; p && *p && xi < (int)sizeof(xs) - 1; ++p) {
-            xs[xi++] = (*p == '"' || *p == '\\') ? ' ' : *p;
+            char ch = *p;
+            xs[xi++] = (ch < 32 || ch == '"' || ch == '\\') ? ' ' : ch;
         }
         xs[xi] = '\0';
         snprintf(ac, sizeof(ac), "%s", nav_xiaozhi_act_code());
