@@ -2631,10 +2631,13 @@ static void on_lean_draw(lv_event_t* e) {
     for (int i = 0; i < 16; i++) {
         float sa = (float)i * 6.2831853f / 16.0f;
         float rm = emax ? (emax[i] / 1.5f) * gr : 6.0f;
-        if (rm > gr) rm = gr; if (rm < 7.0f) rm = 7.0f;
-        mx[i] = gx + rm * cosf(sa); my[i] = gy + rm * sinf(sa);
+        if (rm > gr) rm = gr;
+        if (rm < 7.0f) rm = 7.0f;
+        mx[i] = gx + rm * cosf(sa);
+        my[i] = gy + rm * sinf(sa);
         float rr = erec ? (erec[i] / 1.5f) * gr : 6.0f;
-        if (rr > gr) rr = gr; if (rr < 7.0f) rr = 7.0f;
+        if (rr > gr) rr = gr;
+        if (rr < 7.0f) rr = 7.0f;
         rx[i] = gx + rr * cosf(sa); ry[i] = gy + rr * sinf(sa);
     }
     for (int i = 0; i < 16; i++) {
@@ -4959,8 +4962,13 @@ static void launcher_refresh_status(void) {
         lv_obj_set_style_text_color(g_lch_clk, lv_color_hex(MC_WHITE), 0);
     }
     if (g_lch_date_lbl) {
-        char db[20] = "--";
-        if (has_tm) snprintf(db, sizeof(db), "%04d-%02d-%02d", ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday);
+        char db[32] = "--";
+        if (has_tm) {
+            unsigned yr = (unsigned)(ti.tm_year + 1900) % 10000u;
+            unsigned mo = (unsigned)(ti.tm_mon + 1) % 100u;
+            unsigned dy = (unsigned)ti.tm_mday % 100u;
+            snprintf(db, sizeof(db), "%04u-%02u-%02u", yr, mo, dy);
+        }
         set_label_if_changed(g_lch_date_lbl, db);
     }
 
