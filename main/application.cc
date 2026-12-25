@@ -24,6 +24,12 @@ extern "C" void nav_diag_mark(int step, uint32_t arg);
 
 #define TAG "Application"
 
+extern "C" {
+extern volatile uint32_t g_xa_tx_pkts;
+extern volatile uint32_t g_xa_rx_pkts;
+extern volatile int g_xa_ach_open;
+}
+
 Application::Application() : notify_player_(audio_service_) {
     event_group_ = xEventGroupCreate();
 
@@ -281,15 +287,13 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
-                if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
-                    // Drop the remaining packets. Leaving them in the queue would
-                    // stall the Opus codec task (it waits for queue space), which in
-                    // turn deadlocks the whole audio input pipeline, as no new
-                    // MAIN_EVENT_SEND_AUDIO event would ever be triggered again.
+                bool sent_ok = protocol_ && protocol_->SendAudio(std::move(packet));
+                if (!sent_ok) {
                     while (audio_service_.PopPacketFromSendQueue())
                         ;
                     break;
                 }
+                g_xa_tx_pkts++;
             }
         }
 
@@ -634,12 +638,14 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
+        g_xa_rx_pkts++;
         if (GetDeviceState() == kDeviceStateSpeaking) {
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+        g_xa_ach_open = 1;
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG,
@@ -650,6 +656,7 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelClosed([this, &board]() {
+        g_xa_ach_open = 0;
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
             auto display = Board::GetInstance().GetDisplay();

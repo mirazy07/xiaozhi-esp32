@@ -4950,6 +4950,11 @@ extern volatile int g_tcp_bind_err;
 extern volatile int g_tcp_bound_port;
 extern volatile int g_nav_init_stage;
 volatile uint32_t g_tcp_hwm = 0;
+extern "C" {
+volatile uint32_t g_xa_tx_pkts = 0;
+volatile uint32_t g_xa_rx_pkts = 0;
+volatile int g_xa_ach_open = 0;
+}
 RTC_NOINIT_ATTR uint32_t g_nav_rtc_magic;
 RTC_NOINIT_ATTR uint32_t g_nav_rtc_boot_cnt;
 RTC_NOINIT_ATTR uint32_t g_nav_rtc_reboot_tag;
@@ -5082,7 +5087,8 @@ static void process_request(int fd, const char* req, int req_len) {
             g_mqtt_diag_stage, g_mqtt_start_rc, g_mqtt_tls_err, (unsigned)g_mqtt_err_bits, mstr,
             g_ssl_mbed_err, g_ssl_esp_err, sstr,
             (unsigned)esp_reset_reason(), (unsigned)nav_get_boot_cnt(), (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024),
-            (unsigned)g_nav_rtc_reboot_tag, (unsigned)g_nav_rtc_reboot_ms, (unsigned)g_nav_rtc_reboot_pc);
+            (unsigned)g_nav_rtc_reboot_tag, (unsigned)g_nav_rtc_reboot_ms, (unsigned)g_nav_rtc_reboot_pc,
+            g_xa_ach_open, (unsigned)g_xa_tx_pkts, (unsigned)g_xa_rx_pkts);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;
@@ -5145,6 +5151,22 @@ static void process_request(int fd, const char* req, int req_len) {
             (int)g_music_has_cover, (int)strlen(g_music_lyric),
             (unsigned long)g_ui_hb, ac, mqtt_cfg, ws_cfg, (unsigned long)nav_lcd_flush_timeouts(), ou,
             g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_nav_init_stage, tf_f);
+        if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
+        send_all_blocking(fd, r, n);
+        return;
+    }
+
+    if (strncmp(req, "GET /xtest", 10) == 0) {
+        const char* q = strchr(req, '?');
+        if (q && strstr(q, "cmd=toggle")) Application::GetInstance().ToggleChatState();
+        else if (q && strstr(q, "cmd=stop")) Application::GetInstance().StopListening();
+        else if (q && strstr(q, "cmd=start")) Application::GetInstance().StartListening();
+        char r[256];
+        int n = snprintf(r, sizeof(r),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
+            "{\"ok\":true,\"ds\":%d,\"ach\":%d,\"atx\":%u,\"arx\":%u}",
+            CORS_HDR, (int)Application::GetInstance().GetDeviceState(), g_xa_ach_open,
+            (unsigned)g_xa_tx_pkts, (unsigned)g_xa_rx_pkts);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;
