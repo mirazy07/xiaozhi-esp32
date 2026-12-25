@@ -46,6 +46,8 @@ set(SOURCES "audio/audio_codec.cc"
             "nav_ble.cc"
             "nav_wallpaper.c"
             "nav_ui_assets.c"
+            "nav_font_cjk_16.c"
+            "nav_font_cjk_20.c"
             "nav_web_html.c"
             )
 

@@ -66,6 +66,10 @@ int waveshare_3_5b_touch_points(int16_t* xs, int16_t* ys, int max_pts);
 void waveshare_3_5b_set_lvgl_touch_enabled(bool en);
 
 LV_FONT_DECLARE(font_noto_sans_basic_16_4);
+LV_FONT_DECLARE(font_noto_sans_basic_20_4);
+LV_FONT_DECLARE(font_noto_sans_basic_30_4);
+LV_FONT_DECLARE(nav_font_cjk_16);
+LV_FONT_DECLARE(nav_font_cjk_20);
 
 #define TAG "nav_panel"
 
@@ -173,9 +177,9 @@ static lv_obj_t* g_layer       = nullptr;
 static lv_obj_t* g_arrow       = nullptr;
 static lv_obj_t* g_road_canvas = nullptr;
 static uint8_t*  g_road_buf    = nullptr;
-static lv_draw_buf_t* g_road_db = nullptr;
+static lv_draw_buf_t* g_road_db __attribute__((unused)) = nullptr;
 static int       g_road_stride_px = 296;
-static int       g_road_w      = 186;
+static int       g_road_w __attribute__((unused)) = 186;
 static lv_obj_t* g_dist_label  = nullptr;
 static lv_obj_t* g_telem_label = nullptr;
 static lv_obj_t* g_telem_canvas = nullptr;
@@ -899,7 +903,7 @@ static void apply_home_wallpaper(lv_obj_t* scr) {
 // ---------------------------------------------------------------------------
 // 控件构建（320x480 竖屏逻辑坐标，flush 旋正到物理玻璃）
 // ---------------------------------------------------------------------------
-static lv_obj_t* make_img(lv_obj_t* parent, const NavBmp& b, int x, int y) {
+static lv_obj_t* __attribute__((unused)) make_img(lv_obj_t* parent, const NavBmp& b, int x, int y) {
     lv_obj_t* im = lv_image_create(parent);
     lv_image_set_src(im, b.dsc);
     lv_obj_set_size(im, b.w, b.h);
@@ -948,10 +952,10 @@ static lv_obj_t* make_zoom_btn(lv_obj_t* parent, int x, int y, const char* txt, 
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(b, on_zoom_btn, LV_EVENT_CLICKED, (void*)(intptr_t)dir);
     if (dir > 0) s_zoom_in_btn = b; else s_zoom_out_btn = b;
-    lv_obj_t* hb = make_rect(b, 10, 15, 16, 4, 0xFFFFFF, 2);
+    lv_obj_t* hb = make_rect(b, 10, 15, 16, 4, MC_WHITE, 2);
     lv_obj_remove_flag(hb, LV_OBJ_FLAG_CLICKABLE);
     if (dir > 0) {
-        lv_obj_t* vb = make_rect(b, 16, 9, 4, 16, 0xFFFFFF, 2);
+        lv_obj_t* vb = make_rect(b, 16, 9, 4, 16, MC_WHITE, 2);
         lv_obj_remove_flag(vb, LV_OBJ_FLAG_CLICKABLE);
     }
     return b;
@@ -1024,7 +1028,7 @@ static lv_obj_t* moto_make_canvas(lv_obj_t* parent, uint8_t** buf, int* stride,
     return cv;
 }
 
-static void moto_fill_buf(uint8_t* buf, int stride, int w, int h, uint16_t col) {
+static void __attribute__((unused)) moto_fill_buf(uint8_t* buf, int stride, int w, int h, uint16_t col) {
     if (!buf) return;
     uint16_t* dst = (uint16_t*)buf;
     for (int y = 0; y < h; y++) {
@@ -1074,23 +1078,44 @@ static void moto_cjk_center(uint16_t* dst, int stride, int w, int h,
 static void moto_canvas_text(lv_obj_t* cv, uint8_t* buf, int stride, int w, int h,
                              uint32_t bg, const char* txt, uint32_t fg,
                              bool center, bool bold, float scale = 1.0f) {
-    if (!cv || !buf) return;
-    moto_fill_buf(buf, stride, w, h, mc565(bg));
-    moto_cjk_center((uint16_t*)buf, stride, w, h, txt, mc565(fg), center, bold, scale);
-    lv_obj_invalidate(cv);
+    (void)buf; (void)stride; (void)w; (void)h; (void)bg; (void)center; (void)bold; (void)scale;
+    if (!cv || !txt) return;
+    lv_label_set_text(cv, txt);
+    lv_obj_set_style_text_color(cv, lv_color_hex(fg), 0);
 }
 
 static lv_obj_t* moto_make_cjk(lv_obj_t* parent, int x, int y, int w, int h,
                                const char* txt, uint32_t fg, uint32_t bg,
                                bool center, bool bold,
                                uint8_t** buf_out, int* stride_out) {
-    uint8_t* buf = nullptr;
-    int stride = w;
-    lv_obj_t* cv = moto_make_canvas(parent, &buf, &stride, x, y, w, h);
-    if (buf_out) *buf_out = buf;
-    if (stride_out) *stride_out = stride;
-    moto_canvas_text(cv, buf, stride, w, h, bg, txt, fg, center, bold);
-    return cv;
+    (void)bg; (void)bold;
+    lv_obj_t* l = lv_label_create(parent);
+    const lv_font_t* f = &nav_font_cjk_16;
+    int lh = ((int)(f)->line_height);
+    int hh = h >= lh ? h : lh;
+    lv_obj_set_pos(l, x, y);
+    lv_obj_set_size(l, w, hh);
+    lv_label_set_long_mode(l, center ? LV_LABEL_LONG_CLIP : LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(l, center ? LV_TEXT_ALIGN_CENTER : LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_set_style_text_font(l, f, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(fg), 0);
+    lv_obj_set_style_pad_all(l, 0, 0);
+    lv_obj_set_style_pad_top(l, h > lh ? (h - lh) / 2 : 0, 0);
+    lv_obj_set_style_bg_opa(l, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(l, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    lv_label_set_text(l, txt ? txt : "");
+    if (buf_out) *buf_out = (uint8_t*)l;
+    if (stride_out) *stride_out = w;
+    return l;
+}
+
+static void cjk_label_font20(lv_obj_t* l, int h) {
+    if (!l) return;
+    const lv_font_t* f = &nav_font_cjk_20;
+    int lh = ((int)(f)->line_height);
+    lv_obj_set_style_text_font(l, f, 0);
+    lv_obj_set_height(l, h >= lh ? h : lh);
+    lv_obj_set_style_pad_top(l, h > lh ? (h - lh) / 2 : 0, 0);
 }
 
 void* nav_ui_make_cjk_text(void* parent, int x, int y, int w, int h,
@@ -1107,7 +1132,7 @@ void nav_ui_set_cjk_text(void* cv, uint8_t* buf, int stride, int w, int h,
     moto_canvas_text((lv_obj_t*)cv, buf, stride, w, h, bg, txt, fg, center, bold);
 }
 
-static void moto_draw_lyric(uint16_t* dst, int stride, int w, int h, const char* txt) {
+static void __attribute__((unused)) moto_draw_lyric(uint16_t* dst, int stride, int w, int h, const char* txt) {
     if (!txt || !txt[0]) return;
     uint16_t fg = mc565(MC_SOFT);
     int tw = draw_cjk_text(dst, stride, 4096, h, 0, 0, txt, fg, false);
@@ -1402,7 +1427,7 @@ static void on_turn_icon_draw(lv_event_t* e) {
     float cx = (float)a.x1 + (float)lv_area_get_width(&a) * 0.5f;
     float cy = (float)a.y1 + (float)lv_area_get_height(&a) * 0.5f + 2.0f;
     float s = (float)lv_area_get_width(&a) / 66.0f;
-    lv_color_t col = lv_color_hex(s_turn_near ? 0xFF5500u : 0xFFFFFFu); // 近场<=300m 橙色警示箭头，远场暖白
+    lv_color_t col = lv_color_hex(s_turn_near ? MC_ICE : MC_WHITE); // 近场橙色高亮，远场主题主字色（浅底深字）
     int w = (int)(8.5f * s + 0.5f);
     int ti = s_turn_icon_ti;
     if (ti == 0) { // 右转
@@ -1464,7 +1489,7 @@ static void on_orient_compass_draw(lv_event_t* e) {
     ln.color = lv_color_hex(0xFF4B43);
     ln.p2.x = (lv_value_precise_t)(cx + nx * 11.0f); ln.p2.y = (lv_value_precise_t)(cy + ny * 11.0f);
     lv_draw_line(layer, &ln);
-    vdisc(layer, lv_color_hex(0xFFFFFF), cx, cy, 4);
+    vdisc(layer, lv_color_hex(MC_QUIET), cx, cy, 3);
 }
 
 // 速度 270 度弧表盘（StopWatch createArcGauge 风格，底部开口）
@@ -1495,7 +1520,7 @@ static void on_speed_dial_draw(lv_event_t* e) {
     if (p < 0.0f) p = 0.0f;
     float span = 270.0f * p;
     if (span >= 2.0f) {
-        arc.color = lv_color_hex(0xFF5500);
+        arc.color = lv_color_hex(MC_ICE);
         if (135.0f + span <= 360.0f) {
             arc.start_angle = 135; arc.end_angle = (lv_value_precise_t)(135.0f + span);
             lv_draw_arc(layer, &arc);
@@ -1518,7 +1543,7 @@ static void blend_px565(uint16_t* dst, uint16_t fg, uint16_t bg, uint8_t a8) {
 }
 
 // StopWatch espMoto 字模放大抗锯齿法：16px 4bpp 字模双线性放大 + smoothstep 锐化
-static void draw_sw_big_num(uint8_t* buf, int stride_px, int w, int h, const char* txt,
+static void __attribute__((unused)) draw_sw_big_num(uint8_t* buf, int stride_px, int w, int h, const char* txt,
                             float scale, uint32_t fg_hex, uint32_t bg_hex) {
     uint16_t bg565 = mc565(bg_hex), fg565 = mc565(fg_hex);
     uint16_t* base = (uint16_t*)buf;
@@ -1723,12 +1748,8 @@ static void music_redraw(void) {
                      MC_BG, tf_src ? nav_tf_title() : (g_music_title[0] ? g_music_title : "未播放音乐"), MC_WHITE, true, true);
     moto_canvas_text(g_music_artist_c, g_music_artist_buf, g_music_artist_stride, 300, 22,
                      MC_BG, tf_src ? nav_tf_subtitle() : (g_music_artist[0] ? g_music_artist : "手机蓝牙音乐"), MC_QUIET, true, false);
-    if (g_music_lyric_c && g_music_lyric_buf) {
-        moto_fill_buf(g_music_lyric_buf, g_music_lyric_stride, 300, 40, mc565(MC_BG));
-        moto_draw_lyric((uint16_t*)g_music_lyric_buf, g_music_lyric_stride, 300, 40,
-                        tf_src ? nav_tf_lyric() : g_music_lyric);
-        lv_obj_invalidate(g_music_lyric_c);
-    }
+    moto_canvas_text(g_music_lyric_c, g_music_lyric_buf, g_music_lyric_stride, 300, 40, MC_BG,
+                     tf_src ? nav_tf_lyric() : g_music_lyric, MC_ICE, true, false);
     if (g_music_prog_bg && g_music_prog_fill && g_music_time_lbl) {
         if (tf_src) {
             lv_obj_remove_flag(g_music_prog_bg, LV_OBJ_FLAG_HIDDEN);
@@ -1768,10 +1789,14 @@ static void build_music_layer(lv_obj_t* scr) {
 
     g_music_title_c = moto_make_cjk(g_music_layer, 10, 224, 300, 26, "", MC_WHITE, MC_BG,
                                     true, true, &g_music_title_buf, &g_music_title_stride);
+    cjk_label_font20(g_music_title_c, 26);
     g_music_artist_c = moto_make_cjk(g_music_layer, 10, 254, 300, 22, "", MC_QUIET, MC_BG,
                                      true, false, &g_music_artist_buf, &g_music_artist_stride);
     g_music_lyric_c = moto_make_cjk(g_music_layer, 10, 280, 300, 40, "", MC_ICE, MC_BG,
                                     true, false, &g_music_lyric_buf, &g_music_lyric_stride);
+    lv_label_set_long_mode(g_music_lyric_c, LV_LABEL_LONG_WRAP);
+    lv_obj_set_height(g_music_lyric_c, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_top(g_music_lyric_c, 0, 0);
 
     // MOTO 布局：两侧石墨圆钮，中间大号暖白圆形播放键（纯矢量图标，不用文字符号）
     s_music_btns[0] = moto_round_btn(g_music_layer, 26, 342, 58, MC_PANEL, MC_GRAF, 1);
@@ -1844,9 +1869,15 @@ static void build_layer(lv_timer_t* /*timer*/) {
     s_turn_icon_ti = 2;
     g_turn_icon = make_turn_icon(badge, 10, 14, 66, 72);
 
-    // 大号 2x 抗锯齿距离数字画布（StopWatch 大数字主角）
-    g_dist_big_c = moto_make_canvas(badge, &g_dist_big_buf, &g_dist_big_stride, 88, 10, 206, 48);
-    draw_sw_big_num(g_dist_big_buf, g_dist_big_stride, 206, 48, "--", 2.0f, MC_WHITE, MC_CARD);
+    // 大号 30px Noto Sans 原生抗锯齿距离数字（与路名左对齐 x=88，跟 MOTO 大数字层级一致）
+    g_dist_big_c = moto_make_cjk(badge, 88, 8, 204, 48, "--", MC_WHITE, MC_CARD, false, false,
+                                 &g_dist_big_buf, &g_dist_big_stride);
+    lv_obj_set_style_text_font(g_dist_big_c, &font_noto_sans_basic_30_4, 0);
+    {
+        int nlh = ((int)(&font_noto_sans_basic_30_4)->line_height);
+        lv_obj_set_height(g_dist_big_c, 48 >= nlh ? 48 : nlh);
+        lv_obj_set_style_pad_top(g_dist_big_c, 48 > nlh ? (48 - nlh) / 2 : 0, 0);
+    }
     g_dist_label = nullptr;
     g_dist_prefix = nullptr;
 
@@ -1860,8 +1891,6 @@ static void build_layer(lv_timer_t* /*timer*/) {
     g_road_buf = nullptr;
     g_road_canvas = moto_make_cjk(badge, 88, 68, 204, 28, "请推送",
                                   MC_WHITE, MC_CARD, false, true, &g_road_buf, &g_road_stride_px);
-    g_road_db = g_road_canvas ? lv_canvas_get_draw_buf(g_road_canvas) : nullptr;
-    g_road_w = 204;
 
     // 2) 控制行 y=120：左侧罗盘圆钮 + 北朝上/车头朝上胶囊（均可一键切换），右侧全览与缩放
     g_orient_btn = make_rect(g_layer, 10, 120, 38, 38, MC_CARD, LV_RADIUS_CIRCLE);
@@ -1900,9 +1929,15 @@ static void build_layer(lv_timer_t* /*timer*/) {
     g_speed_dial = make_rect(sp, 2, 2, 80, 80, MC_CARD, 0);
     lv_obj_set_style_bg_opa(g_speed_dial, LV_OPA_TRANSP, 0);
     lv_obj_add_event_cb(g_speed_dial, on_speed_dial_draw, LV_EVENT_DRAW_MAIN, nullptr);
-    g_speed_num_c = moto_make_canvas(sp, &g_speed_num_buf, &g_speed_num_stride, 18, 23, 52, 34);
-    draw_sw_big_num(g_speed_num_buf, g_speed_num_stride, 52, 34, "0", 2.0f, MC_WHITE, MC_CARD);
-    moto_make_cjk(sp, 25, 66, 36, 20, "km/h", MC_QUIET, MC_CARD, false, false, nullptr, nullptr);
+    g_speed_num_c = moto_make_cjk(sp, 2, 18, 80, 38, "0", MC_WHITE, MC_CARD, true, false,
+                                  &g_speed_num_buf, &g_speed_num_stride);
+    lv_obj_set_style_text_font(g_speed_num_c, &font_noto_sans_basic_30_4, 0);
+    {
+        int slh = ((int)(&font_noto_sans_basic_30_4)->line_height);
+        lv_obj_set_height(g_speed_num_c, 38 >= slh ? 38 : slh);
+        lv_obj_set_style_pad_top(g_speed_num_c, 38 > slh ? (38 - slh) / 2 : 0, 0);
+    }
+    moto_make_cjk(sp, 2, 58, 80, 20, "km/h", MC_QUIET, MC_CARD, true, false, nullptr, nullptr);
 
     g_dot = make_rect(sp, 280, 13, 8, 8, MC_AMBER, LV_RADIUS_CIRCLE);
     lv_obj_remove_flag(g_dot, LV_OBJ_FLAG_CLICKABLE);
@@ -1919,10 +1954,10 @@ static void build_layer(lv_timer_t* /*timer*/) {
                                    MC_QUIET, MC_CARD, false, false, &g_telem_buf, &g_telem_stride);
     g_telem_label = nullptr;
 
-    // 5) 未收到手机数据提示胶囊（内嵌固定位图配色固定，底色固定深面板以保证两种主题下位图字都清晰）
-    g_tip_pill = make_rect(g_layer, 40, 302, 240, 28, 0x12151C, 14);
-    moto_style_obj(g_tip_pill, 0x12151C, MC_GRAF, 1, 14);
-    make_img(g_tip_pill, NAV_BMP_TIP, (236 - NAV_BMP_TIP.w) / 2, (28 - NAV_BMP_TIP.h) / 2);
+    // 5) 未收到手机数据提示胶囊（统一主题卡片底 + 高对比强调字）
+    g_tip_pill = make_rect(g_layer, 34, 302, 252, 30, MC_CARD, 15);
+    moto_style_obj(g_tip_pill, MC_CARD, MC_ICE, 1, 15);
+    moto_make_cjk(g_tip_pill, 4, 2, 244, 26, "请用手机网页开始推送", MC_ICE, MC_CARD, true, false, nullptr, nullptr);
     lv_obj_add_flag(g_tip_pill, LV_OBJ_FLAG_HIDDEN);
 
     g_nav_home_btn = make_rect(g_layer, 256, 338, 54, 32, MC_PANEL, 16);
@@ -1989,11 +2024,8 @@ static void update_nav_widgets(const NavData& d) {
         else if (v >= 1000) snprintf(ds, sizeof(ds), "%.1fkm", v / 1000.0);
         else snprintf(ds, sizeof(ds), "%dm", v);
     }
-    if (strcmp(ds, last_ds) != 0 && g_dist_big_c && g_dist_big_buf) {
-        strncpy(last_ds, ds, sizeof(last_ds) - 1);
-        draw_sw_big_num(g_dist_big_buf, g_dist_big_stride, 206, 48, ds, 2.0f, MC_WHITE, MC_CARD);
-        lv_obj_invalidate(g_dist_big_c);
-    }
+    (void)last_ds;
+    set_label_if_changed(g_dist_big_c, ds);
 
     // 转向副行：橙色转向词 + 暖白中文路名
     static char last_tc[16] = "";
@@ -2001,46 +2033,24 @@ static void update_nav_widgets(const NavData& d) {
     static const char* const kTurnCn[5] = {"右转", "左转", "直行", "掉头", "到达"};
     const char* tc = d.phone_data ? kTurnCn[(ti >= 0 && ti < 5) ? ti : 2] : "";
     const char* road = (d.phone_data && d.road[0]) ? d.road : (d.phone_data ? "" : "请推送");
-    if (strcmp(tc, last_tc) != 0 || strcmp(road, last_road) != 0) {
-        strncpy(last_tc, tc, sizeof(last_tc) - 1);
-        strncpy(last_road, road, sizeof(last_road) - 1);
-        if (g_road_canvas && g_road_buf) {
-            int w = g_road_w, h = 28;
-            moto_fill_buf(g_road_buf, g_road_stride_px, w, h, mc565(MC_CARD));
-            uint16_t* dst = (uint16_t*)g_road_buf;
-            int x = 0;
-            if (tc[0]) {
-                draw_cjk_text(dst, g_road_stride_px, w, h, 0, 2, tc, mc565(MC_ICE), true);
-                x = draw_cjk_text(dst, g_road_stride_px, w, h, 0, 2, tc, mc565(MC_ICE), false) + 8;
-            }
-            if (road[0] && x < w - 12) {
-                draw_cjk_text(dst, g_road_stride_px, w, h, x, 2, road, mc565(MC_WHITE), true);
-            }
-            lv_obj_invalidate(g_road_canvas);
-        }
+    (void)last_tc; (void)last_road;
+    if (g_road_canvas) {
+        char rb[160];
+        snprintf(rb, sizeof(rb), "%s%s%s", tc, (tc[0] && road[0]) ? " " : "", road);
+        set_label_if_changed(g_road_canvas, rb);
+        lv_obj_set_style_text_color(g_road_canvas, lv_color_hex(MC_WHITE), 0);
     }
 
-    // 速度弧与数字
+    // 速度弧与数字（原生 30px 标签居中于速度弧内）
     int spd = (d.phone_data && d.speed > 0) ? d.speed : 0;
     if (spd > 199) spd = 199;
     if (spd != g_speed_val) {
         g_speed_val = spd;
         if (g_speed_dial) lv_obj_invalidate(g_speed_dial);
-        char sb[12];
-        snprintf(sb, sizeof(sb), "%d", spd);
-        if (g_speed_num_c && g_speed_num_buf) {
-            draw_sw_big_num(g_speed_num_buf, g_speed_num_stride, 52, 34, sb,
-                            spd >= 100 ? 1.5f : 2.0f, MC_WHITE, MC_CARD);
-            lv_obj_invalidate(g_speed_num_c);
-        }
-    } else if (g_speed_num_c && g_speed_num_buf) {
-        static bool s_spd_init = false;
-        if (!s_spd_init) {
-            s_spd_init = true;
-            draw_sw_big_num(g_speed_num_buf, g_speed_num_stride, 52, 34, "0", 2.0f, MC_WHITE, MC_CARD);
-            lv_obj_invalidate(g_speed_num_c);
-        }
     }
+    char sb_cur[12];
+    snprintf(sb_cur, sizeof(sb_cur), "%d", spd);
+    set_label_if_changed(g_speed_num_c, sb_cur);
 
     // 剩余里程 / ETA 行
     static char last_eta[64] = "";
@@ -3642,6 +3652,7 @@ static void wifi_list_build(int W, int H) {
     make_rect_simple(g_wifi_list_layer, 12, 14, 5, 22, MC_ICE, 3);
     g_wifi_title_c = moto_make_cjk(g_wifi_list_layer, 24, 10, W - 124, 30, "WiFi 网络 · 扫描中",
                                    MC_WHITE, MC_BG, false, true, &g_wifi_title_buf, &g_wifi_title_stride);
+    cjk_label_font20(g_wifi_title_c, 30);
     g_wifi_list_back = make_rect_simple(g_wifi_list_layer, W - 88, 11, 74, 32, MC_PANEL, 16);
     moto_style_obj(g_wifi_list_back, MC_PANEL, MC_GRAF, 1, 16);
     moto_make_cjk(g_wifi_list_back, 0, 0, 74, 32, "返回", MC_WHITE, MC_PANEL, true, true, nullptr, nullptr);
@@ -3786,7 +3797,7 @@ static void pass_build(int W, int H) {
     lv_obj_add_flag(g_pass_layer, LV_OBJ_FLAG_CLICKABLE);
 
     make_rect_simple(g_pass_layer, 12, 14, 5, 22, MC_ICE, 3);
-    moto_make_cjk(g_pass_layer, 24, 10, W - 124, 30, "输入 WiFi 密码", MC_WHITE, MC_BG, false, true, nullptr, nullptr);
+    cjk_label_font20(moto_make_cjk(g_pass_layer, 24, 10, W - 124, 30, "输入 WiFi 密码", MC_WHITE, MC_BG, false, true, nullptr, nullptr), 30);
     g_pass_back = make_rect_simple(g_pass_layer, W - 88, 11, 74, 32, MC_PANEL, 16);
     moto_style_obj(g_pass_back, MC_PANEL, MC_GRAF, 1, 16);
     moto_make_cjk(g_pass_back, 0, 0, 74, 32, "返回", MC_WHITE, MC_PANEL, true, true, nullptr, nullptr);
@@ -3940,7 +3951,7 @@ static void build_settings_layer(int W, int H) {
 
     // 顶部标题栏：冰青竖条 + 「设置」+ 石墨胶囊关闭钮
     make_rect(g_set_layer, 16, 16, 5, 22, MC_ICE, 3);
-    moto_make_cjk(g_set_layer, 28, 12, 90, 30, "设置", MC_WHITE, MC_BG, false, true, nullptr, nullptr);
+    cjk_label_font20(moto_make_cjk(g_set_layer, 28, 12, 90, 30, "设置", MC_WHITE, MC_BG, false, true, nullptr, nullptr), 30);
     g_set_close_btn = make_rect(g_set_layer, W - 88, 11, 74, 32, MC_PANEL, 16);
     moto_style_obj(g_set_close_btn, MC_PANEL, MC_GRAF, 1, 16);
     moto_make_cjk(g_set_close_btn, 0, 0, 74, 32, "关闭", MC_WHITE, MC_PANEL, true, true, nullptr, nullptr);
@@ -4151,6 +4162,7 @@ static void build_launcher_layer(lv_obj_t* scr) {
     make_rect_simple(sb, 12, 12, 8, 8, MC_ICE, LV_RADIUS_CIRCLE);
     g_lch_clk = moto_make_cjk(sb, 28, 3, 76, 26, "00:00", MC_WHITE, MC_CARD, false, true,
                               &g_lch_clk_buf, &g_lch_clk_stride);
+    lv_obj_set_style_text_font(g_lch_clk, &font_noto_sans_basic_20_4, 0);
     g_lch_stat_c = moto_make_cjk(sb, 120, 3, 328, 26, "TF 检测中", MC_SOFT, MC_CARD,
                                  false, false, &g_lch_stat_buf, &g_lch_stat_stride);
 
@@ -4218,6 +4230,7 @@ static void build_info_layer(lv_obj_t* scr) {
     make_rect_simple(g_info_layer, 18, 20, 5, 22, MC_ICE, 3);
     g_info_title_c = moto_make_cjk(g_info_layer, 32, 16, 410, 30, "传图传歌", MC_WHITE, MC_CARD,
                                    false, true, &g_info_title_buf, &g_info_title_stride);
+    cjk_label_font20(g_info_title_c, 30);
     for (int i = 0; i < 3; i++) {
         g_info_line_c[i] = moto_make_cjk(g_info_layer, 22, 64 + i * 42, 416, 32, "", MC_SOFT, MC_CARD,
                                          false, false, &g_info_line_buf[i], &g_info_line_stride[i]);
