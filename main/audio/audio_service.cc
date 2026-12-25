@@ -139,7 +139,7 @@ void AudioService::Start() {
             audio_service->AudioOutputTask();
             vTaskDelete(NULL);
         },
-        "audio_output", 2048 * 2, this, 4, &audio_output_task_handle_);
+        "audio_output", 3072, this, 4, &audio_output_task_handle_);
 #else
     /* Start the audio input task */
     xTaskCreate(

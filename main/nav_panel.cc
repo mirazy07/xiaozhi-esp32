@@ -5028,12 +5028,22 @@ static void process_request(int fd, const char* req, int req_len) {
         for (char* q = s53; *q; ++q) if (*q == '"' || *q == '\\' || *q < 32) *q = ' ';
         uint16_t ikb = (uint16_t)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
         uint16_t iblk = (uint16_t)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024);
-        static char r[1024];
+        char mstr[80], sstr[80];
+        snprintf(mstr, sizeof(mstr), "%s", g_mqtt_ev_str);
+        snprintf(sstr, sizeof(sstr), "%s", g_ssl_err_str);
+        for (char* q = mstr; *q; ++q) if (*q == '"' || *q == '\\' || *q < 32) *q = ' ';
+        for (char* q = sstr; *q; ++q) if (*q == '"' || *q == '\\' || *q < 32) *q = ' ';
+        static char r[1400];
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"dns_ret\":%d,\"ip\":\"%s\",\"c443\":%d,\"s443\":\"%s\",\"c8883\":%d,\"s8883\":\"%s\",\"c53\":%d,\"s53\":\"%s\",\"ikb\":%u,\"iblk\":%u,\"ds\":%d}",
+            "{\"ok\":true,\"dns_ret\":%d,\"ip\":\"%s\",\"c443\":%d,\"s443\":\"%s\",\"c8883\":%d,\"s8883\":\"%s\",\"c53\":%d,\"s53\":\"%s\","
+            "\"ikb\":%u,\"iblk\":%u,\"thwm\":%u,\"ds\":%d,"
+            "\"mstage\":%d,\"mstart\":%d,\"mtls\":%d,\"mbits\":%u,\"mstr\":\"%s\","
+            "\"smbed\":%d,\"sesp\":%d,\"sstr\":\"%s\"}",
             CORS_HDR, d_err, ipbuf, c443, s443, c8883, s8883, c53, s53, (unsigned)ikb, (unsigned)iblk,
-            (int)Application::GetInstance().GetDeviceState());
+            (unsigned)g_tcp_hwm, (int)Application::GetInstance().GetDeviceState(),
+            g_mqtt_diag_stage, g_mqtt_start_rc, g_mqtt_tls_err, (unsigned)g_mqtt_err_bits, mstr,
+            g_ssl_mbed_err, g_ssl_esp_err, sstr);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;
@@ -5241,6 +5251,17 @@ volatile int g_nav_init_stage = 0;
 volatile int g_nav_init_done = 0;
 volatile int g_lvgl_timers_ok = 0;
 volatile int g_app_main_after_init = 0;
+volatile uint32_t g_tcp_hwm = 0;
+extern "C" {
+volatile int g_mqtt_diag_stage = 0;
+volatile int g_mqtt_start_rc = 0;
+volatile int g_mqtt_tls_err = 0;
+volatile int g_mqtt_err_bits = 0;
+char g_mqtt_ev_str[80] = {0};
+volatile int g_ssl_mbed_err = 0;
+volatile int g_ssl_esp_err = 0;
+char g_ssl_err_str[80] = {0};
+}
 
 void nav_panel_ble_diag_query(void) {
     uint8_t b[20];
@@ -5410,6 +5431,7 @@ static void nav_tcp_task(void* /*arg*/) {
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(10));
         uint32_t now = now_ms();
+        if ((now % 2000u) < 20u) g_tcp_hwm = (uint32_t)uxTaskGetStackHighWaterMark(nullptr);
 
         // 1) 接受所有待处理新连接
         while (true) {
@@ -6788,11 +6810,11 @@ static bool board_has_wifi_ip(void) {
 
 static void start_nav_tcp_once(void) {
     if (g_tcp_created > 0) return;
-    BaseType_t ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
-    if (ok == pdPASS) g_tcp_created = 1;
+    BaseType_t ok = xTaskCreate(nav_tcp_task, "nav_tcp", 6144, nullptr, 5, nullptr);
+    if (ok == pdPASS) g_tcp_created = 3;
     else {
-        ok = xTaskCreate(nav_tcp_task, "nav_tcp", 6144, nullptr, 5, nullptr);
-        if (ok == pdPASS) g_tcp_created = 3;
+        ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
+        if (ok == pdPASS) g_tcp_created = 1;
         else g_tcp_created = -1;
     }
 }
