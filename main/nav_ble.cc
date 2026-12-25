@@ -118,9 +118,14 @@ static void ble_send_small(uint8_t type, const uint8_t* payload, uint16_t plen) 
     uint16_t crc = crc16_ccitt(frame, 10 + plen);
     wr_u16(frame + 10 + plen, crc);
 
+    nimble_port_lock();
     struct os_mbuf* om = ble_hs_mbuf_from_flat(frame, (uint16_t)(12 + plen));
-    if (!om) return;
+    if (!om) {
+        nimble_port_unlock();
+        return;
+    }
     int rc = ble_gatts_notify_custom(s_conn_handle, s_tx_val_handle, om);
+    nimble_port_unlock();
     if (rc != 0) ESP_LOGD(TAG, "notify rc=%d", rc);
 }
 
@@ -541,7 +546,7 @@ static void on_sync(void) {
 #define NAV_BLE_HOST_STACK_SZ 6144
 static DRAM_ATTR uint8_t s_ble_host_stack[NAV_BLE_HOST_STACK_SZ] __attribute__((aligned(16)));
 static StaticTask_t s_ble_host_tcb;
-static DRAM_ATTR uint8_t s_ble_hb_stack[1536] __attribute__((aligned(16)));
+static DRAM_ATTR uint8_t s_ble_hb_stack[4096] __attribute__((aligned(16)));
 static StaticTask_t s_ble_hb_tcb;
 
 static void nimble_host_task(void* param) {
