@@ -1135,7 +1135,8 @@ static void draw_perim_seg_range(lv_layer_t* layer, uint32_t hex, int width, flo
 }
 
 static void draw_perimeter_ring(lv_layer_t* layer, const lv_area_t& area, const MapPreset& P, int prog) {
-    if (prog < 0) prog = 0; if (prog > 100) prog = 100;
+    if (prog < 0) prog = 0;
+    if (prog > 100) prog = 100;
     const float m = 3.0f;
     float x0 = (float)area.x1 + m, y0 = (float)area.y1 + m;
     float w = (float)lv_area_get_width(&area) - 2.0f * m;
@@ -1261,7 +1262,9 @@ static void on_map_draw(lv_event_t* e) {
             for (int i = 0; i < g_map->road_cnt && i < MAP_MAX_ROADS; i++) {
                 const RoadLine& r = g_map->roads[i];
                 if (r.n < 2) continue;
-                int c = r.cls; if (c < 1) c = 1; if (c > 4) c = 4;
+                int c = r.cls;
+    if (c < 1) c = 1;
+    if (c > 4) c = 4;
                 if (c != pass_cls) continue;
                 draw_poly_native(layer, r.dx, r.dy, r.n, ox, oy, ch, sh, ppm, ax, ay, lw, lh,
                                  lv_color_hex(map_dim_hex(P.block, 95)), wsh);
@@ -1276,7 +1279,9 @@ static void on_map_draw(lv_event_t* e) {
             for (int i = 0; i < g_map->road_cnt && i < MAP_MAX_ROADS; i++) {
                 const RoadLine& r = g_map->roads[i];
                 if (r.n < 2) continue;
-                int c = r.cls; if (c < 1) c = 1; if (c > 4) c = 4;
+                int c = r.cls;
+    if (c < 1) c = 1;
+    if (c > 4) c = 4;
                 if (c != pass_cls) continue;
                 draw_poly_native(layer, r.dx, r.dy, r.n, ox, oy, ch, sh, ppm, ax, ay, lw, lh, col, wpx);
             }
@@ -2211,6 +2216,7 @@ static uint32_t  g_vol_hud_until   = 0;
 static uint32_t  s_last_cover_sig  = 0xFFFFFFFFu;
 static uint32_t  s_last_vol_send_ms = 0;
 static int       s_last_vol_sent_pct = -1;
+static void set_label_if_changed(lv_obj_t* lab, const char* s);
 
 static void music_set_vol_pct(int pct, int force_send) {
     if (pct < 0) pct = 0;
@@ -3543,8 +3549,12 @@ static void on_dash_ring_draw(lv_event_t* e) {
     lv_obj_get_coords(obj, &a);
     if (g_map_preset_idx < 0 || g_map_preset_idx >= MAP_PRESET_N) g_map_preset_idx = 0;
     const MapPreset& P = kMapPresets[g_map_preset_idx];
-    int spd = g_nav.speed; if (spd < 0) spd = 0; if (spd > 180) spd = 180;
-    int prog = g_nav.progress; if (prog < 0) prog = 0; if (prog > 100) prog = 100;
+    int spd = g_nav.speed;
+    if (spd < 0) spd = 0;
+    if (spd > 180) spd = 180;
+    int prog = g_nav.progress;
+    if (prog < 0) prog = 0;
+    if (prog > 100) prog = 100;
     float cx = (float)a.x1 + 160.0f, cy = (float)a.y1 + 132.0f;
     // 外圈速度弧：150° -> 390°（270° 视觉表盘、底部开口），汽车量程 0..180km/h
     map_arc_deg(layer, cx, cy, 114.0f, 15, 0x1A2433u, LV_OPA_COVER, 150.0f, 240.0f);
@@ -5005,6 +5015,22 @@ static void process_request(int fd, const char* req, int req_len) {
         g_req_w_cmd.store(c);
         char r[192];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"cmd\":%d}", CORS_HDR, c);
+        if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
+        send_all_blocking(fd, r, n);
+        return;
+    }
+    if (strncmp(req, "POST /music", 11) == 0) {
+        const char* hdr_end = strstr(req, "\r\n\r\n");
+        if (hdr_end) {
+            int hdr_len = (int)(hdr_end - req) + 4;
+            int blen = req_len - hdr_len;
+            const char* clp = strstr(req, "Content-Length:");
+            if (!clp) clp = strstr(req, "content-length:");
+            if (clp) { long cl = atol(clp + 15); if (cl >= 0 && cl < blen) blen = (int)cl; }
+            if (blen >= 8 && blen <= 32768) nav_ble_handle_music_payload((const uint8_t*)(req + hdr_len), blen);
+        }
+        char r[160];
+        int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true}", CORS_HDR);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;

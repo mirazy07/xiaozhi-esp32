@@ -32,6 +32,7 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
                          bool playing, const uint16_t* cover565);
 void nav_ble_send_music_cmd(uint8_t cmd);
 void nav_ble_send_music_cmd_arg(uint8_t cmd, uint8_t arg);
+void nav_ble_handle_music_payload(const uint8_t* p, int len);
 void nav_panel_ble_media_state(uint32_t pos_ms, uint32_t dur_ms, int vol_pct);
 void nav_panel_ble_cfg(const uint8_t* b);
 void nav_settings_set(bool open);

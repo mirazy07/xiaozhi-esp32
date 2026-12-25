@@ -1830,7 +1830,8 @@ static void register_tf_mcp_tools(void) {
             return std::string("副屏音乐遥控仅控制手机或车机播放，请先用手机音乐 App 播放或连接蓝牙。");
         });
 
-    "self.music.pause",
+    McpServer::GetInstance().AddTool(
+        "self.music.pause",
         "暂停当前播放的音乐（保留播放界面和歌曲信息）。当用户说“暂停音乐”“暂停一下”时调用。",
         PropertyList(),
         [](const PropertyList&) -> ReturnValue {
@@ -1865,8 +1866,9 @@ static void register_tf_mcp_tools(void) {
             tf_playing.store(false);
             tf_cmd.store(0);
             tf_change_seq.fetch_add(1);
+            nav_music_send_phone_cmd_bridge(2);
             nav_music_close_all_bridge();
-            return std::string("音乐已停止。");
+            return std::string("已让手机暂停播放。");
         });
 
     McpServer::GetInstance().AddTool(
