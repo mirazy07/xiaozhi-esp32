@@ -6846,6 +6846,44 @@ static void nav_net_bootstrap_task(void* /*arg*/) {
     }
 }
 
+extern "C" void nav_diag_get_ring(uint32_t* out_words);
+
+extern "C" void nav_panel_ble_trace_query(void) {
+    static uint32_t w[193];
+    memset(w, 0, sizeof(w));
+    nav_diag_get_ring(w);
+    uint16_t steps[64];
+    uint16_t frees[64];
+    uint16_t args[64];
+    int n = 0;
+    for (int k = 0; k < 64; ++k) {
+        uint32_t m = w[1 + k * 3 + 0];
+        if ((m & 0xFFFF0000u) != 0xA5000000u) continue;
+        steps[n] = (uint16_t)(m & 0xFFFFu);
+        uint32_t fb = w[1 + k * 3 + 2];
+        frees[n] = (uint16_t)(fb / 1024u > 65535u ? 65535u : fb / 1024u);
+        args[n] = (uint16_t)(w[1 + k * 3 + 1] & 0xFFFFu);
+        n++;
+    }
+    int npk = (n + 7) / 8;
+    for (int p = 0; p < npk; ++p) {
+        uint8_t pb[50];
+        memset(pb, 0, sizeof(pb));
+        pb[0] = (uint8_t)(0xC0 | (p & 0x3F));
+        pb[1] = (uint8_t)npk;
+        for (int k = 0; k < 8; ++k) {
+            int idx = p * 8 + k;
+            if (idx >= n) break;
+            uint8_t* e = pb + 2 + k * 6;
+            e[0] = (uint8_t)(steps[idx] & 0xff); e[1] = (uint8_t)(steps[idx] >> 8);
+            e[2] = (uint8_t)(frees[idx] & 0xff); e[3] = (uint8_t)(frees[idx] >> 8);
+            e[4] = (uint8_t)(args[idx] & 0xff); e[5] = (uint8_t)(args[idx] >> 8);
+        }
+        nav_ble_send_trace_payload(pb, 50);
+        vTaskDelay(pdMS_TO_TICKS(4));
+    }
+}
+
 void nav_panel_init(void) {
     xTaskCreate(nav_ui_watchdog_task, "nav_ui_wd", 3072, nullptr, 4, nullptr);
     setenv("TZ", "CST-8", 1);

@@ -33,6 +33,7 @@ extern "C" {
 #endif
 void nav_panel_ble_diag_query(void);
 void nav_panel_ble_mem_query(void);
+void nav_panel_ble_trace_query(void);
 #ifdef __cplusplus
 }
 #endif

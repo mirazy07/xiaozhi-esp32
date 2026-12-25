@@ -163,6 +163,8 @@ class Pmic : public Axp2101 {
         }
     };
 
+extern "C" void nav_diag_mark(int step, uint32_t arg);
+
 class CustomBoard : public WifiBoard {
 private:
     Button boot_button_;
@@ -386,6 +388,7 @@ public:
     CustomBoard() :
         boot_button_(BOOT_BUTTON_GPIO, false, 5000) {
         
+        nav_diag_mark(150, 0);
         InitializeI2c();
         InitializeTca9554();
 
@@ -394,19 +397,26 @@ public:
         InitializePowerSaveTimer();
 #endif
         InitializeSpi();
+        nav_diag_mark(151, 0);
         InitializeLcdDisplay();
+        nav_diag_mark(152, 0);
 #if TOUCH_ENABLE  
         InitializeTouch();
 #endif
+        nav_diag_mark(153, 0);
         InitializeButtons();
+        nav_diag_mark(154, 0);
         InitializeCamera();
+        nav_diag_mark(155, 0);
         GetBacklight()->RestoreBrightness();
     }
 
     virtual AudioCodec* GetAudioCodec() override {
+        nav_diag_mark(156, 0);
         static Es8311AudioCodec audio_codec(i2c_bus_, I2C_NUM_0, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_GPIO_MCLK, AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
             AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR);
+        nav_diag_mark(157, 0);
         return &audio_codec;
     }
 

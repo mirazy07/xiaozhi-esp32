@@ -126,6 +126,7 @@ static void ble_send_small(uint8_t type, const uint8_t* payload, uint16_t plen) 
 
 extern "C" void nav_panel_ble_diag_query(void);
 extern "C" void nav_panel_ble_mem_query(void);
+extern "C" void nav_panel_ble_trace_query(void);
 static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
     s_msg_ok = s_msg_ok + 1;
     s_last_rx_ms = now_ms_ble();
@@ -142,6 +143,7 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
     if (type == 0x02) return; // 心跳帧已刷新 last_rx
     if (type == 0x1D) { nav_panel_ble_diag_query(); return; }
     if (type == 0x1E) { nav_panel_ble_mem_query(); return; }
+    if (type == 0x1F) { nav_panel_ble_trace_query(); return; }
 
     if (type == 0x10) {
         // Snapshot: 固定 16B 头 + road_len 字节 UTF-8
@@ -292,6 +294,10 @@ void nav_ble_send_diag_payload(const uint8_t* p, uint16_t len) {
 
 void nav_ble_send_mem_payload(const uint8_t* p, uint16_t len) {
     ble_send_small(0x1E, p, len);
+}
+
+void nav_ble_send_trace_payload(const uint8_t* p, uint16_t len) {
+    ble_send_small(0x1F, p, len);
 }
 
 void nav_ble_handle_music_payload(const uint8_t* p, int len) {

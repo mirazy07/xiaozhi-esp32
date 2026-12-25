@@ -24,8 +24,19 @@ extern "C" void nav_diag_mark(int step, uint32_t arg) {
     uint32_t i = s_ram_diag_pos % 64u;
     s_ram_diag[i * 3] = 0xA5000000u | ((uint32_t)step & 0xFFFFu);
     s_ram_diag[i * 3 + 1] = arg;
-    s_ram_diag[i * 3 + 2] = (uint32_t)esp_log_timestamp();
+    s_ram_diag[i * 3 + 2] = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     s_ram_diag_pos = (i + 1u) % 64u;
+}
+
+extern "C" void nav_diag_get_ring(uint32_t* out_words) {
+    uint32_t pos = s_ram_diag_pos % 64u;
+    out_words[0] = pos;
+    for (int k = 0; k < 64; ++k) {
+        uint32_t idx = (pos + (uint32_t)k) % 64u;
+        out_words[1 + k * 3 + 0] = s_ram_diag[idx * 3 + 0];
+        out_words[1 + k * 3 + 1] = s_ram_diag[idx * 3 + 1];
+        out_words[1 + k * 3 + 2] = s_ram_diag[idx * 3 + 2];
+    }
 }
 
 extern "C" void app_main(void)
