@@ -3826,8 +3826,9 @@ static void process_request(int fd, const char* req, int req_len) {
             Backlight* sb = Board::GetInstance().GetBacklight();
             g_bri_target_ui = sb ? (int)sb->brightness() : -1;
         }
-        char r[1280];
-        char tf_f[160];
+        // nav_tcp_task 单任务串行处理，静态缓冲避免 -Werror=frame-larger-than=1536
+        static char r[1280];
+        static char tf_f[160];
         nav_tf_status_fields(tf_f, sizeof(tf_f));
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
