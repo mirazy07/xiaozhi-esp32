@@ -485,18 +485,48 @@ static void blend_px(uint16_t* row_px, int col, uint16_t fg, int a15) {
     row_px[col] = (uint16_t)((r << 11) | (g << 5) | b);
 }
 
-// 统一中英文基线：CJK 点阵字面占 y=4..20，ASCII 字形整体下移使底边也落在 y=20，
-// 避免中英混排时英文字母明显偏小且悬浮。
-static int glyph_baseline_dy(const NavGlyph* g) {
-    if (!g || g->cp >= 128 || g->h == 0) return 0;
-    int dy = 20 - (g->oy + g->h);
-    if (dy < 0) dy = 0;
-    if (dy > 4) dy = 4;
-    return dy;
+// 统一中英文等高字形度量：行盒内基线固定在 16*scale 处。
+// CJK 原基线 y=20；ASCII 原基线 y=17，整体按 4/3 缩放后与 CJK 同占 0..16*scale 字面高度。
+struct GlyphLayout { int b0, b1, w, h, adv; float k; };
+static void glyph_layout(const NavGlyph* g, float scale, GlyphLayout& L) {
+    float base_orig = (g->cp < 128) ? 17.0f : 20.0f;
+    float k = (g->cp < 128) ? (scale * 4.0f / 3.0f) : scale;
+    L.k = k;
+    L.h = g->h > 0 ? (int)(g->h * k + 0.5f) : 0;
+    L.w = g->w > 0 ? (int)(g->w * k + 0.5f) : 0;
+    if (L.w > 0 && L.w < 1) L.w = 1;
+    if (L.h > 0 && L.h < 1) L.h = 1;
+    L.b0 = (int)(16.0f * scale + (g->oy - base_orig) * k + 0.5f);
+    L.b1 = L.b0 + L.h;
+    L.adv = (int)(g->adv * k + 0.5f);
+    if (L.adv < L.w + 1) L.adv = L.w + 1;
+}
+
+static inline int glyph_nibble(const uint8_t* src, int bpr, int gw, int gh, int x, int y) {
+    if (x < 0 || y < 0 || x >= gw || y >= gh) return 0;
+    uint8_t byte = src[y * bpr + (x >> 1)];
+    return (x & 1) ? (byte & 0x0F) : (byte >> 4);
+}
+
+// 4bpp 抗锯齿点阵的双线性采样（缩放时保持边缘平滑）
+static int glyph_alpha_bilinear(const uint8_t* src, int bpr, int gw, int gh, int dx, int dy, int dw, int dh) {
+    float sx = ((dx + 0.5f) * (float)gw / (float)dw) - 0.5f;
+    float sy = ((dy + 0.5f) * (float)gh / (float)dh) - 0.5f;
+    if (sx < -0.5f || sy < -0.5f || sx > gw - 0.5f || sy > gh - 0.5f) return 0;
+    int x0 = (int)floorf(sx), y0 = (int)floorf(sy);
+    float tx = sx - x0, ty = sy - y0;
+    int a00 = glyph_nibble(src, bpr, gw, gh, x0, y0);
+    int a10 = glyph_nibble(src, bpr, gw, gh, x0 + 1, y0);
+    int a01 = glyph_nibble(src, bpr, gw, gh, x0, y0 + 1);
+    int a11 = glyph_nibble(src, bpr, gw, gh, x0 + 1, y0 + 1);
+    float a = (a00 * (1.0f - tx) + a10 * tx) * (1.0f - ty) + (a01 * (1.0f - tx) + a11 * tx) * ty;
+    int r = (int)(a + 0.5f);
+    return r > 15 ? 15 : (r < 0 ? 0 : r);
 }
 
 static int draw_cjk_text(uint16_t* base, int stride_px, int max_x, int canvas_h,
-                         int x, int y, const char* utf8, uint16_t color, bool do_draw) {
+                         int x, int y, const char* utf8, uint16_t color, bool do_draw,
+                         float scale = 1.0f) {
     const char* p = utf8;
     int pen_x = x;
     while (*p) {
@@ -504,25 +534,27 @@ static int draw_cjk_text(uint16_t* base, int stride_px, int max_x, int canvas_h,
         if (cp < 32) continue;
         if (pen_x >= max_x - 6) break;
         const NavGlyph* g = find_glyph((uint16_t)cp);
-        if (!g) { pen_x += 10; continue; }
-        if (do_draw && g->w > 0 && g->h > 0) {
-            int bytes_per_row = (g->w + 1) >> 1;
-            int dy = glyph_baseline_dy(g);
-            for (int gy = 0; gy < g->h; gy++) {
-                int py = y + g->oy + dy + gy;
+        if (!g) { pen_x += (int)(10.0f * scale + 0.5f); continue; }
+        GlyphLayout L;
+        glyph_layout(g, scale, L);
+        if (do_draw && g->w > 0 && g->h > 0 && L.w > 0 && L.h > 0) {
+            int bpr = (g->w + 1) >> 1;
+            const uint8_t* base_src = NAV_GLYPH_DATA + g->off;
+            for (int gy = 0; gy < L.h; gy++) {
+                int py = y + L.b0 + gy;
                 if (py < 0 || py >= canvas_h) continue;
                 uint16_t* row = base + py * stride_px;
-                const uint8_t* src = NAV_GLYPH_DATA + g->off + gy * bytes_per_row;
-                for (int gx = 0; gx < g->w; gx++) {
+                for (int gx = 0; gx < L.w; gx++) {
                     int px = pen_x + gx;
                     if (px < 0 || px >= max_x) continue;
-                    uint8_t byte = src[gx >> 1];
-                    int a = (gx & 1) ? (byte & 0x0F) : (byte >> 4);
+                    int a;
+                    if (L.k == 1.0f) a = glyph_nibble(base_src, bpr, g->w, g->h, gx, gy);
+                    else a = glyph_alpha_bilinear(base_src, bpr, g->w, g->h, gx, gy, L.w, L.h);
                     if (a > 0) blend_px(row, px, color, a);
                 }
             }
         }
-        pen_x += g->adv;
+        pen_x += L.adv;
     }
     return pen_x - x;
 }
@@ -965,9 +997,9 @@ static void moto_fill_buf(uint8_t* buf, int stride, int w, int h, uint16_t col) 
 }
 
 static void moto_cjk_center(uint16_t* dst, int stride, int w, int h,
-                            const char* txt, uint16_t fg, bool center, bool bold) {
+                            const char* txt, uint16_t fg, bool center, bool bold,
+                            float scale = 1.0f) {
     if (!dst || !txt || !txt[0]) return;
-    // 先量宽与垂直边界
     const char* p = txt;
     int pen = 0, ink_l = 0, ink_r = 0, min_oy = 0, max_bot = 0;
     bool first_glyph = true;
@@ -975,11 +1007,12 @@ static void moto_cjk_center(uint16_t* dst, int stride, int w, int h,
         uint32_t cp = utf8_next(&p);
         if (cp < 32) continue;
         const NavGlyph* g = find_glyph((uint16_t)cp);
-        if (!g) { pen += 10; continue; }
-        if (g->h > 0) {
-            int dy = glyph_baseline_dy(g);
-            int l = pen, r = pen + g->w;
-            int b0 = g->oy + dy, b1 = g->oy + dy + g->h;
+        if (!g) { pen += (int)(10.0f * scale + 0.5f); continue; }
+        GlyphLayout L;
+        glyph_layout(g, scale, L);
+        if (L.h > 0) {
+            int l = pen, r = pen + L.w;
+            int b0 = L.b0, b1 = L.b1;
             if (first_glyph) { ink_l = l; ink_r = r; min_oy = b0; max_bot = b1; first_glyph = false; }
             else {
                 if (l < ink_l) ink_l = l;
@@ -988,7 +1021,7 @@ static void moto_cjk_center(uint16_t* dst, int stride, int w, int h,
                 if (b1 > max_bot) max_bot = b1;
             }
         }
-        pen += g->adv;
+        pen += L.adv;
     }
     if (first_glyph) return;
     int tw = ink_r - ink_l;
@@ -997,16 +1030,16 @@ static void moto_cjk_center(uint16_t* dst, int stride, int w, int h,
     if (x0 < 0) x0 = 0;
     int span = max_bot - min_oy;
     int y0 = span > 4 ? (h - span) / 2 - min_oy : 0;
-    draw_cjk_text(dst, stride, w, h, x0, y0, txt, fg, true);
-    if (bold) draw_cjk_text(dst, stride, w, h, x0 + 1, y0, txt, fg, true);
+    draw_cjk_text(dst, stride, w, h, x0, y0, txt, fg, true, scale);
+    if (bold) draw_cjk_text(dst, stride, w, h, x0 + 1, y0, txt, fg, true, scale);
 }
 
 static void moto_canvas_text(lv_obj_t* cv, uint8_t* buf, int stride, int w, int h,
                              uint32_t bg, const char* txt, uint32_t fg,
-                             bool center, bool bold) {
+                             bool center, bool bold, float scale = 1.0f) {
     if (!cv || !buf) return;
     moto_fill_buf(buf, stride, w, h, mc565(bg));
-    moto_cjk_center((uint16_t*)buf, stride, w, h, txt, mc565(fg), center, bold);
+    moto_cjk_center((uint16_t*)buf, stride, w, h, txt, mc565(fg), center, bold, scale);
     lv_obj_invalidate(cv);
 }
 
@@ -1142,51 +1175,52 @@ static void on_vec_icon_draw(lv_event_t* e) {
     float s = (lw < lh ? lw : lh) / 32.0f;
     lv_color_t col = lv_color_hex(cfg->hex);
     switch (cfg->id) {
-    case 1: { // WiFi 扇形弧 + 圆点
-        float acx = cx, acy = cy + 9.0f * s;
+    case 1: { // WiFi：圆心下移但严格收在 ±14s 内，三道弧 + 底部圆点全部可见且不裁切
+        float acy = cy + 6.0f * s;
+        int aicx = (int)(cx + 0.5f), aicy = (int)(acy + 0.5f);
         for (int k = 0; k < 3; k++) {
             lv_draw_arc_dsc_t ad;
             lv_draw_arc_dsc_init(&ad);
             ad.color = col;
-            ad.width = (int32_t)(3.0f * s + 0.5f);
+            ad.width = (int32_t)(2.6f * s + 0.5f);
             ad.rounded = 1;
-            ad.center.x = (int32_t)(acx + 0.5f);
-            ad.center.y = (int32_t)(acy + 0.5f);
-            ad.radius = (uint16_t)((7 + k * 7) * s);
+            ad.center.x = aicx;
+            ad.center.y = aicy;
+            ad.radius = (uint16_t)((5.5f + k * 4.2f) * s);
             ad.start_angle = 225;
             ad.end_angle = 315;
             ad.opa = LV_OPA_COVER;
             lv_draw_arc(layer, &ad);
         }
-        vdisc(layer, col, cx, cy + 8.5f * s, 5.5f * s);
+        vdisc(layer, col, cx, acy, 5.2f * s);
         break;
     }
-    case 2: { // 喇叭 + 声波折线
+    case 2: { // 喇叭 + 两道声波（包围盒居中）
         lv_draw_rect_dsc_t rd;
         lv_draw_rect_dsc_init(&rd);
         rd.radius = 2;
         rd.bg_color = col;
         rd.bg_opa = LV_OPA_COVER;
         rd.border_opa = LV_OPA_TRANSP;
-        lv_area_t body = {(int32_t)(cx - 11 * s), (int32_t)(cy - 5 * s),
-                          (int32_t)(cx - 4 * s), (int32_t)(cy + 5 * s)};
+        lv_area_t body = {(int32_t)(cx - 10 * s), (int32_t)(cy - 4.5f * s),
+                          (int32_t)(cx - 4 * s), (int32_t)(cy + 4.5f * s)};
         lv_draw_rect(layer, &rd, &body);
-        vtri(layer, col, cx - 5 * s, cy - 6 * s, cx + 3 * s, cy - 13 * s, cx + 3 * s, cy + 13 * s);
-        int lw2 = (int)(2.6f * s + 0.5f);
-        vline_seg(layer, col, lw2, cx + 7 * s, cy - 6 * s, cx + 11 * s, cy);
-        vline_seg(layer, col, lw2, cx + 11 * s, cy, cx + 7 * s, cy + 6 * s);
-        vline_seg(layer, col, lw2, cx + 12 * s, cy - 10 * s, cx + 18 * s, cy);
-        vline_seg(layer, col, lw2, cx + 18 * s, cy, cx + 12 * s, cy + 10 * s);
+        vtri(layer, col, cx - 5 * s, cy - 5 * s, cx + 3 * s, cy - 11 * s, cx + 3 * s, cy + 11 * s);
+        int lw2 = (int)(2.4f * s + 0.5f);
+        vline_seg(layer, col, lw2, cx + 7 * s, cy - 5 * s, cx + 10 * s, cy);
+        vline_seg(layer, col, lw2, cx + 10 * s, cy, cx + 7 * s, cy + 5 * s);
+        vline_seg(layer, col, lw2, cx + 11 * s, cy - 9 * s, cx + 15 * s, cy);
+        vline_seg(layer, col, lw2, cx + 15 * s, cy, cx + 11 * s, cy + 9 * s);
         break;
     }
-    case 3: { // 太阳亮度：圆盘 + 8 光芒
-        vdisc(layer, col, cx, cy, 12.5f * s);
+    case 3: { // 太阳亮度：圆盘 + 8 光芒（光芒与圆盘保持均匀 2.5s 间距）
+        vdisc(layer, col, cx, cy, 14.0f * s);
         for (int k = 0; k < 8; k++) {
             float ang = (float)(k * 45) * 0.01745329f;
             float c = cosf(ang), sn = sinf(ang);
             vline_seg(layer, col, (int)(2.4f * s + 0.5f),
-                      cx + c * 10.5f * s, cy + sn * 10.5f * s,
-                      cx + c * 15.0f * s, cy + sn * 15.0f * s);
+                      cx + c * 9.5f * s, cy + sn * 9.5f * s,
+                      cx + c * 13.5f * s, cy + sn * 13.5f * s);
         }
         break;
     }
@@ -1198,8 +1232,8 @@ static void on_vec_icon_draw(lv_event_t* e) {
         vline_seg(layer, col, (int)(3.0f * s + 0.5f), cx + 11 * s, cy - 9 * s, cx + 11 * s, cy + 9 * s);
         vtri(layer, col, cx + 8 * s, cy, cx - 10 * s, cy - 10 * s, cx - 10 * s, cy + 10 * s);
         break;
-    case 6: // 播放三角
-        vtri(layer, col, cx - 6 * s, cy - 11 * s, cx + 12 * s, cy, cx - 6 * s, cy + 11 * s);
+    case 6: // 播放三角（视觉重心居中）
+        vtri(layer, col, cx - 7.5f * s, cy - 11 * s, cx + 10.5f * s, cy, cx - 7.5f * s, cy + 11 * s);
         break;
     case 7: // 暂停双竖条（圆头）
         vline_seg(layer, col, (int)(5.5f * s + 0.5f), cx - 6.5f * s, cy - 10 * s, cx - 6.5f * s, cy + 10 * s);
@@ -1210,90 +1244,93 @@ static void on_vec_icon_draw(lv_event_t* e) {
         vline_seg(layer, col, (int)(2.8f * s + 0.5f), cx + 7 * s, cy - 7 * s, cx - 7 * s, cy + 7 * s);
         break;
     case 9: // 音符占位
-        vline_seg(layer, col, (int)(3.2f * s + 0.5f), cx + 5 * s, cy - 11 * s, cx + 5 * s, cy + 7 * s);
-        vline_seg(layer, col, (int)(3.0f * s + 0.5f), cx + 5 * s, cy - 11 * s, cx + 14 * s, cy - 5 * s);
-        vdisc(layer, col, cx + 1.5f * s, cy + 8 * s, 11 * s);
+        vline_seg(layer, col, (int)(3.2f * s + 0.5f), cx + 3 * s, cy - 11 * s, cx + 3 * s, cy + 5 * s);
+        vline_seg(layer, col, (int)(3.0f * s + 0.5f), cx + 3 * s, cy - 11 * s, cx + 12 * s, cy - 6 * s);
+        vdisc(layer, col, cx - 1 * s, cy + 6 * s, 11 * s);
         break;
-    case 10: { // 小智 AI：圆润团子脸（同心正圆环 + 双眼）
-        vring(layer, col, cfg->bg_hex, cx, cy, 28.0f * s, 2.8f * s);
-        vdisc(layer, col, cx - 5 * s, cy - 1 * s, 2.6f * s);
-        vdisc(layer, col, cx + 5 * s, cy - 1 * s, 2.6f * s);
+    case 10: { // 小智 AI：同心正圆环 + 双眼对称
+        vring(layer, col, cfg->bg_hex, cx, cy, 27.0f * s, 2.8f * s);
+        vdisc(layer, col, cx - 4.5f * s, cy - 0.5f * s, 3.0f * s);
+        vdisc(layer, col, cx + 4.5f * s, cy - 0.5f * s, 3.0f * s);
         break;
     }
-    case 11: { // 音乐双音符（包围盒按中心对称校正）
+    case 11: { // 音乐双音符（整体墨迹包围盒中心严格为 cx, cy）
         int lw = (int)(2.6f * s + 0.5f);
-        vline_seg(layer, col, lw, cx - 5 * s, cy + 7 * s, cx - 5 * s, cy - 8 * s);
-        vline_seg(layer, col, lw, cx - 5 * s, cy - 8 * s, cx + 10 * s, cy - 11 * s);
+        vline_seg(layer, col, lw, cx - 6 * s, cy + 7 * s, cx - 6 * s, cy - 8 * s);
+        vline_seg(layer, col, lw, cx - 6 * s, cy - 8 * s, cx + 10 * s, cy - 11 * s);
         vline_seg(layer, col, lw, cx + 10 * s, cy - 11 * s, cx + 10 * s, cy + 4 * s);
-        vdisc(layer, col, cx - 9 * s, cy + 8 * s, 5.2f * s);
-        vdisc(layer, col, cx + 6 * s, cy + 5 * s, 5.2f * s);
+        vdisc(layer, col, cx - 9 * s, cy + 7.5f * s, 7.2f * s);
+        vdisc(layer, col, cx + 7 * s, cy + 4.5f * s, 7.2f * s);
         break;
     }
-    case 12: { // 相册：相框 + 山 + 太阳
-        int lw = (int)(2.6f * s + 0.5f);
-        vline_seg(layer, col, lw, cx - 13 * s, cy - 11 * s, cx + 13 * s, cy - 11 * s);
-        vline_seg(layer, col, lw, cx + 13 * s, cy - 11 * s, cx + 13 * s, cy + 11 * s);
-        vline_seg(layer, col, lw, cx + 13 * s, cy + 11 * s, cx - 13 * s, cy + 11 * s);
-        vline_seg(layer, col, lw, cx - 13 * s, cy + 11 * s, cx - 13 * s, cy - 11 * s);
-        vline_seg(layer, col, lw, cx - 11 * s, cy + 7 * s, cx - 3 * s, cy - 2 * s);
-        vline_seg(layer, col, lw, cx - 3 * s, cy - 2 * s, cx + 3 * s, cy + 5 * s);
-        vline_seg(layer, col, lw, cx + 3 * s, cy + 5 * s, cx + 8 * s, cy);
-        vline_seg(layer, col, lw, cx + 8 * s, cy, cx + 11 * s, cy + 3 * s);
-        vdisc(layer, col, cx + 6 * s, cy - 5 * s, 2.6f * s);
+    case 12: { // 相册：相框 + 山 + 太阳（居中对称）
+        int lw = (int)(2.4f * s + 0.5f);
+        vline_seg(layer, col, lw, cx - 12 * s, cy - 9 * s, cx + 12 * s, cy - 9 * s);
+        vline_seg(layer, col, lw, cx + 12 * s, cy - 9 * s, cx + 12 * s, cy + 9 * s);
+        vline_seg(layer, col, lw, cx + 12 * s, cy + 9 * s, cx - 12 * s, cy + 9 * s);
+        vline_seg(layer, col, lw, cx - 12 * s, cy + 9 * s, cx - 12 * s, cy - 9 * s);
+        vline_seg(layer, col, lw, cx - 9.5f * s, cy + 5 * s, cx - 3 * s, cy - 1.5f * s);
+        vline_seg(layer, col, lw, cx - 3 * s, cy - 1.5f * s, cx + 2 * s, cy + 3.5f * s);
+        vline_seg(layer, col, lw, cx + 2 * s, cy + 3.5f * s, cx + 5.5f * s, cy + 0.5f * s);
+        vline_seg(layer, col, lw, cx + 5.5f * s, cy + 0.5f * s, cx + 9.5f * s, cy + 4 * s);
+        vdisc(layer, col, cx + 5.5f * s, cy - 4.5f * s, 4.4f * s);
         break;
     }
-    case 13: { // 导航指针（纸飞机）
-        vtri(layer, col, cx - 13 * s, cy - 1 * s, cx + 14 * s, cy - 13 * s, cx - 3 * s, cy + 13 * s);
-        vline_seg(layer, col, (int)(2.5f * s + 0.5f), cx - 3 * s, cy + 13 * s, cx - 2 * s, cy + 2 * s);
-        vline_seg(layer, col, (int)(2.5f * s + 0.5f), cx - 13 * s, cy - 1 * s, cx + 6 * s, cy - 4 * s);
+    case 13: { // 导航指针（左右严格对称的双三角导航箭头，朝上）
+        vtri(layer, col, cx, cy - 13 * s, cx + 10 * s, cy + 10 * s, cx, cy + 4.5f * s);
+        vtri(layer, col, cx, cy - 13 * s, cx, cy + 4.5f * s, cx - 10 * s, cy + 10 * s);
         break;
     }
-    case 14: { // 设置齿轮（同心正圆环 + 8 齿）
-        vring(layer, col, cfg->bg_hex, cx, cy, 14.0f * s, 3.0f * s);
+    case 14: { // 设置齿轮：外圈半径 9s，8 齿从 6s 起（压住外圈）画到 13s，绝不脱开
+        int lw = (int)(3.0f * s + 0.5f);
         for (int k = 0; k < 8; k++) {
             float a = (float)(k * 45) * 0.01745329f;
-            vline_seg(layer, col, (int)(2.8f * s + 0.5f),
-                      cx + cosf(a) * 9.5f * s, cy + sinf(a) * 9.5f * s,
-                      cx + cosf(a) * 14.5f * s, cy + sinf(a) * 14.5f * s);
+            vline_seg(layer, col, lw,
+                      cx + cosf(a) * 6.0f * s, cy + sinf(a) * 6.0f * s,
+                      cx + cosf(a) * 13.0f * s, cy + sinf(a) * 13.0f * s);
         }
+        // 圆盘填补齿根与外圈交叠区，再挖同心内孔形成标准齿轮
+        vdisc(layer, col, cx, cy, 18.0f * s);
+        vdisc(layer, lv_color_hex(cfg->bg_hex), cx, cy, 10.0f * s);
         break;
     }
-    case 15: { // 传图传歌上传箭头 + 托盘（上下包围盒对称）
-        int lw = (int)(2.8f * s + 0.5f);
-        vline_seg(layer, col, lw, cx, cy + 4 * s, cx, cy - 12 * s);
-        vline_seg(layer, col, lw, cx, cy - 12 * s, cx - 7 * s, cy - 4 * s);
-        vline_seg(layer, col, lw, cx, cy - 12 * s, cx + 7 * s, cy - 4 * s);
-        vline_seg(layer, col, lw, cx - 12 * s, cy + 2 * s, cx - 12 * s, cy + 12 * s);
-        vline_seg(layer, col, lw, cx - 12 * s, cy + 12 * s, cx + 12 * s, cy + 12 * s);
-        vline_seg(layer, col, lw, cx + 12 * s, cy + 12 * s, cx + 12 * s, cy + 2 * s);
+    case 15: { // 传图传歌上传箭头 + 托盘（上下居中）
+        int lw = (int)(2.6f * s + 0.5f);
+        vline_seg(layer, col, lw, cx, cy + 2 * s, cx, cy - 11 * s);
+        vline_seg(layer, col, lw, cx, cy - 11 * s, cx - 6.5f * s, cy - 4.5f * s);
+        vline_seg(layer, col, lw, cx, cy - 11 * s, cx + 6.5f * s, cy - 4.5f * s);
+        vline_seg(layer, col, lw, cx - 11 * s, cy + 1 * s, cx - 11 * s, cy + 10 * s);
+        vline_seg(layer, col, lw, cx - 11 * s, cy + 10 * s, cx + 11 * s, cy + 10 * s);
+        vline_seg(layer, col, lw, cx + 11 * s, cy + 10 * s, cx + 11 * s, cy + 1 * s);
         break;
     }
-    case 16: { // 重扫 TF 双弧循环
+    case 16: { // 重扫 TF：双圆弧与箭头同一半径 r=10s，切向箭头严格落在弧端
+        float r = 10.0f * s;
+        int aicx = (int)(cx + 0.5f), aicy = (int)(cy + 0.5f);
         for (int k = 0; k < 2; k++) {
+            float st = k == 0 ? 30.0f : 210.0f;
+            float en = k == 0 ? 150.0f : 330.0f;
             lv_draw_arc_dsc_t ad;
             lv_draw_arc_dsc_init(&ad);
             ad.color = col; ad.width = (int32_t)(2.8f * s + 0.5f); ad.rounded = 1;
-            ad.center.x = (int32_t)(cx + 0.5f); ad.center.y = (int32_t)(cy + 0.5f);
-            ad.radius = (uint16_t)(11 * s);
-            ad.start_angle = k == 0 ? 25 : 205; ad.end_angle = k == 0 ? 160 : 340; ad.opa = LV_OPA_COVER;
+            ad.center.x = aicx; ad.center.y = aicy;
+            ad.radius = (uint16_t)(r + 0.5f);
+            ad.start_angle = (int)st; ad.end_angle = (int)en - 8; ad.opa = LV_OPA_COVER;
             lv_draw_arc(layer, &ad);
+            // 端点切向三角箭头（与圆弧完全相切衔接）
+            float a = en * 0.01745329f;
+            float ca = cosf(a), sa = sinf(a);
+            float tipx = cx + ca * r - sa * 7.0f * s, tipy = cy + sa * r + ca * 7.0f * s;
+            float b1x = cx + ca * (r - 4.8f * s), b1y = cy + sa * (r - 4.8f * s);
+            float b2x = cx + ca * (r + 4.8f * s), b2y = cy + sa * (r + 4.8f * s);
+            vtri(layer, col, tipx, tipy, b1x, b1y, b2x, b2y);
         }
-        vtri(layer, col, cx + 5 * s, cy - 15 * s, cx + 15 * s, cy - 13 * s, cx + 9 * s, cy - 5 * s);
-        vtri(layer, col, cx - 5 * s, cy + 15 * s, cx - 15 * s, cy + 13 * s, cx - 9 * s, cy + 5 * s);
         break;
     }
-    case 17: { // 设备信息：正圆 i 图标（与重扫 TF 区分，严格同心）
-        vring(layer, col, cfg->bg_hex, cx, cy, 27.0f * s, 2.8f * s);
-        vdisc(layer, col, cx, cy - 6.5f * s, 3.4f * s);
-        lv_draw_rect_dsc_t rd;
-        lv_draw_rect_dsc_init(&rd);
-        rd.radius = 2;
-        rd.bg_color = col;
-        rd.bg_opa = LV_OPA_COVER;
-        rd.border_opa = LV_OPA_TRANSP;
-        lv_area_t stem = {(int32_t)(cx - 1.6f * s), (int32_t)(cy - 2.5f * s),
-                          (int32_t)(cx + 1.6f * s), (int32_t)(cy + 9.5f * s)};
-        lv_draw_rect(layer, &rd, &stem);
+    case 17: { // 设备信息：同心正圆环 + 居中 i（点与竖线同轴）
+        vring(layer, col, cfg->bg_hex, cx, cy, 26.0f * s, 2.6f * s);
+        vdisc(layer, col, cx, cy - 6 * s, 3.6f * s);
+        vline_seg(layer, col, (int)(3.2f * s + 0.5f), cx, cy - 1 * s, cx, cy + 7.5f * s);
         break;
     }
     default:
@@ -3594,7 +3631,7 @@ static void wifi_list_refresh(int W, int H) {
 
     const char* title = (s_wifi_scan_state == 1) ? "WiFi 网络 · 扫描中" : "WiFi 网络";
     moto_canvas_text(g_wifi_title_c, g_wifi_title_buf, g_wifi_title_stride, W - 124, 30,
-                     MC_BG, title, MC_WHITE, false, true);
+                     MC_BG, title, MC_WHITE, false, true, 1.25f);
     for (int slot = 0; slot < s_wifi_vis_rows; slot++) {
         if (!g_wifi_rows[slot] || !g_wifi_row_buf[slot]) continue;
         int idx = row0 + slot;
@@ -4049,7 +4086,7 @@ static void launcher_refresh_status(void) {
         if (localtime_r(&tnow, &ti) && ti.tm_year + 1900 >= 2024) {
             snprintf(cb, sizeof(cb), "%02d:%02d", ti.tm_hour, ti.tm_min);
         }
-        moto_canvas_text(g_lch_clk, g_lch_clk_buf, g_lch_clk_stride, 76, 26, MC_CARD, cb, MC_WHITE, false, true);
+        moto_canvas_text(g_lch_clk, g_lch_clk_buf, g_lch_clk_stride, 76, 26, MC_CARD, cb, MC_WHITE, false, true, 1.25f);
     }
     if (g_lch_stat_c && g_lch_stat_buf) {
         char sb[120];
