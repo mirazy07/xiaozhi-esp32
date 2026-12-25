@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_attr.h"
@@ -97,13 +98,25 @@ static void reset_reasm() {
     s_rx_seq = 0;
 }
 
+// 串行化本模块多任务对 NimBLE mbuf/notify 的并发调用（FreeRTOS 静态递归锁）
+static StaticSemaphore_t s_ble_tx_mtx_buf;
+static SemaphoreHandle_t s_ble_tx_mtx = nullptr;
+
 // 单帧 Notify 发送（仅用于握手回执/心跳等小载荷）
 static void ble_send_small(uint8_t type, const uint8_t* payload, uint16_t plen) {
-    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || !s_tx_subscribed || plen > 64) return;
+    if (s_ble_tx_mtx == nullptr) s_ble_tx_mtx = xSemaphoreCreateRecursiveMutexStatic(&s_ble_tx_mtx_buf);
+    xSemaphoreTakeRecursive(s_ble_tx_mtx, portMAX_DELAY);
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || !s_tx_subscribed || plen > 64) {
+        xSemaphoreGiveRecursive(s_ble_tx_mtx);
+        return;
+    }
     uint8_t frame[12 + 64 + 2];
     int max_frame = (int)s_mtu - 3;
     if (max_frame > 512) max_frame = 512;
-    if (max_frame < 20 || plen + 12 > (uint16_t)max_frame) return;
+    if (max_frame < 20 || plen + 12 > (uint16_t)max_frame) {
+        xSemaphoreGiveRecursive(s_ble_tx_mtx);
+        return;
+    }
 
     uint16_t seq = s_tx_seq++;
     if (s_tx_seq == 0) s_tx_seq = 1;
@@ -118,14 +131,13 @@ static void ble_send_small(uint8_t type, const uint8_t* payload, uint16_t plen) 
     uint16_t crc = crc16_ccitt(frame, 10 + plen);
     wr_u16(frame + 10 + plen, crc);
 
-    nimble_port_lock();
     struct os_mbuf* om = ble_hs_mbuf_from_flat(frame, (uint16_t)(12 + plen));
     if (!om) {
-        nimble_port_unlock();
+        xSemaphoreGiveRecursive(s_ble_tx_mtx);
         return;
     }
     int rc = ble_gatts_notify_custom(s_conn_handle, s_tx_val_handle, om);
-    nimble_port_unlock();
+    xSemaphoreGiveRecursive(s_ble_tx_mtx);
     if (rc != 0) ESP_LOGD(TAG, "notify rc=%d", rc);
 }
 
