@@ -2727,7 +2727,7 @@ static bool wifi_has_saved_pwd(const char* ssid, char* out, size_t cap) {
 
 static bool wifi_connect_ap(const char* ssid, const char* pass, int authmode) {
     if (!ssid || !ssid[0]) return false;
-    char pw[65] = "";
+    char pw[64] = "";
     if (pass && pass[0]) snprintf(pw, sizeof(pw), "%s", pass);
     else wifi_has_saved_pwd(ssid, pw, sizeof(pw));
     if (!pw[0] && authmode > 0) return false; // 加密网络但未给密码
@@ -2735,7 +2735,7 @@ static bool wifi_connect_ap(const char* ssid, const char* pass, int authmode) {
     sm.AddSsid(ssid, pw);
     wifi_config_t cfg = {};
     snprintf((char*)cfg.sta.ssid, sizeof(cfg.sta.ssid), "%s", ssid);
-    snprintf((char*)cfg.sta.password, sizeof(cfg.sta.password), "%s", pw);
+    memcpy((char*)cfg.sta.password, pw, sizeof(cfg.sta.password));
     cfg.sta.threshold.authmode = (pw[0] == '\0') ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
     esp_err_t e = esp_wifi_set_config(WIFI_IF_STA, &cfg);
     if (e != ESP_OK) {
@@ -2771,15 +2771,17 @@ static int url_decode(const char* src, char* dst, int cap) {
 
 static const char WIFI_CFG_HTML[] = R"html(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>副屏 WiFi 配网</title><style>body{background:#000;color:#f3f4ef;font:15px system-ui;margin:16px}.c{background:#12151c;border:1px solid #262c38;border-radius:12px;padding:14px;margin-bottom:12px}h1{font-size:18px;color:#ff5500;margin:0 0 10px}button{background:#ff5500;color:#000;border:0;border-radius:8px;padding:9px 16px;font-weight:700}input{background:#05070a;color:#fff;border:1px solid #262c38;border-radius:8px;padding:9px;width:calc(100% - 20px);margin:6px 0}.row{padding:9px 10px;border-bottom:1px solid #262c38;cursor:pointer}.row:hover{background:#1c2230}.m{color:#8b95a5;font-size:12px}</style></head><body><div class="c"><h1>副屏 WiFi 配网</h1><button onclick="scan()">扫描附近网络</button><div id="st" class="m">点扫描后等待结果</div><div id="list"></div></div><div class="c"><div>连接指定网络</div><input id="ssid" placeholder="WiFi 名称 (SSID)"><input id="pass" type="password" placeholder="密码（开放网络留空）"><button onclick="connect()">连接</button><div id="msg" class="m"></div></div><script>let aps=[];async function scan(){document.getElementById('st').textContent='扫描中...';let r=await fetch('/api/wifi/scan').then(x=>x.json());if(r.scanning){setTimeout(scan,1800);return}aps=r.aps||[];document.getElementById('st').textContent='找到 '+aps.length+' 个网络';document.getElementById('list').innerHTML=aps.map((a,i)=>'<div class="row" onclick="pick('+i+')"><b>'+a.ssid+'</b> <span class="m">'+a.rssi+'dBm '+(a.saved?'[已保存]':(a.auth===0?'[开放]':'[加密]'))+'</span></div>').join('')}function pick(i){document.getElementById('ssid').value=aps[i].ssid;document.getElementById('pass').value='';document.getElementById('msg').textContent=aps[i].auth===0?'开放网络，点连接':(aps[i].saved?'已保存密码，点连接':'请输入密码后点连接')}async function connect(){let s=encodeURIComponent(document.getElementById('ssid').value),p=encodeURIComponent(document.getElementById('pass').value);let r=await fetch('/api/wifi/connect?ssid='+s+'&pass='+p).then(x=>x.json());document.getElementById('msg').textContent=r.ok?'已下发连接，请稍候':('连接失败: '+(r.err||'未知'))}</script></body></html>)html";
 
-static void handle_wifi_api(int fd, const char* req) {
+static void __attribute__((noinline)) handle_wifi_api(int fd, const char* req) {
+    static char body[1280];
+    static char r[1600];
     if (strncmp(req, "GET /api/wifi/scan", 18) == 0) {
-        char body[1280] = "{\"ok\":true,\"scanning\":true,\"aps\":[]}";
+        snprintf(body, sizeof(body), "{\"ok\":true,\"scanning\":true,\"aps\":[]}");
         if (s_wifi_scan_state == 2) {
             int n = wifi_refresh_scan_results();
             int len = snprintf(body, sizeof(body), "{\"ok\":true,\"scanning\":false,\"aps\":[");
             for (int i = 0; i < n && len < (int)sizeof(body) - 120; i++) {
                 const wifi_ap_record_t& a = s_wifi_scan_aps[i];
-                char saved_pw[65] = "";
+                char saved_pw[64] = "";
                 bool saved = wifi_has_saved_pwd((const char*)a.ssid, saved_pw, sizeof(saved_pw));
                 int w = snprintf(body + len, sizeof(body) - len, "%s{\"ssid\":\"%s\",\"rssi\":%d,\"auth\":%u,\"saved\":%s}",
                                  i ? "," : "", (const char*)a.ssid, (int)a.rssi, (unsigned)a.authmode,
@@ -2792,7 +2794,6 @@ static void handle_wifi_api(int fd, const char* req) {
                 snprintf(body, sizeof(body), "{\"ok\":false,\"err\":\"%s\"}", s_wifi_last_err);
             }
         }
-        char r[1600];
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n%s",
             CORS_HDR, (int)strlen(body), body);
@@ -2827,9 +2828,7 @@ static void handle_wifi_api(int fd, const char* req) {
             }
         }
         bool ok = wifi_connect_ap(ssid, pass, -1);
-        char body[256];
         snprintf(body, sizeof(body), "{\"ok\":%s,\"err\":\"%s\"}", ok ? "true" : "false", ok ? "" : s_wifi_last_err);
-        char r[512];
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n%s",
             CORS_HDR, (int)strlen(body), body);
@@ -2837,7 +2836,6 @@ static void handle_wifi_api(int fd, const char* req) {
         return;
     }
     if (strncmp(req, "GET /wifi", 9) == 0) {
-        char r[256];
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n",
             CORS_HDR, (int)sizeof(WIFI_CFG_HTML) - 1);
@@ -3466,7 +3464,7 @@ static void wifi_list_refresh(int W, int H) {
             if (i == 0) snprintf(line, sizeof(line), "正在扫描附近网络...");
         } else if (i < s_wifi_scan_cnt) {
             const wifi_ap_record_t& ap = s_wifi_scan_aps[i];
-            char saved_pw[65] = "";
+            char saved_pw[64] = "";
             bool saved = wifi_has_saved_pwd((const char*)ap.ssid, saved_pw, sizeof(saved_pw));
             const char* tag = saved ? "[已存]" : (ap.authmode == WIFI_AUTH_OPEN ? "[开放]" : "[加密]");
             snprintf(line, sizeof(line), "%s  %s  %ddBm", (const char*)ap.ssid, tag, (int)ap.rssi);
@@ -3484,7 +3482,7 @@ static void wifi_list_refresh(int W, int H) {
 static void wifi_row_tap(int i, int W, int H) {
     if (i < 0 || i >= s_wifi_scan_cnt) return;
     const wifi_ap_record_t& ap = s_wifi_scan_aps[i];
-    char saved_pw[65] = "";
+    char saved_pw[64] = "";
     bool saved = wifi_has_saved_pwd((const char*)ap.ssid, saved_pw, sizeof(saved_pw));
     if (ap.authmode == WIFI_AUTH_OPEN || saved) {
         if (wifi_connect_ap((const char*)ap.ssid, saved_pw, ap.authmode)) {
