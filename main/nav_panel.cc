@@ -4911,6 +4911,12 @@ static void __attribute__((noinline)) handle_wifi_api(int fd, const char* req) {
     }
 }
 
+extern volatile int g_tcp_created;
+extern volatile int g_tcp_listen_ok;
+extern volatile int g_tcp_sock_err;
+extern volatile int g_tcp_bind_err;
+extern volatile int g_tcp_bound_port;
+extern volatile int g_nav_init_stage;
 static void process_request(int fd, const char* req, int req_len) {
     if (strncmp(req, "OPTIONS", 7) == 0) {
         char r[512];
