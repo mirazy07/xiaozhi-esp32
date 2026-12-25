@@ -1,3 +1,4 @@
+#include <esp_heap_caps.h>
 #include "audio_service.h"
 #include <esp_log.h>
 #include <cstring>
@@ -161,13 +162,22 @@ void AudioService::Start() {
 #endif
 
     /* Start the opus codec task */
-    xTaskCreate(
+    BaseType_t opus_ok = xTaskCreateWithCaps(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
             audio_service->OpusCodecTask();
             vTaskDelete(NULL);
         },
-        "opus_codec", 2048 * 4, this, 2, &opus_codec_task_handle_);
+        "opus_codec", 16384, this, 2, &opus_codec_task_handle_, MALLOC_CAP_SPIRAM);
+    if (opus_ok != pdPASS) {
+        xTaskCreate(
+            [](void* arg) {
+                AudioService* audio_service = (AudioService*)arg;
+                audio_service->OpusCodecTask();
+                vTaskDelete(NULL);
+            },
+            "opus_codec", 2048 * 4, this, 2, &opus_codec_task_handle_);
+    }
 }
 
 void AudioService::Stop() {

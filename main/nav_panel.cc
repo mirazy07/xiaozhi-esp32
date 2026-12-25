@@ -4961,6 +4961,10 @@ RTC_NOINIT_ATTR uint32_t g_nav_rtc_reboot_tag;
 RTC_NOINIT_ATTR uint32_t g_nav_rtc_reboot_ms;
 RTC_NOINIT_ATTR uint32_t g_nav_rtc_reboot_pc;
 
+extern "C" volatile int g_mqpub_why;
+extern "C" volatile int g_mqpub_pubret;
+extern "C" volatile int g_mqpub_errno;
+
 extern "C" {
 volatile int g_mqtt_diag_stage = 0;
 volatile int g_mqtt_start_rc = 0;
@@ -5081,14 +5085,15 @@ static void process_request(int fd, const char* req, int req_len) {
             "{\"ok\":true,\"dns_ret\":%d,\"ip\":\"%s\",\"c443\":%d,\"s443\":\"%s\",\"c8883\":%d,\"s8883\":\"%s\",\"c53\":%d,\"s53\":\"%s\","
             "\"ikb\":%u,\"iblk\":%u,\"thwm\":%u,\"ds\":%d,"
             "\"mstage\":%d,\"mstart\":%d,\"mtls\":%d,\"mbits\":%u,\"mstr\":\"%s\","
-            "\"smbed\":%d,\"sesp\":%d,\"sstr\":\"%s\",\"rr\":%u,\"bc\":%u,\"minikb\":%u,\"rtag\":%u,\"rms\":%u,\"rpc\":%u,\"ach\":%d,\"atx\":%u,\"arx\":%u}",
+            "\"smbed\":%d,\"sesp\":%d,\"sstr\":\"%s\",\"rr\":%u,\"bc\":%u,\"minikb\":%u,\"rtag\":%u,\"rms\":%u,\"rpc\":%u,\"ach\":%d,\"atx\":%u,\"arx\":%u,\"mwhy\":%d,\"mret\":%d,\"merr\":%d}",
             CORS_HDR, d_err, ipbuf, c443, s443, c8883, s8883, c53, s53, (unsigned)ikb, (unsigned)iblk,
             (unsigned)g_tcp_hwm, (int)Application::GetInstance().GetDeviceState(),
             g_mqtt_diag_stage, g_mqtt_start_rc, g_mqtt_tls_err, (unsigned)g_mqtt_err_bits, mstr,
             g_ssl_mbed_err, g_ssl_esp_err, sstr,
             (unsigned)esp_reset_reason(), (unsigned)nav_get_boot_cnt(), (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024),
             (unsigned)g_nav_rtc_reboot_tag, (unsigned)g_nav_rtc_reboot_ms, (unsigned)g_nav_rtc_reboot_pc,
-            g_xa_ach_open, (unsigned)g_xa_tx_pkts, (unsigned)g_xa_rx_pkts);
+            g_xa_ach_open, (unsigned)g_xa_tx_pkts, (unsigned)g_xa_rx_pkts,
+            (int)g_mqpub_why, (int)g_mqpub_pubret, (int)g_mqpub_errno);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;

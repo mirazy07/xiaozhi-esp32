@@ -198,6 +198,57 @@ def _patch_ml307_net_diag() -> None:
             p.write_text(s, encoding="utf-8")
             print("[ML307] patched esp_ssl.cc diag OK (all anchors verified)")
 
+
+def _patch_mqtt_publish_diag() -> None:
+    import glob
+    cands = glob.glob("managed_components/*/mqtt_client.c")
+    p = None
+    for c in cands:
+        txt = Path(c).read_text(encoding="utf-8")
+        if "esp_mqtt_client_publish(" in txt and "mqtt_publish_fragmented" in txt:
+            p = Path(c)
+            break
+    if p is None:
+        print("[MQPUB] WARN mqtt_client.c not found, skip pub diag")
+        return
+    s = p.read_text(encoding="utf-8")
+    if "g_mqpub_why" not in s:
+        s = "volatile int g_mqpub_why = 0;\nvolatile int g_mqpub_pubret = 0;\nvolatile int g_mqpub_errno = 0;\n" + s
+        for a, c in [
+            ("    mqtt_message_t *message = NULL;\n    outbox_item_handle_t item = NULL;",
+             "    g_mqpub_why = 0;\n    mqtt_message_t *message = NULL;\n    outbox_item_handle_t item = NULL;"),
+            ("        if (qos > 0) {\n            ret = pending_msg_id;\n        } else {\n            ret = -1;\n        }",
+             "        if (qos > 0) {\n            ret = pending_msg_id;\n        } else {\n            g_mqpub_why = 4; ret = -1;\n        }"),
+            ("    } else if (mqtt_publish_fragmented(client, data, len) != ESP_OK) {\n        esp_mqtt_abort_connection(client);\n        ret = -1;",
+             "    } else if (mqtt_publish_fragmented(client, data, len) != ESP_OK) {\n        esp_mqtt_abort_connection(client);\n        g_mqpub_why = 5; ret = -1;"),
+            ('ESP_LOGE(TAG, "Writing failed: errno=%d", errno);',
+             'ESP_LOGE(TAG, "Writing failed: errno=%d", errno); g_mqpub_errno = errno;'),
+        ]:
+            if a in s:
+                s = s.replace(a, c, 1)
+            else:
+                print("[MQPUB] WARN anchor missing: " + a[:50])
+        if 'Writing didn' in s and 'g_mqpub_errno = -1000' not in s:
+            import re
+            s = re.sub(r'(ESP_LOGE\(TAG, "Writing didn[^;]+errno=%d", errno\);)', r'\1 g_mqpub_errno = -1000 - errno;', s, count=1)
+        p.write_text(s, encoding="utf-8")
+        print("[MQPUB] patched mqtt_client.c (has_why_var=%s)" % ("g_mqpub_why" in s))
+
+    mc = glob.glob("managed_components/*esp-ml307*/src/esp/esp_mqtt.cc")
+    if mc:
+        mp = Path(mc[0])
+        ms = mp.read_text(encoding="utf-8")
+        if "g_mqpub_pubret" not in ms:
+            inc = '#include "esp_mqtt.h"'
+            pa = "int msg_id = esp_mqtt_client_publish(mqtt_client_handle_, topic.c_str(), payload.data(), payload.size(), qos, 0);"
+            if inc in ms and pa in ms:
+                ms = ms.replace(inc, inc + '\nextern "C" { extern volatile int g_mqpub_pubret; }', 1)
+                ms = ms.replace(pa, pa + "\n    g_mqpub_pubret = msg_id;", 1)
+                mp.write_text(ms, encoding="utf-8")
+                print("[MQPUB] patched esp_mqtt.cc pubret OK")
+            else:
+                print("[MQPUB] WARN pub anchor missing in esp_mqtt.cc")
+
 def _run_idf(*args: str, preview: bool = False) -> None:
     command = _get_idf_command()
     if preview:
@@ -1852,6 +1903,7 @@ def build_board(
         _patch_wifi_manager_diag()
         _patch_wifi_station_scan_share()
         _patch_ml307_net_diag()
+        _patch_mqtt_publish_diag()
         _run_idf("build", preview=preview)
 
         # merge-bin
