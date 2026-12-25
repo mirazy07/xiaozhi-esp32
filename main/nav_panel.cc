@@ -5221,18 +5221,10 @@ extern "C" void nav_panel_ble_mem_query(void) {
 #endif
 
     auto put16 = [](uint8_t* d, uint16_t v) { d[0] = (uint8_t)(v & 0xff); d[1] = (uint8_t)(v >> 8); };
-    int internal_sum_b = 0;
+    int internal_cnt = 0;
     for (int i = 0; i < ntasks; ++i) {
         uintptr_t ba = (uintptr_t)ts[i].pxStackBase;
-        if (ba >= 0x3F800000u && ba < 0x40000000u) {
-            uint32_t sz = 0;
-#ifdef configRECORD_STACK_HIGH_ADDRESS
-#if configRECORD_STACK_HIGH_ADDRESS
-            sz = (uint32_t)((uintptr_t)ts[i].pxEndOfStack - ba);
-#endif
-#endif
-            if (sz > 0 && sz <= 131072u) internal_sum_b += (int)sz;
-        }
+        if (ba >= 0x3F800000u && ba < 0x40000000u) internal_cnt++;
     }
     int npkts = (ntasks + 2) / 3;
     uint8_t sb[24];
@@ -5244,7 +5236,7 @@ extern "C" void nav_panel_ble_mem_query(void) {
     put16(sb + 8, (uint16_t)(info.largest_free_block / 1024));
     put16(sb + 10, (uint16_t)(info.total_allocated_bytes / 1024));
     put16(sb + 12, (uint16_t)(info.allocated_blocks & 0xffff));
-    put16(sb + 14, (uint16_t)(internal_sum_b / 1024));
+    put16(sb + 14, (uint16_t)internal_cnt);
     sb[16] = (uint8_t)(ntasks & 0xff);
     sb[17] = (uint8_t)(npkts & 0xff);
     nav_ble_send_mem_payload(sb, sizeof(sb));
@@ -5262,14 +5254,10 @@ extern "C" void nav_panel_ble_mem_query(void) {
             const TaskStatus_t& t = ts[base_i + k];
             uint8_t* r = pb + 2 + k * 16;
             uintptr_t ba = (uintptr_t)t.pxStackBase;
-            uint32_t sz = 0;
-#ifdef configRECORD_STACK_HIGH_ADDRESS
-#if configRECORD_STACK_HIGH_ADDRESS
-            sz = (uint32_t)((uintptr_t)t.pxEndOfStack - ba);
-#endif
-#endif
-            put16(r + 0, (uint16_t)(sz > 65535 ? 65535 : sz));
-            put16(r + 2, (uint16_t)(t.usStackHighWaterMark > 65535 ? 65535 : t.usStackHighWaterMark));
+            uint32_t b32 = (uint32_t)ba;
+            r[0] = (uint8_t)(b32 & 0xff); r[1] = (uint8_t)((b32 >> 8) & 0xff);
+            r[2] = (uint8_t)((b32 >> 16) & 0xff); r[3] = (uint8_t)((b32 >> 24) & 0xff);
+            put16(r + 4, (uint16_t)(t.usStackHighWaterMark > 65535 ? 65535 : t.usStackHighWaterMark));
             bool is_int = (ba >= 0x3F800000u && ba < 0x40000000u);
             bool is_psram = (ba >= 0x3C000000u && ba < 0x3E000000u);
             r[6] = (uint8_t)((is_int ? 1 : 0) | (is_psram ? 2 : 0));
