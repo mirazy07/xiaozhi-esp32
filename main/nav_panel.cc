@@ -5180,9 +5180,9 @@ volatile int g_lvgl_timers_ok = 0;
 volatile int g_app_main_after_init = 0;
 
 void nav_panel_ble_diag_query(void) {
-    uint8_t b[16];
+    uint8_t b[20];
     memset(b, 0, sizeof(b));
-    b[0] = 0x44; // v40.4 诊断协议标识
+    b[0] = 0x45; // v40.6 诊断协议标识（20 字节）
     b[1] = (uint8_t)g_tcp_created;
     b[2] = (uint8_t)g_tcp_listen_ok;
     b[3] = (uint8_t)(g_tcp_sock_err & 0xff);
@@ -5198,7 +5198,11 @@ void nav_panel_ble_diag_query(void) {
     b[12] = (uint8_t)(pkb & 0xff); b[13] = (uint8_t)(pkb >> 8);
     uint16_t bport = (uint16_t)g_tcp_bound_port;
     b[14] = (uint8_t)(bport & 0xff); b[15] = (uint8_t)(bport >> 8);
-    nav_ble_send_diag_payload(b, 16);
+    b[16] = (uint8_t)Application::GetInstance().GetDeviceState();
+    b[17] = (uint8_t)g_nav_init_stage;
+    uint16_t iblk = (uint16_t)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024);
+    b[18] = (uint8_t)(iblk & 0xff); b[19] = (uint8_t)(iblk >> 8);
+    nav_ble_send_diag_payload(b, 20);
 }
 
 static void nav_tcp_task(void* /*arg*/) {
@@ -6650,12 +6654,16 @@ static bool board_has_wifi_ip(void) {
 
 static void start_nav_tcp_once(void) {
     if (g_tcp_created > 0) return;
-    BaseType_t ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
+    BaseType_t ok = xTaskCreate(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr);
     if (ok == pdPASS) g_tcp_created = 1;
     else {
-        ok = xTaskCreate(nav_tcp_task, "nav_tcp", 6144, nullptr, 5, nullptr);
-        if (ok == pdPASS) g_tcp_created = 3;
-        else g_tcp_created = -1;
+        ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
+        if (ok == pdPASS) g_tcp_created = 4;
+        else {
+            ok = xTaskCreate(nav_tcp_task, "nav_tcp", 6144, nullptr, 5, nullptr);
+            if (ok == pdPASS) g_tcp_created = 3;
+            else g_tcp_created = -1;
+        }
     }
 }
 
@@ -6663,7 +6671,6 @@ static wifi_ap_record_t s_rescue_aps[32];
 static wifi_config_t s_rescue_cfg;
 
 static void nav_net_bootstrap_task(void* /*arg*/) {
-    bool tcp_started = false;
     uint32_t down_ms = 0;
     uint32_t last_ms = now_ms();
     while (true) {
@@ -6674,10 +6681,9 @@ static void nav_net_bootstrap_task(void* /*arg*/) {
 
         if (board_has_wifi_ip()) {
             down_ms = 0;
-            if (!tcp_started) {
+            if (g_tcp_created <= 0) {
                 start_nav_tcp_once();
-                tcp_started = true;
-                g_nav_init_stage = 10; // HTTP started after WiFi IP acquired
+                if (g_tcp_created > 0) g_nav_init_stage = 10; // HTTP started after WiFi IP acquired
             }
             DeviceState ds = Application::GetInstance().GetDeviceState();
             if (ds == kDeviceStateStarting || ds == kDeviceStateWifiConfiguring) {

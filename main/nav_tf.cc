@@ -616,6 +616,11 @@ static int read_n_songs_snapshot(char* out_path, size_t path_sz) {
 
 static void music_play_task(void* /*arg*/) {
     while (true) {
+        // 副屏喇叭绝不外放 TF 歌曲：任何残留会话一律立即终止，只保留曲目序号状态维护
+        if (tf_session.load()) {
+            tf_session.store(false);
+            tf_playing.store(false);
+        }
         if (!tf_session.load()) {
             int c = tf_cmd.load();
             if (c == 2 || c == 3) {
@@ -1940,8 +1945,8 @@ static void tf_delayed_init_task(void*) {
         s_job->out_vec.reserve(4096);
     }
     nav_diag_mark(41, s_job ? 1 : 0);
-    BaseType_t t1 = xTaskCreate(sd_mount_task, "sd_mount", 12288, nullptr, 4, nullptr);
-    BaseType_t t2 = xTaskCreate(music_play_task, "tf_music", 32768, nullptr, 5, nullptr);
+    BaseType_t t1 = xTaskCreate(sd_mount_task, "sd_mount", 5120, nullptr, 4, nullptr);
+    BaseType_t t2 = xTaskCreate(music_play_task, "tf_music", 4096, nullptr, 5, nullptr);
     nav_diag_mark(42, (uint32_t)t1 | ((uint32_t)t2 << 8));
 
     lvgl_port_lock(portMAX_DELAY);
