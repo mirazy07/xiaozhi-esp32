@@ -4947,6 +4947,18 @@ extern volatile int g_tcp_sock_err;
 extern volatile int g_tcp_bind_err;
 extern volatile int g_tcp_bound_port;
 extern volatile int g_nav_init_stage;
+volatile uint32_t g_tcp_hwm = 0;
+extern "C" {
+volatile int g_mqtt_diag_stage = 0;
+volatile int g_mqtt_start_rc = 0;
+volatile int g_mqtt_tls_err = 0;
+volatile int g_mqtt_err_bits = 0;
+char g_mqtt_ev_str[80] = {0};
+volatile int g_ssl_mbed_err = 0;
+volatile int g_ssl_esp_err = 0;
+char g_ssl_err_str[80] = {0};
+}
+
 static void process_request(int fd, const char* req, int req_len) {
     if (strncmp(req, "OPTIONS", 7) == 0) {
         char r[512];
@@ -4980,17 +4992,6 @@ static void process_request(int fd, const char* req, int req_len) {
         return;
     }
 
-    extern volatile uint32_t g_tcp_hwm;
-    extern "C" {
-        extern volatile int g_mqtt_diag_stage;
-        extern volatile int g_mqtt_start_rc;
-        extern volatile int g_mqtt_tls_err;
-        extern volatile int g_mqtt_err_bits;
-        extern char g_mqtt_ev_str[];
-        extern volatile int g_ssl_mbed_err;
-        extern volatile int g_ssl_esp_err;
-        extern char g_ssl_err_str[];
-    }
     if (strncmp(req, "GET /nettest", 12) == 0) {
         char ipbuf[24] = {0};
         uint32_t ip_net = 0;
@@ -5262,17 +5263,6 @@ volatile int g_nav_init_stage = 0;
 volatile int g_nav_init_done = 0;
 volatile int g_lvgl_timers_ok = 0;
 volatile int g_app_main_after_init = 0;
-volatile uint32_t g_tcp_hwm = 0;
-extern "C" {
-volatile int g_mqtt_diag_stage = 0;
-volatile int g_mqtt_start_rc = 0;
-volatile int g_mqtt_tls_err = 0;
-volatile int g_mqtt_err_bits = 0;
-char g_mqtt_ev_str[80] = {0};
-volatile int g_ssl_mbed_err = 0;
-volatile int g_ssl_esp_err = 0;
-char g_ssl_err_str[80] = {0};
-}
 
 void nav_panel_ble_diag_query(void) {
     uint8_t b[20];
