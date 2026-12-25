@@ -125,98 +125,78 @@ def _patch_wifi_station_scan_share() -> None:
 def _patch_ml307_net_diag() -> None:
     import glob
     mc = glob.glob("managed_components/*esp-ml307*/src/esp/esp_mqtt.cc")
-    if mc:
-        p = Path(mc[0])
-        s = p.read_text(encoding="utf-8")
-        if "NAV_MQTT_DIAG" not in s:
-            s = s.replace(
-                '#define TAG "esp_mqtt"',
-                r'''#define TAG "esp_mqtt"
-/* NAV_MQTT_DIAG */
-#include <cstdio>
-#include <esp_heap_caps.h>
-extern "C" {
-extern volatile int g_mqtt_diag_stage;
-extern volatile int g_mqtt_start_rc;
-extern volatile int g_mqtt_tls_err;
-extern volatile int g_mqtt_err_bits;
-extern char g_mqtt_ev_str[];
-}''', 1)
-            reps = [
-                ("    mqtt_client_handle_ = esp_mqtt_client_init(&mqtt_config);",
-                 "    mqtt_config.task_stack = 6144; /* NAV_MQTT_DIAG */\n"
-                 "    mqtt_client_handle_ = esp_mqtt_client_init(&mqtt_config);\n"
-                 "    if (mqtt_client_handle_ == nullptr) { g_mqtt_diag_stage = -1; return Fail(NetworkError::FromErrno(ENOMEM)); }\n"
-                 "    g_mqtt_diag_stage = 1;"),
-                ("    esp_mqtt_client_start(mqtt_client_handle_);",
-                 "    { esp_err_t s_rc = esp_mqtt_client_start(mqtt_client_handle_); g_mqtt_start_rc = (int)s_rc; if (s_rc != ESP_OK) { g_mqtt_diag_stage = -2; return Fail(NetworkError::FromEsp(s_rc)); } }"),
-                ("    if (bits & MQTT_CONNECTED_EVENT) {\n        return {};",
-                 "    g_mqtt_err_bits = (int)bits;\n    if (bits & MQTT_CONNECTED_EVENT) {\n        g_mqtt_diag_stage = 4;\n        return {};"),
-                ("    return Fail(NetworkError::ServerDisconnected());",
-                 "    g_mqtt_diag_stage = 3;\n    return Fail(NetworkError::ServerDisconnected());"),
-                ("    return Fail(NetworkError::Timeout());",
-                 "    g_mqtt_diag_stage = 5;\n    snprintf(g_mqtt_ev_str, 80, \"timeout ikb=%u iblk=%u\", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)/1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)/1024));\n    return Fail(NetworkError::Timeout());"),
-                ("        last_error_ = NetworkError::FromEsp(event->error_handle->esp_tls_last_esp_err);",
-                 "        last_error_ = NetworkError::FromEsp(event->error_handle->esp_tls_last_esp_err);\n        g_mqtt_tls_err = (int)event->error_handle->esp_tls_last_esp_err;\n        g_mqtt_diag_stage = 6;"),
-                ("        const char* error_name = esp_err_to_name(event->error_handle->esp_tls_last_esp_err);",
-                 "        const char* error_name = esp_err_to_name(event->error_handle->esp_tls_last_esp_err);\n        if (error_name) snprintf(g_mqtt_ev_str, 80, \"%.60s\", error_name);"),
-            ]
-            for a, c in reps:
-                if a not in s:
-                    print("[ML307] WARN mqtt anchor missing: " + a[:60])
-                else:
-                    s = s.replace(a, c, 1)
-            p.write_text(s, encoding="utf-8")
-            print("[ML307] patched esp_mqtt.cc diag")
+    if not mc:
+        raise RuntimeError("[ML307] esp_mqtt.cc not found")
+    p = Path(mc[0])
+    s = p.read_text(encoding="utf-8")
+    if "NAV_MQTT_EXTERN" not in s:
+        inc_anchor = '#include "esp_mqtt.h"'
+        if inc_anchor not in s:
+            raise RuntimeError("[ML307] esp_mqtt include anchor missing")
+        s = s.replace(inc_anchor, inc_anchor + '\n/* NAV_MQTT_EXTERN */\n#include <cstdio>\n#include <esp_heap_caps.h>\n#include <cerrno>\nextern "C" {\nextern volatile int g_mqtt_diag_stage;\nextern volatile int g_mqtt_start_rc;\nextern volatile int g_mqtt_tls_err;\nextern volatile int g_mqtt_err_bits;\nextern char g_mqtt_ev_str[];\n}', 1)
+    reps = [
+        ("    mqtt_client_handle_ = esp_mqtt_client_init(&mqtt_config);",
+         "    mqtt_config.task.stack_size = 6144; /* NAV_MQTT_DIAG */\n"
+         "    mqtt_client_handle_ = esp_mqtt_client_init(&mqtt_config);\n"
+         "    if (mqtt_client_handle_ == nullptr) { g_mqtt_diag_stage = -1; return Fail(NetworkError::FromErrno(ENOMEM)); }\n"
+         "    g_mqtt_diag_stage = 1;"),
+        ("    esp_mqtt_client_start(mqtt_client_handle_);",
+         "    { esp_err_t s_rc = esp_mqtt_client_start(mqtt_client_handle_); g_mqtt_start_rc = (int)s_rc; if (s_rc != ESP_OK) { g_mqtt_diag_stage = -2; return Fail(NetworkError::FromEsp(s_rc)); } }"),
+        ("    if (bits & MQTT_CONNECTED_EVENT) {\n        return {};",
+         "    g_mqtt_err_bits = (int)bits;\n    if (bits & MQTT_CONNECTED_EVENT) {\n        g_mqtt_diag_stage = 4;\n        return {};"),
+        ("    return Fail(NetworkError::ServerDisconnected());",
+         "    g_mqtt_diag_stage = 3;\n    return Fail(NetworkError::ServerDisconnected());"),
+        ("    return Fail(NetworkError::Timeout());",
+         "    g_mqtt_diag_stage = 5;\n    snprintf(g_mqtt_ev_str, 80, \"timeout ikb=%u iblk=%u\", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)/1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)/1024));\n    return Fail(NetworkError::Timeout());"),
+        ("        last_error_ = NetworkError::FromEsp(event->error_handle->esp_tls_last_esp_err);",
+         "        last_error_ = NetworkError::FromEsp(event->error_handle->esp_tls_last_esp_err);\n        g_mqtt_tls_err = (int)event->error_handle->esp_tls_last_esp_err;\n        g_mqtt_diag_stage = 6;"),
+        ("        const char* error_name = esp_err_to_name(event->error_handle->esp_tls_last_esp_err);",
+         "        const char* error_name = esp_err_to_name(event->error_handle->esp_tls_last_esp_err);\n        if (error_name) snprintf(g_mqtt_ev_str, 80, \"%.60s\", error_name);"),
+    ]
+    for a, c in reps:
+        if a not in s:
+            raise RuntimeError("[ML307] mqtt anchor missing: " + a[:60])
+        s = s.replace(a, c, 1)
+    if "extern volatile int g_mqtt_diag_stage;" not in s or "mqtt_config.task.stack_size = 6144;" not in s:
+        raise RuntimeError("[ML307] mqtt patch verification failed")
+    p.write_text(s, encoding="utf-8")
+    print("[ML307] patched esp_mqtt.cc diag OK (all anchors verified)")
 
-    for pat, tag, stack_var in (
-        ("*esp-ml307*/src/esp/esp_tcp.cc", "tcp_receive", None),
-        ("*esp-ml307*/src/esp/esp_ssl.cc", "ssl_receive", "ssl"),
-    ):
+    for pat, kind in (("*esp-ml307*/src/esp/esp_tcp.cc", "tcp"), ("*esp-ml307*/src/esp/esp_ssl.cc", "ssl")):
         cands = glob.glob("managed_components/" + pat)
         if not cands:
-            print("[ML307] WARN missing " + pat)
-            continue
+            raise RuntimeError("[ML307] missing " + pat)
         p = Path(cands[0])
         s = p.read_text(encoding="utf-8")
-        if stack_var is None:
+        if kind == "tcp":
             if '}, "tcp_receive", 3072,' not in s:
                 a = '}, "tcp_receive", 4096, this, 1, &receive_task_handle_);'
                 c = '}, "tcp_receive", 3072, this, 1, &receive_task_handle_);'
                 if a not in s:
-                    print("[ML307] WARN tcp stack anchor missing")
-                else:
-                    s = s.replace(a, c, 1)
-                    p.write_text(s, encoding="utf-8")
-                    print("[ML307] patched tcp_receive stack 3072")
-        else:
-            if "NAV_SSL_DIAG" not in s:
-                s = s.replace(
-                    '#define TAG "EspSsl"',
-                    r'''#define TAG "EspSsl"
-/* NAV_SSL_DIAG */
-#include <cstdio>
-#include <esp_heap_caps.h>
-extern "C" {
-extern volatile int g_ssl_mbed_err;
-extern volatile int g_ssl_esp_err;
-extern char g_ssl_err_str[];
-}''', 1)
-                a1 = "            esp_err_t esp_err = esp_tls_get_and_clear_last_error(tls_error, &error_code, &error_flags);"
-                c1 = a1 + "\n            g_ssl_mbed_err = error_code; g_ssl_esp_err = (int)esp_err; snprintf(g_ssl_err_str, 80, \"ret=%d mbed=-0x%x esp=0x%x\", ret, (unsigned)(error_code < 0 ? -error_code : error_code), (unsigned)esp_err);"
-                if a1 not in s:
-                    print("[ML307] WARN ssl anchor1 missing")
-                else:
-                    s = s.replace(a1, c1, 1)
-                a2 = '}, "ssl_receive", 4096, this, 1, &receive_task_handle_);'
-                c2 = '}, "ssl_receive", 3072, this, 1, &receive_task_handle_);'
-                if a2 in s:
-                    s = s.replace(a2, c2, 1)
-                else:
-                    print("[ML307] WARN ssl stack anchor missing")
+                    raise RuntimeError("[ML307] tcp stack anchor missing")
+                s = s.replace(a, c, 1)
                 p.write_text(s, encoding="utf-8")
-                print("[ML307] patched esp_ssl.cc diag")
-
+            print("[ML307] patched tcp_receive stack 3072 OK")
+        else:
+            if "NAV_SSL_EXTERN" not in s:
+                inc_anchor = '#include "esp_ssl.h"'
+                if inc_anchor not in s:
+                    raise RuntimeError("[ML307] esp_ssl include anchor missing")
+                s = s.replace(inc_anchor, inc_anchor + '\n/* NAV_SSL_EXTERN */\n#include <cstdio>\nextern "C" {\nextern volatile int g_ssl_mbed_err;\nextern volatile int g_ssl_esp_err;\nextern char g_ssl_err_str[];\n}', 1)
+            a1 = "            esp_err_t esp_err = esp_tls_get_and_clear_last_error(tls_error, &error_code, &error_flags);"
+            c1 = a1 + "\n            g_ssl_mbed_err = error_code; g_ssl_esp_err = (int)esp_err; snprintf(g_ssl_err_str, 80, \"ret=%d mbed=-0x%x esp=0x%x\", ret, (unsigned)(error_code < 0 ? -error_code : error_code), (unsigned)esp_err);"
+            if a1 not in s:
+                raise RuntimeError("[ML307] ssl anchor1 missing")
+            s = s.replace(a1, c1, 1)
+            a2 = '}, "ssl_receive", 4096, this, 1, &receive_task_handle_);'
+            c2 = '}, "ssl_receive", 3072, this, 1, &receive_task_handle_);'
+            if a2 not in s:
+                raise RuntimeError("[ML307] ssl stack anchor missing")
+            s = s.replace(a2, c2, 1)
+            if "extern volatile int g_ssl_mbed_err;" not in s:
+                raise RuntimeError("[ML307] ssl extern verification failed")
+            p.write_text(s, encoding="utf-8")
+            print("[ML307] patched esp_ssl.cc diag OK (all anchors verified)")
 
 def _run_idf(*args: str, preview: bool = False) -> None:
     command = _get_idf_command()
