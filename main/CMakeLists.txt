@@ -48,6 +48,8 @@ set(SOURCES "audio/audio_codec.cc"
             "nav_ui_assets.c"
             "nav_font_cjk_16.c"
             "nav_font_cjk_20.c"
+            "nav_smooth_fonts.c"
+            "nav_imu.cc"
             "nav_web_html.c"
             )
 

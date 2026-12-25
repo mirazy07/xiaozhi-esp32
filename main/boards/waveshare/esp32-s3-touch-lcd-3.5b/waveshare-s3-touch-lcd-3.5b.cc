@@ -38,6 +38,8 @@ extern "C" void nav_notify_boot_xiaozhi(void);
 #define TAG "waveshare_lcd_3_5b"
 
 static i2c_master_dev_handle_t s_tp_raw_dev = nullptr;
+static i2c_master_bus_handle_t g_nav_i2c_bus_export = nullptr;
+extern "C" void* nav_board_i2c_bus_handle(void) { return (void*)g_nav_i2c_bus_export; }
 static lv_indev_t* s_tp_lvgl_indev = nullptr;
 static SemaphoreHandle_t s_tp_raw_mutex = nullptr;
 static uint32_t s_t_i2c_ok = 0, s_t_i2c_err = 0, s_t_frames = 0;
@@ -202,6 +204,7 @@ private:
             },
         };
         ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_));
+        g_nav_i2c_bus_export = i2c_bus_;
     }
     
     void InitializeTca9554(void)
