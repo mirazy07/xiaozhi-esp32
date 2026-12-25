@@ -1605,6 +1605,9 @@ def _configure_build(
     defaults = []
     if Path("sdkconfig.defaults").exists():
         defaults.append("sdkconfig.defaults")
+    target_defaults = Path(f"sdkconfig.defaults.{target}")
+    if target_defaults.exists():
+        defaults.append(target_defaults.as_posix())
     defaults.append(fragment.as_posix())
     _run_idf(
         f"-DIDF_TARGET={target}",
