@@ -1,4 +1,5 @@
 #include "application.h"
+#include "esp_timer.h"
 extern "C" void nav_diag_mark(int step, uint32_t arg);
 #include "assets.h"
 #include "assets/lang_config.h"
@@ -335,22 +336,41 @@ void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
     auto state = GetDeviceState();
 
-    if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
-        // Network is ready, start activation
-        SetDeviceState(kDeviceStateActivating);
-        if (activation_task_handle_ != nullptr) {
-            ESP_LOGW(TAG, "Activation task already running");
-            return;
+    if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring || state == kDeviceStateActivating) {
+        // Network is ready: start activation (retry if internal RAM was too fragmented for task stack)
+        if (activation_task_handle_ == nullptr) {
+            BaseType_t trc = xTaskCreate(
+                [](void* arg) {
+                    Application* app = static_cast<Application*>(arg);
+                    app->ActivationTask();
+                    app->activation_task_handle_ = nullptr;
+                    vTaskDelete(NULL);
+                },
+                "activation", 4096 * 2, this, 2, &activation_task_handle_);
+            if (trc == pdPASS) {
+                SetDeviceState(kDeviceStateActivating);
+            } else {
+                activation_task_handle_ = nullptr;
+                ESP_LOGE(TAG, "Activation task create failed (low contiguous internal RAM), retry in 3s");
+                static esp_timer_handle_t s_act_retry_timer = nullptr;
+                if (s_act_retry_timer == nullptr) {
+                    esp_timer_create_args_t cargs = {};
+                    cargs.callback = [](void* a) {
+                        Application* self = static_cast<Application*>(a);
+                        xEventGroupSetBits(self->event_group_, MAIN_EVENT_NETWORK_CONNECTED);
+                    };
+                    cargs.arg = this;
+                    cargs.dispatch_method = ESP_TIMER_TASK;
+                    cargs.name = "act_retry";
+                    cargs.skip_unhandled_events = false;
+                    esp_timer_create(&cargs, &s_act_retry_timer);
+                }
+                if (s_act_retry_timer != nullptr) {
+                    esp_timer_stop(s_act_retry_timer);
+                    esp_timer_start_once(s_act_retry_timer, 3000000ULL);
+                }
+            }
         }
-
-        xTaskCreate(
-            [](void* arg) {
-                Application* app = static_cast<Application*>(arg);
-                app->ActivationTask();
-                app->activation_task_handle_ = nullptr;
-                vTaskDelete(NULL);
-            },
-            "activation", 4096 * 2, this, 2, &activation_task_handle_);
     }
 
     // Update the status bar immediately to show the network state
