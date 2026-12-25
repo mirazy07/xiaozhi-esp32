@@ -2693,6 +2693,8 @@ static void serve_web_page_impl(int fd) {
 // WiFi 扫描与连接（设置面板 + 网页配网共用）
 // ---------------------------------------------------------------------------
 static volatile int s_wifi_scan_state = 0; // 0=idle 1=scanning 2=done
+static volatile int s_wifi_ev_num = 0;
+static volatile int s_wifi_ev_status = 0;
 static wifi_ap_record_t s_wifi_scan_aps[8];
 static wifi_ap_record_t s_scan_tmp[8];
 static int s_wifi_scan_cnt = 0;
@@ -2700,43 +2702,61 @@ static char s_wifi_last_err[64] = "";
 
 static void on_wifi_scan_done(void* arg, esp_event_base_t base, int32_t id, void* data) {
     (void)arg; (void)base; (void)id;
-    // ESP-IDF 在 WIFI_EVENT_SCAN_DONE 事件分发期间持有扫描结果缓存；
-    // 必须在事件回调内读取，事件返回后读取可能拿到空列表。
-    s_wifi_scan_cnt = 0;
-    int ev_status = -1, ev_num = -1;
+    // 事件回调内不消费扫描结果（IDF v6.x 下此处 get_ap_num 返回 0），
+    // 仅记录事件携带的真实 AP 数，后续由 wifi_refresh_scan_results 读取。
     if (data) {
         const wifi_event_sta_scan_done_t* ev = (const wifi_event_sta_scan_done_t*)data;
-        ev_status = (int)ev->status;
-        ev_num = (int)ev->number;
-    }
-    uint16_t n = 0;
-    esp_err_t e = esp_wifi_scan_get_ap_num(&n);
-    // IDF v6.x 中事件回调内 esp_wifi_scan_get_ap_num 可能仍返回 0，
-    // 但事件数据 ev->number 是驱动报告的真实 AP 数，直接用它读取记录。
-    if (ev_num > 0 && (int)n < ev_num) n = (uint16_t)ev_num;
-    if (n > 8) n = 8;
-    uint16_t tn = n;
-    if (tn > 0) {
-        esp_err_t e2 = esp_wifi_scan_get_ap_records(&tn, s_scan_tmp);
-        if (e2 == ESP_OK) {
-            for (int i = 0; i < (int)tn; i++) {
-                int j = i;
-                while (j > 0 && s_scan_tmp[j - 1].rssi < s_scan_tmp[j].rssi) {
-                    wifi_ap_record_t t = s_scan_tmp[j - 1];
-                    s_scan_tmp[j - 1] = s_scan_tmp[j];
-                    s_scan_tmp[j] = t;
-                    j--;
-                }
-            }
-            memcpy(s_wifi_scan_aps, s_scan_tmp, tn * sizeof(wifi_ap_record_t));
-            s_wifi_scan_cnt = (int)tn;
-        } else {
-            snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "ap_rec err=%d num=%d ev=%d st=%d", (int)e2, (int)n, ev_status, ev_num);
-        }
-    } else if (ev_num > 0 || ev_status != 0) {
-        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "num=0 ev=%d st=%d get_num=%d", ev_num, ev_status, (int)e);
+        s_wifi_ev_num = (int)ev->number;
+        s_wifi_ev_status = (int)ev->status;
     }
     s_wifi_scan_state = 2;
+}
+
+static int wifi_cache_scan_records(int n) {
+    s_wifi_scan_cnt = 0;
+    if (n <= 0) return 0;
+    if (n > 8) n = 8;
+    uint16_t tn = (uint16_t)n;
+    esp_err_t e = esp_wifi_scan_get_ap_records(&tn, s_scan_tmp);
+    if (e != ESP_OK || tn == 0) {
+        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "ap_rec err=%d tn=%d", (int)e, (int)tn);
+        return 0;
+    }
+    for (int i = 0; i < (int)tn; i++) {
+        int j = i;
+        while (j > 0 && s_scan_tmp[j - 1].rssi < s_scan_tmp[j].rssi) {
+            wifi_ap_record_t t = s_scan_tmp[j - 1];
+            s_scan_tmp[j - 1] = s_scan_tmp[j];
+            s_scan_tmp[j] = t;
+            j--;
+        }
+    }
+    memcpy(s_wifi_scan_aps, s_scan_tmp, tn * sizeof(wifi_ap_record_t));
+    s_wifi_scan_cnt = (int)tn;
+    s_wifi_last_err[0] = '\0';
+    return s_wifi_scan_cnt;
+}
+
+static int wifi_sync_scan(void) {
+    wifi_scan_config_t sc = {};
+    sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    sc.show_hidden = true;
+    esp_err_t e = esp_wifi_scan_start(&sc, true);
+    if (e != ESP_OK) {
+        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "sync_scan err=%d", (int)e);
+        s_wifi_scan_state = 0;
+        return 0;
+    }
+    uint16_t n = 0;
+    esp_err_t e2 = esp_wifi_scan_get_ap_num(&n);
+    if (e2 != ESP_OK) {
+        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "ap_num err=%d", (int)e2);
+        s_wifi_scan_state = 0;
+        return 0;
+    }
+    int cnt = wifi_cache_scan_records((int)n);
+    s_wifi_scan_state = 0;
+    return cnt;
 }
 
 static bool wifi_start_scan(void) {
@@ -2758,7 +2778,10 @@ static bool wifi_start_scan(void) {
 static int wifi_refresh_scan_results(void) {
     if (s_wifi_scan_state != 2) return s_wifi_scan_cnt;
     s_wifi_scan_state = 0;
-    return s_wifi_scan_cnt;
+    // 先按事件报告的 AP 数尝试读取异步扫描结果；若缓冲不可用则回退同步扫描。
+    int n = wifi_cache_scan_records(s_wifi_ev_num);
+    if (n == 0) n = wifi_sync_scan();
+    return n;
 }
 
 static bool wifi_has_saved_pwd(const char* ssid, char* out, size_t cap) {
