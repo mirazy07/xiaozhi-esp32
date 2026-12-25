@@ -43,6 +43,7 @@ extern "C" const char* nav_xiaozhi_status_text(void);
 #include "esp_sntp.h"
 #include <ssid_manager.h>
 #include "board.h"
+#include "display/display.h"
 #include "application.h"
 #include "audio_codec.h"
 #include "backlight.h"
