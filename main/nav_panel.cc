@@ -324,6 +324,34 @@ static void wifi_list_refresh(int W, int H);
 static void wifi_begin_scan(int W, int H);
 static void wifi_row_tap(int i, int W, int H);
 
+// 板载 WiFi 密码输入页（在屏幕键盘直接输密码连加密网络）
+static lv_obj_t* g_pass_layer = nullptr;
+static lv_obj_t* g_pass_back = nullptr;
+static lv_obj_t* g_pass_input_card = nullptr;
+static lv_obj_t* g_pass_input_c = nullptr;
+static uint8_t*  g_pass_input_buf = nullptr; static int g_pass_input_stride = 0;
+static lv_obj_t* g_pass_ssid_c = nullptr;
+static uint8_t*  g_pass_ssid_buf = nullptr; static int g_pass_ssid_stride = 0;
+static lv_obj_t* g_pass_del = nullptr;
+static lv_obj_t* g_pass_keys[32];
+static lv_obj_t* g_pass_key_cv[32];
+static uint8_t*  g_pass_key_buf[32];
+static int       g_pass_key_stride[32];
+static lv_obj_t* g_pass_fkeys[6];
+static lv_obj_t* g_pass_fkey_cv[6];
+static uint8_t*  g_pass_fkey_buf[6];
+static int       g_pass_fkey_stride[6];
+static int       s_pass_kw = 50, s_pass_kh = 30;
+static int       s_pass_fw = 68, s_pass_fh = 32;
+static bool      g_pass_open = false;
+static int       s_pass_layout = 0;      // 0=abc 1=ABC 2=123
+static char      s_pass_ssid[33] = "";
+static char      s_pass_txt[64] = "";
+static int       s_pass_len = 0;
+static void pass_hide(void);
+static void pass_begin(const char* ssid, int W, int H);
+static void pass_tap_at(int x, int y, int W, int H);
+
 static lv_obj_t* g_music_cover_ring  = nullptr;
 static lv_obj_t* g_music_note_ph     = nullptr;
 static lv_obj_t* g_music_dot         = nullptr;
@@ -2163,7 +2191,9 @@ static void touch_poll(lv_timer_t* /*timer*/) {
             s_sx = ix; s_sy = iy; s_lx = ix; s_ly = iy;
             ESP_LOGI(TAG, "touch down raw=(%d,%d) lv=(%d,%d) set=%d music=%d",
                      tx[0], ty[0], ix, iy, (int)g_set_open, (int)g_music_open);
-            if (g_wifi_list_open) {
+            if (g_pass_open) {
+                s_act = 0; // 密码键盘在 up 且未滑动时判定
+            } else if (g_wifi_list_open) {
                 // 点击在 up 时判定，避免上下滑动误触网络行
                 s_act = 0;
             } else if (g_set_open) {
@@ -2218,7 +2248,9 @@ static void touch_poll(lv_timer_t* /*timer*/) {
             int adx = ix - s_sx; if (adx < 0) adx = -adx;
             int ady = iy - s_sy; if (ady < 0) ady = -ady;
             if (adx > 32 || ady > 32) s_moved = true;
-            if (g_wifi_list_open) {
+            if (g_pass_open) {
+                if (adx > 24 || ady > 24) s_moved = true;
+            } else if (g_wifi_list_open) {
                 int old_row0 = s_wifi_scroll_px / 32;
                 int dy = iy - s_ly;
                 s_wifi_scroll_px -= dy;
@@ -2262,7 +2294,13 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                 ESP_LOGI(TAG, "slider commit act=%d", s_act);
             }
             g_slider_drag_act = 0;
-            if (g_wifi_list_open) {
+            if (g_pass_open) {
+                if (!s_moved) {
+                    int W = (int)lv_display_get_horizontal_resolution(lv_display_get_default());
+                    int H = (int)lv_display_get_vertical_resolution(lv_display_get_default());
+                    pass_tap_at(s_sx, s_sy, W, H);
+                }
+            } else if (g_wifi_list_open) {
                 if (!s_moved) {
                     int W = (int)lv_display_get_horizontal_resolution(lv_display_get_default());
                     int H = (int)lv_display_get_vertical_resolution(lv_display_get_default());
@@ -3307,7 +3345,7 @@ static int g_set_bri_bar_w = 100;
 
 bool nav_settings_is_open(void) { return g_set_open; }
 void nav_settings_toggle(void) { g_set_open = !g_set_open; ESP_LOGI(TAG, "nav settings toggle -> %d", (int)g_set_open); }
-void nav_settings_set(bool open) { if (!open) wifi_list_hide(); g_set_open = open; ESP_LOGI(TAG, "nav settings set -> %d", (int)g_set_open); }
+void nav_settings_set(bool open) { if (!open) { pass_hide(); wifi_list_hide(); } g_set_open = open; ESP_LOGI(TAG, "nav settings set -> %d", (int)g_set_open); }
 
 static void refresh_vol_ui(int v) {
     if (v < 0) v = 0;
@@ -3597,14 +3635,196 @@ static void wifi_row_tap(int i, int W, int H) {
         wifi_list_refresh(W, H);
         wifi_list_hide();
     } else {
-        esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-        char ip[32] = "0.0.0.0";
-        if (netif) {
-            esp_netif_ip_info_t ii;
-            if (esp_netif_get_ip_info(netif, &ii) == ESP_OK) esp_ip4addr_ntoa(&ii.ip, ip, (int)sizeof(ip));
+        // 未保存的加密网络：直接在板子屏幕弹出密码键盘页
+        pass_begin((const char*)ap.ssid, W, H);
+    }
+}
+
+// ---- 板载 WiFi 密码键盘页 ----
+static const char* const PASS_KEYS[3][32] = {
+    { "q","w","e","r","t","y","u","i",
+      "o","p","a","s","d","f","g","h",
+      "j","k","l","z","x","c","v","b",
+      "n","m","-","_",".","@","#","!" },
+    { "Q","W","E","R","T","Y","U","I",
+      "O","P","A","S","D","F","G","H",
+      "J","K","L","Z","X","C","V","B",
+      "N","M","-","_",".","@","#","!" },
+    { "1","2","3","4","5","6","7","8",
+      "9","0","-","_","=","+","(",")",
+      "[","]","{","}","/",":",";","'",
+      "\\","|","~","*","&","%","$","?" }
+};
+static const char* const PASS_FKEY_LABEL[6] = { "abc", "ABC", "123", "空格", "清除", "连接" };
+
+static void pass_redraw_input_box(int W) {
+    if (!g_pass_input_c || !g_pass_input_buf) return;
+    int cw = W - 24 - 72 - 12;
+    const char* txt = s_pass_len > 0 ? s_pass_txt : "请输入密码 (WPA/WPA2 8位以上)";
+    uint32_t fg = s_pass_len > 0 ? MC_WHITE : MC_QUIET;
+    moto_canvas_text(g_pass_input_c, g_pass_input_buf, g_pass_input_stride, cw, 30,
+                     MC_CARD, txt, fg, false, false);
+}
+
+static void pass_refresh_keys_labels(void) {
+    for (int i = 0; i < 32; i++) {
+        if (!g_pass_key_cv[i] || !g_pass_key_buf[i]) continue;
+        moto_canvas_text(g_pass_key_cv[i], g_pass_key_buf[i], g_pass_key_stride[i],
+                         s_pass_kw - 4, s_pass_kh - 4,
+                         MC_PANEL, PASS_KEYS[s_pass_layout][i], MC_WHITE, true, true);
+    }
+    for (int k = 0; k < 6; k++) {
+        if (!g_pass_fkey_cv[k] || !g_pass_fkey_buf[k]) continue;
+        bool active_tab = (k < 3 && k == s_pass_layout);
+        bool is_conn = (k == 5);
+        uint32_t bg = is_conn ? MC_ICE : MC_PANEL;
+        uint32_t fg = is_conn ? MC_WHITE : (active_tab ? MC_ICE : MC_WHITE);
+        uint32_t border = (is_conn || active_tab) ? MC_ICE : MC_GRAF;
+        moto_style_obj(g_pass_fkeys[k], bg, border, 1, 8);
+        moto_canvas_text(g_pass_fkey_cv[k], g_pass_fkey_buf[k], g_pass_fkey_stride[k],
+                         s_pass_fw - 4, s_pass_fh - 4,
+                         bg, PASS_FKEY_LABEL[k], fg, true, true);
+    }
+}
+
+static void pass_build(int W, int H) {
+    if (g_pass_layer) {
+        lv_obj_delete(g_pass_layer);
+        g_pass_layer = nullptr;
+    }
+    for (int i = 0; i < 32; i++) { g_pass_keys[i] = nullptr; g_pass_key_cv[i] = nullptr; g_pass_key_buf[i] = nullptr; g_pass_key_stride[i] = 0; }
+    for (int i = 0; i < 6; i++) { g_pass_fkeys[i] = nullptr; g_pass_fkey_cv[i] = nullptr; g_pass_fkey_buf[i] = nullptr; g_pass_fkey_stride[i] = 0; }
+
+    g_pass_layer = make_rect_simple(lv_screen_active(), 0, 0, W, H, MC_BG, 0);
+    moto_style_obj(g_pass_layer, MC_BG, MC_GRAF, 0, 0);
+    lv_obj_add_flag(g_pass_layer, LV_OBJ_FLAG_CLICKABLE);
+
+    make_rect_simple(g_pass_layer, 12, 14, 5, 22, MC_ICE, 3);
+    moto_make_cjk(g_pass_layer, 24, 10, W - 124, 30, "输入 WiFi 密码", MC_WHITE, MC_BG, false, true, nullptr, nullptr);
+    g_pass_back = make_rect_simple(g_pass_layer, W - 88, 11, 74, 32, MC_PANEL, 16);
+    moto_style_obj(g_pass_back, MC_PANEL, MC_GRAF, 1, 16);
+    moto_make_cjk(g_pass_back, 0, 0, 74, 32, "返回", MC_WHITE, MC_PANEL, true, true, nullptr, nullptr);
+
+    g_pass_ssid_c = moto_make_cjk(g_pass_layer, 14, 46, W - 28, 24, "", MC_ICE, MC_BG, false, true,
+                                  &g_pass_ssid_buf, &g_pass_ssid_stride);
+
+    int del_w = 72;
+    g_pass_input_card = make_rect_simple(g_pass_layer, 12, 76, W - 24 - del_w - 6, 34, MC_CARD, 10);
+    moto_style_obj(g_pass_input_card, MC_CARD, MC_GRAF, 1, 10);
+    g_pass_input_c = moto_make_cjk(g_pass_input_card, 6, 1, W - 24 - del_w - 12, 30, "", MC_WHITE, MC_CARD,
+                                   false, false, &g_pass_input_buf, &g_pass_input_stride);
+    g_pass_del = make_rect_simple(g_pass_layer, W - 12 - del_w, 76, del_w, 34, MC_PANEL, 10);
+    moto_style_obj(g_pass_del, MC_PANEL, MC_GRAF, 1, 10);
+    moto_make_cjk(g_pass_del, 0, 0, del_w, 34, "退格", MC_WHITE, MC_PANEL, true, true, nullptr, nullptr);
+
+    int gap = 4;
+    s_pass_kw = (W - 32 - 7 * gap) / 8;
+    s_pass_kh = (H - 120 - 52 - 12) / 4;
+    if (s_pass_kh > 34) s_pass_kh = 34;
+    if (s_pass_kh < 22) s_pass_kh = 22;
+    int row_step = s_pass_kh + gap;
+    int ky0 = (H < 380) ? 116 : 168;
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 8; c++) {
+            int idx = r * 8 + c;
+            int x = 16 + c * (s_pass_kw + gap);
+            int y = ky0 + r * row_step;
+            g_pass_keys[idx] = make_rect_simple(g_pass_layer, x, y, s_pass_kw, s_pass_kh, MC_PANEL, 8);
+            moto_style_obj(g_pass_keys[idx], MC_PANEL, MC_GRAF, 1, 8);
+            g_pass_key_cv[idx] = moto_make_cjk(g_pass_keys[idx], 2, 2, s_pass_kw - 4, s_pass_kh - 4, PASS_KEYS[0][idx],
+                                              MC_WHITE, MC_PANEL, true, true,
+                                              &g_pass_key_buf[idx], &g_pass_key_stride[idx]);
         }
-        snprintf(s_wifi_hint, sizeof(s_wifi_hint), "加密网络: 手机开 http://%s:8080/wifi", ip);
-        wifi_list_refresh(W, H);
+    }
+
+    int fstep_gap = 6;
+    s_pass_fw = (W - 32 - 5 * fstep_gap) / 6;
+    s_pass_fh = 32;
+    int fy = ky0 + 4 * row_step;
+    for (int k = 0; k < 6; k++) {
+        int x = 16 + k * (s_pass_fw + fstep_gap);
+        g_pass_fkeys[k] = make_rect_simple(g_pass_layer, x, fy, s_pass_fw, s_pass_fh, MC_PANEL, 8);
+        g_pass_fkey_cv[k] = moto_make_cjk(g_pass_fkeys[k], 2, 2, s_pass_fw - 4, s_pass_fh - 4, PASS_FKEY_LABEL[k],
+                                         MC_WHITE, MC_PANEL, true, true,
+                                         &g_pass_fkey_buf[k], &g_pass_fkey_stride[k]);
+    }
+    pass_refresh_keys_labels();
+    lv_obj_add_flag(g_pass_layer, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void pass_hide(void) {
+    g_pass_open = false;
+    if (g_pass_layer) lv_obj_add_flag(g_pass_layer, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void pass_begin(const char* ssid, int W, int H) {
+    pass_build(W, H);
+    if (!g_pass_layer) return;
+    snprintf(s_pass_ssid, sizeof(s_pass_ssid), "%s", ssid ? ssid : "");
+    s_pass_txt[0] = '\0';
+    s_pass_len = 0;
+    // 若已有保存密码则预填，方便直接修改
+    char saved_pw[64] = "";
+    if (wifi_has_saved_pwd(s_pass_ssid, saved_pw, sizeof(saved_pw)) && saved_pw[0]) {
+        snprintf(s_pass_txt, sizeof(s_pass_txt), "%s", saved_pw);
+        s_pass_len = (int)strlen(s_pass_txt);
+    }
+    s_pass_layout = 0;
+    char line[80] = "";
+    snprintf(line, sizeof(line), "网络: %s", s_pass_ssid);
+    moto_canvas_text(g_pass_ssid_c, g_pass_ssid_buf, g_pass_ssid_stride, W - 28, 24,
+                     MC_BG, line, MC_ICE, false, true);
+    pass_redraw_input_box(W);
+    pass_refresh_keys_labels();
+    g_pass_open = true;
+    lv_obj_remove_flag(g_pass_layer, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_to_index(g_pass_layer, -1);
+}
+
+static void pass_tap_at(int x, int y, int W, int H) {
+    (void)H;
+    if (obj_hit(g_pass_back, x, y, 8)) {
+        pass_hide();
+        return;
+    }
+    if (obj_hit(g_pass_del, x, y, 8)) {
+        if (s_pass_len > 0) { s_pass_len--; s_pass_txt[s_pass_len] = '\0'; pass_redraw_input_box(W); }
+        return;
+    }
+    for (int i = 0; i < 32; i++) {
+        if (g_pass_keys[i] && obj_hit(g_pass_keys[i], x, y, 4)) {
+            if (s_pass_len < 62) {
+                char ch[2] = { PASS_KEYS[s_pass_layout][i][0], '\0' };
+                s_pass_txt[s_pass_len++] = ch[0];
+                s_pass_txt[s_pass_len] = '\0';
+                pass_redraw_input_box(W);
+            }
+            return;
+        }
+    }
+    for (int k = 0; k < 6; k++) {
+        if (!g_pass_fkeys[k] || !obj_hit(g_pass_fkeys[k], x, y, 4)) continue;
+        if (k < 3) {
+            s_pass_layout = k;
+            pass_refresh_keys_labels();
+        } else if (k == 3) {
+            if (s_pass_len < 62) { s_pass_txt[s_pass_len++] = ' '; s_pass_txt[s_pass_len] = '\0'; pass_redraw_input_box(W); }
+        } else if (k == 4) {
+            s_pass_txt[0] = '\0'; s_pass_len = 0; pass_redraw_input_box(W);
+        } else if (k == 5) {
+            if (s_pass_len > 0 && s_pass_len < 8) {
+                moto_canvas_text(g_pass_input_c, g_pass_input_buf, g_pass_input_stride, W - 108, 30,
+                                 MC_CARD, "密码太短: WPA/WPA2 至少 8 位", MC_AMBER, false, false);
+            } else if (wifi_connect_ap(s_pass_ssid, s_pass_txt, WIFI_AUTH_WPA2_PSK)) {
+                snprintf(s_wifi_hint, sizeof(s_wifi_hint), "正在连接 %s", s_pass_ssid);
+                pass_hide();
+                wifi_list_hide();
+            } else {
+                moto_canvas_text(g_pass_input_c, g_pass_input_buf, g_pass_input_stride, W - 108, 30,
+                                 MC_CARD, "连接启动失败，请重试", MC_AMBER, false, false);
+            }
+        }
+        return;
     }
 }
 
@@ -3732,6 +3952,12 @@ static void settings_poll(lv_timer_t* /*timer*/) {
             if (lv_obj_get_parent(g_wifi_list_layer) != scr) lv_obj_set_parent(g_wifi_list_layer, scr);
             lv_obj_remove_flag(g_wifi_list_layer, LV_OBJ_FLAG_HIDDEN);
             lv_obj_move_to_index(g_wifi_list_layer, -1);
+        }
+        // 板载密码键盘页盖在 WiFi 列表之上
+        if (g_pass_open && g_pass_layer) {
+            if (lv_obj_get_parent(g_pass_layer) != scr) lv_obj_set_parent(g_pass_layer, scr);
+            lv_obj_remove_flag(g_pass_layer, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_to_index(g_pass_layer, -1);
         }
         if (!s_last_logged_open) {
             ESP_LOGI(TAG, "settings layer SHOWN %dx%d index=%d child_cnt=%d",
