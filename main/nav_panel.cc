@@ -315,6 +315,8 @@ static int       g_wifi_row_stride[8] = {0};
 static lv_obj_t* g_wifi_hint_c = nullptr;
 static uint8_t*  g_wifi_hint_buf = nullptr; static int g_wifi_hint_stride = 0;
 static bool      g_wifi_list_open = false;
+static int       s_wifi_scroll_px = 0;   // WiFi 列表像素滚动偏移
+static int       s_wifi_vis_rows = 0;    // 当前屏幕可见行数
 static char      s_wifi_hint[120] = "";
 static void wifi_list_hide(void);
 static void wifi_list_refresh(int W, int H);
@@ -2143,18 +2145,8 @@ static void touch_poll(lv_timer_t* /*timer*/) {
             ESP_LOGI(TAG, "touch down raw=(%d,%d) lv=(%d,%d) set=%d music=%d",
                      tx[0], ty[0], ix, iy, (int)g_set_open, (int)g_music_open);
             if (g_wifi_list_open) {
-                int W = (int)lv_display_get_horizontal_resolution(lv_display_get_default());
-                int H = (int)lv_display_get_vertical_resolution(lv_display_get_default());
-                if (obj_hit(g_wifi_list_back, ix, iy, 8)) {
-                    wifi_list_hide();
-                } else {
-                    for (int i = 0; i < 8; i++) {
-                        if (g_wifi_row_buf[i] && obj_hit(g_wifi_rows[i], ix, iy, 6)) {
-                            wifi_row_tap(i, W, H);
-                            break;
-                        }
-                    }
-                }
+                // 点击在 up 时判定，避免上下滑动误触网络行
+                s_act = 0;
             } else if (g_set_open) {
                 if (obj_hit(g_set_scan_btn, ix, iy, 8)) {
                     int W = (int)lv_display_get_horizontal_resolution(lv_display_get_default());
@@ -2207,7 +2199,19 @@ static void touch_poll(lv_timer_t* /*timer*/) {
             int adx = ix - s_sx; if (adx < 0) adx = -adx;
             int ady = iy - s_sy; if (ady < 0) ady = -ady;
             if (adx > 32 || ady > 32) s_moved = true;
-            if (g_set_open) {
+            if (g_wifi_list_open) {
+                int dy = iy - s_ly;
+                s_wifi_scroll_px -= dy;
+                s_ly = iy;
+                int max_scroll = (s_wifi_scan_cnt - s_wifi_vis_rows) * 32;
+                if (max_scroll < 0) max_scroll = 0;
+                if (s_wifi_scroll_px < 0) s_wifi_scroll_px = 0;
+                if (s_wifi_scroll_px > max_scroll) s_wifi_scroll_px = max_scroll;
+                if (adx > 12 || ady > 12) s_moved = true;
+                int W = (int)lv_display_get_horizontal_resolution(lv_display_get_default());
+                int H = (int)lv_display_get_vertical_resolution(lv_display_get_default());
+                wifi_list_refresh(W, H);
+            } else if (g_set_open) {
                 if (s_act == 1) {
                     settings_preview_vol_ui(slider_pct_from_x(g_vol_track_bg, ix));
                 } else if (s_act == 2) {
@@ -2236,7 +2240,23 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                 ESP_LOGI(TAG, "slider commit act=%d", s_act);
             }
             g_slider_drag_act = 0;
-            if (s_gal_touch) {
+            if (g_wifi_list_open) {
+                if (!s_moved) {
+                    int W = (int)lv_display_get_horizontal_resolution(lv_display_get_default());
+                    int H = (int)lv_display_get_vertical_resolution(lv_display_get_default());
+                    if (obj_hit(g_wifi_list_back, s_sx, s_sy, 8)) {
+                        wifi_list_hide();
+                    } else {
+                        int row0 = s_wifi_scroll_px / 32;
+                        for (int slot = 0; slot < s_wifi_vis_rows; slot++) {
+                            if (g_wifi_row_buf[slot] && obj_hit(g_wifi_rows[slot], s_sx, s_sy, 6)) {
+                                wifi_row_tap(row0 + slot, W, H);
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if (s_gal_touch) {
                 nav_tf_gallery_touch_up(s_lx, s_ly);
                 s_gal_touch = false;
             } else if (g_set_open) {
@@ -2694,7 +2714,7 @@ static void serve_web_page_impl(int fd) {
 // ---------------------------------------------------------------------------
 static volatile int s_wifi_scan_state = 0; // 0=idle 1=scanning 2=done
 static volatile int s_wifi_ev_num = 0;
-static wifi_ap_record_t s_wifi_scan_aps[8];
+static wifi_ap_record_t s_wifi_scan_aps[12];
 static int s_wifi_scan_cnt = 0;
 static char s_wifi_last_err[64] = "";
 
@@ -2714,19 +2734,21 @@ static void on_wifi_scan_done(void* arg, esp_event_base_t base, int32_t id, void
 
 extern "C" void nav_wifi_scan_cache_records(const void* records, int count) {
     if (!records || count <= 0) return;
-    int n = count > 8 ? 8 : count;
-    wifi_ap_record_t tmp[8];
-    memcpy(tmp, records, n * sizeof(wifi_ap_record_t));
+    const wifi_ap_record_t* src = (const wifi_ap_record_t*)records;
+    int n = 0;
+    for (int i = 0; i < count && n < 12; i++) {
+        if (src[i].ssid[0] == '\0') continue; // 跳过隐藏 SSID，避免空白行
+        s_wifi_scan_aps[n++] = src[i];
+    }
     for (int i = 0; i < n; i++) {
         int j = i;
-        while (j > 0 && tmp[j - 1].rssi < tmp[j].rssi) {
-            wifi_ap_record_t t = tmp[j - 1];
-            tmp[j - 1] = tmp[j];
-            tmp[j] = t;
+        while (j > 0 && s_wifi_scan_aps[j - 1].rssi < s_wifi_scan_aps[j].rssi) {
+            wifi_ap_record_t t = s_wifi_scan_aps[j - 1];
+            s_wifi_scan_aps[j - 1] = s_wifi_scan_aps[j];
+            s_wifi_scan_aps[j] = t;
             j--;
         }
     }
-    memcpy(s_wifi_scan_aps, tmp, n * sizeof(wifi_ap_record_t));
     s_wifi_scan_cnt = n;
     s_wifi_scan_state = 2;
     s_wifi_last_err[0] = '\0';
@@ -2810,11 +2832,11 @@ static int url_decode(const char* src, char* dst, int cap) {
     return n;
 }
 
-static const char WIFI_CFG_HTML[] = R"html(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>副屏 WiFi 配网</title><style>body{background:#000;color:#f3f4ef;font:15px system-ui;margin:16px}.c{background:#12151c;border:1px solid #262c38;border-radius:12px;padding:14px;margin-bottom:12px}h1{font-size:18px;color:#ff5500;margin:0 0 10px}button{background:#ff5500;color:#000;border:0;border-radius:8px;padding:9px 16px;font-weight:700}input{background:#05070a;color:#fff;border:1px solid #262c38;border-radius:8px;padding:9px;width:calc(100% - 20px);margin:6px 0}.row{padding:9px 10px;border-bottom:1px solid #262c38;cursor:pointer}.row:hover{background:#1c2230}.m{color:#8b95a5;font-size:12px}</style></head><body><div class="c"><h1>副屏 WiFi 配网</h1><button onclick="scan()">扫描附近网络</button><div id="st" class="m">点扫描后等待结果</div><div id="list"></div></div><div class="c"><div>连接指定网络</div><input id="ssid" placeholder="WiFi 名称 (SSID)"><input id="pass" type="password" placeholder="密码（开放网络留空）"><button onclick="connect()">连接</button><div id="msg" class="m"></div></div><script>let aps=[];async function scan(){document.getElementById('st').textContent='扫描中...';let r=await fetch('/api/wifi/scan').then(x=>x.json());if(r.scanning){setTimeout(scan,1800);return}aps=r.aps||[];document.getElementById('st').textContent='找到 '+aps.length+' 个网络';document.getElementById('list').innerHTML=aps.map((a,i)=>'<div class="row" onclick="pick('+i+')"><b>'+a.ssid+'</b> <span class="m">'+a.rssi+'dBm '+(a.saved?'[已保存]':(a.auth===0?'[开放]':'[加密]'))+'</span></div>').join('')}function pick(i){document.getElementById('ssid').value=aps[i].ssid;document.getElementById('pass').value='';document.getElementById('msg').textContent=aps[i].auth===0?'开放网络，点连接':(aps[i].saved?'已保存密码，点连接':'请输入密码后点连接')}async function connect(){let s=encodeURIComponent(document.getElementById('ssid').value),p=encodeURIComponent(document.getElementById('pass').value);let r=await fetch('/api/wifi/connect?ssid='+s+'&pass='+p).then(x=>x.json());document.getElementById('msg').textContent=r.ok?'已下发连接，请稍候':('连接失败: '+(r.err||'未知'))}</script></body></html>)html";
+static const char WIFI_CFG_HTML[] = R"html(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>副屏 WiFi 配网</title><style>body{background:#000;color:#f3f4ef;font:15px system-ui;margin:16px}.c{background:#12151c;border:1px solid #262c38;border-radius:12px;padding:14px;margin-bottom:12px}h1{font-size:18px;color:#ff5500;margin:0 0 10px}button{background:#ff5500;color:#000;border:0;border-radius:8px;padding:9px 16px;font-weight:700}input{background:#05070a;color:#fff;border:1px solid #262c38;border-radius:8px;padding:9px;width:calc(100% - 20px);margin:6px 0}.row{padding:9px 10px;border-bottom:1px solid #262c38;cursor:pointer}.row:hover{background:#1c2230}.m{color:#8b95a5;font-size:12px}</style></head><body><div class="c"><h1>副屏 WiFi 配网</h1><button onclick="scan()">扫描附近网络</button><div id="st" class="m">点扫描后等待结果</div><div id="list"></div></div><div class="c"><div>连接指定网络</div><input id="ssid" placeholder="WiFi 名称 (SSID)"><input id="pass" type="password" placeholder="密码（开放网络留空）"><button onclick="connect()">连接</button><div id="msg" class="m"></div></div><script>let aps=[];{let q=new URLSearchParams(location.search).get('ssid');if(q)document.getElementById('ssid').value=q;}async function scan(){document.getElementById('st').textContent='扫描中...';let r=await fetch('/api/wifi/scan').then(x=>x.json());if(r.scanning){setTimeout(scan,1800);return}aps=r.aps||[];document.getElementById('st').textContent='找到 '+aps.length+' 个网络';document.getElementById('list').innerHTML=aps.map((a,i)=>'<div class="row" onclick="pick('+i+')"><b>'+a.ssid+'</b> <span class="m">'+a.rssi+'dBm '+(a.saved?'[已保存]':(a.auth===0?'[开放]':'[加密]'))+'</span></div>').join('')}function pick(i){document.getElementById('ssid').value=aps[i].ssid;document.getElementById('pass').value='';document.getElementById('msg').textContent=aps[i].auth===0?'开放网络，点连接':(aps[i].saved?'已保存密码，点连接':'请输入密码后点连接')}async function connect(){let s=encodeURIComponent(document.getElementById('ssid').value),p=encodeURIComponent(document.getElementById('pass').value);let r=await fetch('/api/wifi/connect?ssid='+s+'&pass='+p).then(x=>x.json());document.getElementById('msg').textContent=r.ok?'已下发连接，请稍候':('连接失败: '+(r.err||'未知'))}</script></body></html>)html";
 
 static void __attribute__((noinline)) handle_wifi_api(int fd, const char* req) {
-    static char body[1280];
-    static char r[1600];
+    static char body[2048];
+    static char r[2400];
     if (strncmp(req, "GET /api/wifi/scan", 18) == 0) {
         snprintf(body, sizeof(body), "{\"ok\":true,\"scanning\":true,\"aps\":[]}");
         if (s_wifi_scan_state == 2) {
@@ -3479,15 +3501,24 @@ static void wifi_list_build(int W, int H) {
     moto_style_obj(g_wifi_list_back, MC_PANEL, MC_GRAF, 1, 16);
     moto_make_cjk(g_wifi_list_back, 0, 0, 74, 32, "返回", MC_WHITE, MC_PANEL, true, true, nullptr, nullptr);
     int row_h = 30;
+    int row_step = row_h + 2;
+    s_wifi_vis_rows = (H - 50 - 30) / row_step;
+    if (s_wifi_vis_rows > 8) s_wifi_vis_rows = 8;
+    if (s_wifi_vis_rows < 1) s_wifi_vis_rows = 1;
+    s_wifi_scroll_px = 0;
     for (int i = 0; i < 8; i++) {
-        int y = 50 + i * (row_h + 2);
-        if (y + row_h > H - 30) break;
+        if (i >= s_wifi_vis_rows) {
+            g_wifi_rows[i] = nullptr;
+            g_wifi_row_buf[i] = nullptr;
+            continue;
+        }
+        int y = 50 + i * row_step;
         lv_obj_t* row_bg = make_rect_simple(g_wifi_list_layer, 12, y, W - 24, row_h, MC_CARD, 10);
         moto_style_obj(row_bg, MC_CARD, MC_GRAF, 1, 10);
         g_wifi_rows[i] = moto_make_cjk(g_wifi_list_layer, 22, y + 2, W - 44, row_h - 4, "",
                                        MC_WHITE, MC_CARD, false, false, &g_wifi_row_buf[i], &g_wifi_row_stride[i]);
     }
-    g_wifi_hint_c = moto_make_cjk(g_wifi_list_layer, 8, H - 28, W - 16, 22, "", MC_QUIET, MC_BG,
+    g_wifi_hint_c = moto_make_cjk(g_wifi_list_layer, 8, H - 28, W - 16, 24, "", MC_ICE, MC_BG,
                                   true, false, &g_wifi_hint_buf, &g_wifi_hint_stride);
     lv_obj_add_flag(g_wifi_list_layer, LV_OBJ_FLAG_HIDDEN);
 }
@@ -3495,29 +3526,40 @@ static void wifi_list_build(int W, int H) {
 static void wifi_list_refresh(int W, int H) {
     if (!g_wifi_list_layer) return;
     if (s_wifi_scan_state == 2) wifi_refresh_scan_results();
+    const int row_step = 32;
+    int max_scroll = (s_wifi_scan_cnt - s_wifi_vis_rows) * row_step;
+    if (max_scroll < 0) max_scroll = 0;
+    if (s_wifi_scroll_px < 0) s_wifi_scroll_px = 0;
+    if (s_wifi_scroll_px > max_scroll) s_wifi_scroll_px = max_scroll;
+    int row0 = s_wifi_scroll_px / row_step;
+
     const char* title = (s_wifi_scan_state == 1) ? "WiFi 网络 · 扫描中" : "WiFi 网络";
     moto_canvas_text(g_wifi_title_c, g_wifi_title_buf, g_wifi_title_stride, W - 124, 30,
                      MC_BG, title, MC_WHITE, false, true);
-    for (int i = 0; i < 8; i++) {
-        if (!g_wifi_rows[i] || !g_wifi_row_buf[i]) continue;
+    for (int slot = 0; slot < s_wifi_vis_rows; slot++) {
+        if (!g_wifi_rows[slot] || !g_wifi_row_buf[slot]) continue;
+        int idx = row0 + slot;
         char line[96] = "";
         if (s_wifi_scan_state == 1) {
-            if (i == 0) snprintf(line, sizeof(line), "正在扫描附近网络...");
-        } else if (i < s_wifi_scan_cnt) {
-            const wifi_ap_record_t& ap = s_wifi_scan_aps[i];
+            if (slot == 0) snprintf(line, sizeof(line), "正在扫描附近网络...");
+        } else if (idx < s_wifi_scan_cnt) {
+            const wifi_ap_record_t& ap = s_wifi_scan_aps[idx];
             char saved_pw[64] = "";
             bool saved = wifi_has_saved_pwd((const char*)ap.ssid, saved_pw, sizeof(saved_pw));
             const char* tag = saved ? "[已存]" : (ap.authmode == WIFI_AUTH_OPEN ? "[开放]" : "[加密]");
             snprintf(line, sizeof(line), "%s  %s  %ddBm", (const char*)ap.ssid, tag, (int)ap.rssi);
         }
-        moto_canvas_text(g_wifi_rows[i], g_wifi_row_buf[i], g_wifi_row_stride[i], W - 44, 26,
+        moto_canvas_text(g_wifi_rows[slot], g_wifi_row_buf[slot], g_wifi_row_stride[slot], W - 44, 26,
                          MC_CARD, line, MC_WHITE, false, false);
     }
     char hint[120] = "";
     if (s_wifi_hint[0]) snprintf(hint, sizeof(hint), "%s", s_wifi_hint);
-    else snprintf(hint, sizeof(hint), "点已存/开放网络直连 · 加密网络用网页配网");
-    moto_canvas_text(g_wifi_hint_c, g_wifi_hint_buf, g_wifi_hint_stride, W - 16, 22,
-                     MC_BG, hint, MC_QUIET, true, false);
+    else if (s_wifi_scan_cnt > s_wifi_vis_rows)
+        snprintf(hint, sizeof(hint), "%d-%d / %d · 上下滑 · 点已存/开放直连",
+                 row0 + 1, row0 + s_wifi_vis_rows, s_wifi_scan_cnt);
+    else snprintf(hint, sizeof(hint), "点已存/开放直连 · 加密网络用网页配网");
+    moto_canvas_text(g_wifi_hint_c, g_wifi_hint_buf, g_wifi_hint_stride, W - 16, 24,
+                     MC_BG, hint, MC_ICE, true, false);
 }
 
 static void wifi_row_tap(int i, int W, int H) {
@@ -3540,13 +3582,14 @@ static void wifi_row_tap(int i, int W, int H) {
             esp_netif_ip_info_t ii;
             if (esp_netif_get_ip_info(netif, &ii) == ESP_OK) esp_ip4addr_ntoa(&ii.ip, ip, (int)sizeof(ip));
         }
-        snprintf(s_wifi_hint, sizeof(s_wifi_hint), "加密网络请在网页 http://%s:8080/wifi 输密码", ip);
+        snprintf(s_wifi_hint, sizeof(s_wifi_hint), "加密网络: 手机开 http://%s:8080/wifi", ip);
         wifi_list_refresh(W, H);
     }
 }
 
 static void wifi_begin_scan(int W, int H) {
     wifi_list_build(W, H);
+    s_wifi_scroll_px = 0;
     s_wifi_hint[0] = '\0';
     g_wifi_list_open = true;
     lv_obj_remove_flag(g_wifi_list_layer, LV_OBJ_FLAG_HIDDEN);
