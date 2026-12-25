@@ -37,6 +37,42 @@ void custom_lcd_set_nav_portrait(bool on) {
 
 static CustomLcdDisplay* s_custom_lcd_self = nullptr;
 
+// 供 nav_panel 远程诊断与激活码顶栏读取：记录最近一次非时钟状态、系统提示与 4~6 位激活码
+static char s_real_status[96] = "";
+static char s_sys_msg[128] = "";
+static char s_act_code[16] = "";
+static volatile uint32_t s_flush_timeouts = 0;
+
+extern "C" const char* nav_xiaozhi_real_status(void) { return s_real_status; }
+extern "C" const char* nav_xiaozhi_sys_msg(void) { return s_sys_msg; }
+extern "C" const char* nav_xiaozhi_act_code(void) { return s_act_code; }
+extern "C" uint32_t nav_lcd_flush_timeouts(void) { return s_flush_timeouts; }
+
+static bool gb_is_digit_c(char c) { return c >= '0' && c <= '9'; }
+static bool gb_is_clock_str(const char* s) {
+    return s && strlen(s) == 5 && s[2] == ':' && gb_is_digit_c(s[0]) && gb_is_digit_c(s[1]) &&
+           gb_is_digit_c(s[3]) && gb_is_digit_c(s[4]);
+}
+
+static void gb_extract_act_code(const char* msg) {
+    if (!msg) return;
+    int best_len = 0, best_pos = -1, cur_len = 0, cur_start = 0;
+    for (int i = 0; ; ++i) {
+        if (msg[i] >= '0' && msg[i] <= '9') {
+            if (cur_len == 0) cur_start = i;
+            cur_len++;
+        } else {
+            if (cur_len >= 4 && cur_len <= 6 && cur_len > best_len) { best_len = cur_len; best_pos = cur_start; }
+            cur_len = 0;
+            if (msg[i] == '\0') break;
+        }
+    }
+    if (best_pos >= 0) {
+        memcpy(s_act_code, msg + best_pos, (size_t)best_len);
+        s_act_code[best_len] = '\0';
+    }
+}
+
 void custom_lcd_apply_stopwatch_home(void) {
     if (s_custom_lcd_self) s_custom_lcd_self->ApplyStopwatchHomeStyle();
 }
@@ -499,6 +535,13 @@ void CustomLcdDisplay::SetupUI() {
 }
 
 void CustomLcdDisplay::SetChatMessage(const char* role, const char* content) {
+    if (role && strcmp(role, "system") == 0 && content && content[0] != '\0') {
+        strncpy(s_sys_msg, content, sizeof(s_sys_msg) - 1);
+        s_sys_msg[sizeof(s_sys_msg) - 1] = '\0';
+        gb_extract_act_code(content);
+        strncpy(s_real_status, content, sizeof(s_real_status) - 1);
+        s_real_status[sizeof(s_real_status) - 1] = '\0';
+    }
     LcdDisplay::SetChatMessage(role, content);
     if (role && strcmp(role, "system") != 0 && content && content[0] != '\0') {
         if (strcmp(role, "user") == 0) nav_notify_xiaozhi_chat_event();
@@ -523,6 +566,13 @@ bool CustomLcdDisplay::SetEmotion(const char* emotion) {
 }
 
 void CustomLcdDisplay::SetStatus(const char* status) {
+    if (status && !gb_is_clock_str(status)) {
+        strncpy(s_real_status, status, sizeof(s_real_status) - 1);
+        s_real_status[sizeof(s_real_status) - 1] = '\0';
+        if (strstr(status, "待命") || strstr(status, "Standby") || strstr(status, "standby")) {
+            s_act_code[0] = '\0';
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(s_gb.mtx);
         strncpy(s_gb.req_status, status ? status : "idle", sizeof(s_gb.req_status) - 1);
@@ -609,7 +659,10 @@ void CustomLcdDisplay::lvgl_port_flush_callback(lv_display_t *drv, const lv_area
                     xSemaphoreGive(trans_done_sem);
                     first = false;
                 }
-                xSemaphoreTake(trans_done_sem, portMAX_DELAY);
+                if (xSemaphoreTake(trans_done_sem, pdMS_TO_TICKS(80)) != pdTRUE) {
+                    s_flush_timeouts++;
+                    xSemaphoreGive(trans_done_sem); // 补回令牌，杜绝 DMA 丢中断导致 LVGL 永久死等
+                }
                 esp_lcd_panel_draw_bitmap(panel_handle, 0, py0, SW, py0 + nb, cur);
             }
             lv_disp_flush_ready(drv);
@@ -718,7 +771,10 @@ void CustomLcdDisplay::lvgl_port_flush_callback(lv_display_t *drv, const lv_area
                 xSemaphoreGive(trans_done_sem);
             }
 
-            xSemaphoreTake(trans_done_sem, portMAX_DELAY);
+            if (xSemaphoreTake(trans_done_sem, pdMS_TO_TICKS(80)) != pdTRUE) {
+                s_flush_timeouts++;
+                xSemaphoreGive(trans_done_sem); // 超时自愈，杜绝 portMAX_DELAY 死锁
+            }
             // printf("i: %d, x_draw_start: %d, x_draw_end: %d, y_draw_start: %d, y_draw_end: %d\r\n", i, x_draw_start, x_draw_end, y_draw_start, y_draw_end);
             esp_lcd_panel_draw_bitmap(panel_handle, x_draw_start, y_draw_start, x_draw_end + 1, y_draw_end + 1, to);
 
@@ -759,8 +815,8 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
 
     ESP_LOGI(TAG, "Initialize LVGL port");
     lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
-    port_cfg.task_priority = 1;
-    port_cfg.timer_period_ms = 50;
+    port_cfg.task_priority = 4;
+    port_cfg.timer_period_ms = 30;
     lvgl_port_init(&port_cfg);
     trans_done_sem = xSemaphoreCreateCounting(1, 0);
     trans_buf_1 = (uint16_t *)heap_caps_malloc(DISPLAY_TRANS_SIZE * sizeof(uint16_t), MALLOC_CAP_DMA);

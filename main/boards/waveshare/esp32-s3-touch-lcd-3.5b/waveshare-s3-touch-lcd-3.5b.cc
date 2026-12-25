@@ -485,7 +485,7 @@ static int touch_read_cached(int16_t* xs, int16_t* ys, int max_pts)
     static int64_t c_us = 0;
     if (max_pts <= 0) return 0;
     if (max_pts > 5) max_pts = 5;
-    if (s_tp_raw_mutex && xSemaphoreTake(s_tp_raw_mutex, pdMS_TO_TICKS(90)) == pdTRUE) {
+    if (s_tp_raw_mutex && xSemaphoreTake(s_tp_raw_mutex, pdMS_TO_TICKS(15)) == pdTRUE) {
         int64_t now_us = esp_timer_get_time();
         if (now_us - c_us < 25000) {
             xSemaphoreGive(s_tp_raw_mutex);
