@@ -41,6 +41,7 @@ void custom_lcd_apply_stopwatch_home(void);
 #include "esp_netif.h"
 #include <ssid_manager.h>
 #include "board.h"
+#include "application.h"
 #include "audio_codec.h"
 #include "backlight.h"
 #include "mcp_server.h"
@@ -81,7 +82,7 @@ LV_FONT_DECLARE(nav_smooth_76);
 
 #define TAG "nav_panel"
 
-static bool g_ui_light = false;   // esp32_Navigation 曜石黑微光默认（设置页可切浅色，NVS 记忆）
+static bool g_ui_light = false;   // esp32_Navigation 曜石黑微光：全局唯一底色，锁定暗色
 #define MC_BG     (g_ui_light ? 0xF2F4F7u : 0x06090Fu)
 #define MC_CARD   (g_ui_light ? 0xFFFFFFu : 0x0F1520u)
 #define MC_PANEL  (g_ui_light ? 0xE6EAF2u : 0x17202Eu)
@@ -176,13 +177,12 @@ static void ensure_theme_loaded(void) {
     if (s_loaded) return;
     s_loaded = true;
     Settings st("nav_ui", false);
-    if (st.GetInt("pal_ver", 0) < 2) {
-        g_ui_light = false;
+    // 曜石黑微光为全局唯一 UI 底色：忽略旧 NVS 残留的 light=1（曾导致深色玻璃底上白字翻黑不可见）
+    g_ui_light = false;
+    if (st.GetInt("pal_ver", 0) < 3 || st.GetInt("light", 0) != 0) {
         Settings stw("nav_ui", true);
         stw.SetInt("light", 0);
-        stw.SetInt("pal_ver", 2);
-    } else {
-        g_ui_light = (st.GetInt("light", 0) != 0);
+        stw.SetInt("pal_ver", 3);
     }
     g_map_preset_idx = st.GetInt("map_th", 0);
     if (g_map_preset_idx < 0 || g_map_preset_idx >= MAP_PRESET_N) g_map_preset_idx = 0;
@@ -376,6 +376,7 @@ static uint16_t  g_music_cover565[64 * 64];
 // ---- MOTO 开源矢量 UI（kBlack/kWhite/kIce/kGraphite）专用控件句柄与前置声明 ----
 static lv_obj_t* g_set_close_btn = nullptr;
 static lv_obj_t* g_set_theme_btn = nullptr;
+static lv_obj_t* g_set_theme_lbl = nullptr;
 static bool      s_theme_dirty   = false;
 static lv_obj_t* g_set_vol_minus = nullptr;
 static lv_obj_t* g_set_vol_plus  = nullptr;
@@ -2548,6 +2549,8 @@ static void cycle_map_theme(void) {
         lv_obj_set_style_border_opa(g_map_theme_btn, LV_OPA_80, 0);
     }
     if (g_map_card) lv_obj_set_style_bg_color(g_map_card, lv_color_hex(P.block), 0);
+    if (g_set_theme_btn) lv_obj_set_style_border_color(g_set_theme_btn, lv_color_hex(P.route), 0);
+    if (g_set_theme_lbl) lv_label_set_text(g_set_theme_lbl, P.name);
     if (g_map_obj) lv_obj_invalidate(g_map_obj);
     g_map_dirty = true;
     ESP_LOGI(TAG, "map theme switch -> %s (idx=%d)", P.name, g_map_preset_idx);
@@ -2972,12 +2975,7 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                     settings_set_bri_pct(s_last_bri_target);
                     ESP_LOGI(TAG, "slider bri start pct=%d", s_last_bri_target);
                 } else if (obj_hit(g_set_theme_btn, ix, iy, 8)) {
-                    g_ui_light = !g_ui_light;
-                    Settings st("nav_ui", true);
-                    st.SetInt("light", g_ui_light ? 1 : 0);
-                    init_colors();
-                    s_theme_dirty = true;   // 交由 settings_poll（LVGL 定时器上下文）安全重建各层
-                    ESP_LOGI(TAG, "ui theme toggle -> light=%d", (int)g_ui_light);
+                    cycle_map_theme();
                 } else if (obj_hit(g_set_imu_btn, ix, iy, 8)) {
                     g_set_open = false;
                     if (g_set_layer) lv_obj_add_flag(g_set_layer, LV_OBJ_FLAG_HIDDEN);
@@ -3698,7 +3696,7 @@ static int url_decode(const char* src, char* dst, int cap) {
     return n;
 }
 
-static const char WIFI_CFG_HTML[] = R"html(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>副屏 WiFi 配网</title><style>body{background:#000;color:#f3f4ef;font:15px system-ui;margin:16px}.c{background:#12151c;border:1px solid #262c38;border-radius:12px;padding:14px;margin-bottom:12px}h1{font-size:18px;color:#ff5500;margin:0 0 10px}button{background:#ff5500;color:#000;border:0;border-radius:8px;padding:9px 16px;font-weight:700}input{background:#05070a;color:#fff;border:1px solid #262c38;border-radius:8px;padding:9px;width:calc(100% - 20px);margin:6px 0}.row{padding:9px 10px;border-bottom:1px solid #262c38;cursor:pointer}.row:hover{background:#1c2230}.m{color:#8b95a5;font-size:12px}</style></head><body><div class="c"><h1>副屏 WiFi 配网</h1><button onclick="scan()">扫描附近网络</button><div id="st" class="m">点扫描后等待结果</div><div id="list"></div></div><div class="c"><div>连接指定网络</div><input id="ssid" placeholder="WiFi 名称 (SSID)"><input id="pass" type="password" placeholder="密码（开放网络留空）"><button onclick="connect()">连接</button><div id="msg" class="m"></div></div><script>let aps=[];{let q=new URLSearchParams(location.search).get('ssid');if(q)document.getElementById('ssid').value=q;}async function scan(){document.getElementById('st').textContent='扫描中...';let r=await fetch('/api/wifi/scan').then(x=>x.json());if(r.scanning){setTimeout(scan,1800);return}aps=r.aps||[];document.getElementById('st').textContent='找到 '+aps.length+' 个网络';document.getElementById('list').innerHTML=aps.map((a,i)=>'<div class="row" onclick="pick('+i+')"><b>'+a.ssid+'</b> <span class="m">'+a.rssi+'dBm '+(a.saved?'[已保存]':(a.auth===0?'[开放]':'[加密]'))+'</span></div>').join('')}function pick(i){document.getElementById('ssid').value=aps[i].ssid;document.getElementById('pass').value='';document.getElementById('msg').textContent=aps[i].auth===0?'开放网络，点连接':(aps[i].saved?'已保存密码，点连接':'请输入密码后点连接')}async function connect(){let s=encodeURIComponent(document.getElementById('ssid').value),p=encodeURIComponent(document.getElementById('pass').value);let r=await fetch('/api/wifi/connect?ssid='+s+'&pass='+p).then(x=>x.json());document.getElementById('msg').textContent=r.ok?'已下发连接，请稍候':('连接失败: '+(r.err||'未知'))}</script></body></html>)html";
+static const char WIFI_CFG_HTML[] = R"html(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>副屏 WiFi 配网</title><style>body{background:#000;color:#f3f4ef;font:15px system-ui;margin:16px}.c{background:#12151c;border:1px solid #262c38;border-radius:12px;padding:14px;margin-bottom:12px}h1{font-size:18px;color:#38BDF8;margin:0 0 10px}button{background:#38BDF8;color:#000;border:0;border-radius:8px;padding:9px 16px;font-weight:700}input{background:#05070a;color:#fff;border:1px solid #262c38;border-radius:8px;padding:9px;width:calc(100% - 20px);margin:6px 0}.row{padding:9px 10px;border-bottom:1px solid #262c38;cursor:pointer}.row:hover{background:#1c2230}.m{color:#8b95a5;font-size:12px}</style></head><body><div class="c"><h1>副屏 WiFi 配网</h1><button onclick="scan()">扫描附近网络</button><div id="st" class="m">点扫描后等待结果</div><div id="list"></div></div><div class="c"><div>连接指定网络</div><input id="ssid" placeholder="WiFi 名称 (SSID)"><input id="pass" type="password" placeholder="密码（开放网络留空）"><button onclick="connect()">连接</button><div id="msg" class="m"></div></div><script>let aps=[];{let q=new URLSearchParams(location.search).get('ssid');if(q)document.getElementById('ssid').value=q;}async function scan(){document.getElementById('st').textContent='扫描中...';let r=await fetch('/api/wifi/scan').then(x=>x.json());if(r.scanning){setTimeout(scan,1800);return}aps=r.aps||[];document.getElementById('st').textContent='找到 '+aps.length+' 个网络';document.getElementById('list').innerHTML=aps.map((a,i)=>'<div class="row" onclick="pick('+i+')"><b>'+a.ssid+'</b> <span class="m">'+a.rssi+'dBm '+(a.saved?'[已保存]':(a.auth===0?'[开放]':'[加密]'))+'</span></div>').join('')}function pick(i){document.getElementById('ssid').value=aps[i].ssid;document.getElementById('pass').value='';document.getElementById('msg').textContent=aps[i].auth===0?'开放网络，点连接':(aps[i].saved?'已保存密码，点连接':'请输入密码后点连接')}async function connect(){let s=encodeURIComponent(document.getElementById('ssid').value),p=encodeURIComponent(document.getElementById('pass').value);let r=await fetch('/api/wifi/connect?ssid='+s+'&pass='+p).then(x=>x.json());document.getElementById('msg').textContent=r.ok?'已下发连接，请稍候':('连接失败: '+(r.err||'未知'))}</script></body></html>)html";
 
 static void __attribute__((noinline)) handle_wifi_api(int fd, const char* req) {
     static char body[2048];
@@ -3836,11 +3834,13 @@ static void process_request(int fd, const char* req, int req_len) {
             "{\"ok\":true,\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
-            "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d%s}",
+            "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
+            "\"dev_state\":%d,\"map_th\":%d,\"ui_light\":%d%s}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
             (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
-            (unsigned long)t_ok, (unsigned long)t_err, (unsigned long)t_fr, t_lx, t_ly, (int)g_slider_drag_act, (int)g_music_open, (int)g_music_manual, (int)g_north_up, (unsigned long)g_music_rx_cnt, (int)strlen(g_music_title), (int)g_home_lch_mode, g_nav_ble_init_rc, g_nav_ble_adv_rc, g_nav_ble_sync_cnt, g_nav_ble_int_free, g_nav_ble_int_blk, tf_f);
+            (unsigned long)t_ok, (unsigned long)t_err, (unsigned long)t_fr, t_lx, t_ly, (int)g_slider_drag_act, (int)g_music_open, (int)g_music_manual, (int)g_north_up, (unsigned long)g_music_rx_cnt, (int)strlen(g_music_title), (int)g_home_lch_mode, g_nav_ble_init_rc, g_nav_ble_adv_rc, g_nav_ble_sync_cnt, g_nav_ble_int_free, g_nav_ble_int_blk,
+            (int)Application::GetInstance().GetDeviceState(), g_map_preset_idx, (int)g_ui_light, tf_f);
         if (n < 0 || n > (int)sizeof(r)) n = (int)sizeof(r);
         send_all_blocking(fd, r, n);
         return;
@@ -4669,11 +4669,12 @@ static void build_settings_layer(int W, int H) {
     moto_style_obj(g_set_close_btn, MC_PANEL, MC_GRAF, 1, 16);
     moto_make_cjk(g_set_close_btn, 0, 0, 74, 32, "关闭", MC_WHITE, MC_PANEL, true, true, nullptr, nullptr);
 
-    // 顶栏背景主题切换钮：显示当前模式「浅色」/「深色」，点击立即全局换肤并写入 NVS
+    // 顶栏地图主题切换钮：显示当前地图预设名，点击循环 8 套主题并写入 NVS（底色锁定曜石黑）
     g_set_theme_btn = make_rect(g_set_layer, W - 178, 11, 84, 32, MC_PANEL, 16);
-    moto_style_obj(g_set_theme_btn, MC_PANEL, MC_ICE, 1, 16);
-    moto_make_cjk(g_set_theme_btn, 0, 0, 84, 32,
-                  g_ui_light ? "浅色" : "深色",
+    moto_style_obj(g_set_theme_btn, MC_PANEL,
+                   kMapPresets[g_map_preset_idx].route, 1, 16);
+    g_set_theme_lbl = moto_make_cjk(g_set_theme_btn, 0, 0, 84, 32,
+                  kMapPresets[g_map_preset_idx].name,
                   MC_WHITE, MC_PANEL, true, true, nullptr, nullptr);
     g_set_imu_btn = nullptr;
     if (W >= H) {
@@ -4753,6 +4754,7 @@ static void rebuild_all_layers_for_theme(int W, int H) {
     g_set_built = false;
     g_set_close_btn = nullptr;
     g_set_theme_btn = nullptr;
+    g_set_theme_lbl = nullptr;
     g_set_scan_btn = nullptr;
     if (g_lch_layer) { lv_obj_delete(g_lch_layer); g_lch_layer = nullptr; }
     if (g_music_layer) { lv_obj_delete(g_music_layer); g_music_layer = nullptr; }
