@@ -2694,74 +2694,48 @@ static void serve_web_page_impl(int fd) {
 // ---------------------------------------------------------------------------
 static volatile int s_wifi_scan_state = 0; // 0=idle 1=scanning 2=done
 static volatile int s_wifi_ev_num = 0;
-static volatile int s_wifi_ev_status = 0;
 static wifi_ap_record_t s_wifi_scan_aps[8];
-static wifi_ap_record_t s_scan_tmp[8];
 static int s_wifi_scan_cnt = 0;
 static char s_wifi_last_err[64] = "";
 
+// 由 esp-wifi-connect/wifi_station.cc 的 HandleScanResult() 在消费扫描结果时调用。
+// WifiStation 的 WIFI_EVENT_SCAN_DONE 处理器注册早于本模块，会先取走驱动中的 AP 记录并释放，
+// 因此直接在这里接管结果，避免本模块二次读取拿到空列表。
+extern "C" void nav_wifi_scan_cache_records(const void* records, int count);
+
 static void on_wifi_scan_done(void* arg, esp_event_base_t base, int32_t id, void* data) {
     (void)arg; (void)base; (void)id;
-    // 事件回调内不消费扫描结果（IDF v6.x 下此处 get_ap_num 返回 0），
-    // 仅记录事件携带的真实 AP 数，后续由 wifi_refresh_scan_results 读取。
     if (data) {
         const wifi_event_sta_scan_done_t* ev = (const wifi_event_sta_scan_done_t*)data;
         s_wifi_ev_num = (int)ev->number;
-        s_wifi_ev_status = (int)ev->status;
     }
     s_wifi_scan_state = 2;
 }
 
-static int wifi_cache_scan_records(int n) {
-    s_wifi_scan_cnt = 0;
-    if (n <= 0) return 0;
-    if (n > 8) n = 8;
-    uint16_t tn = (uint16_t)n;
-    esp_err_t e = esp_wifi_scan_get_ap_records(&tn, s_scan_tmp);
-    if (e != ESP_OK || tn == 0) {
-        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "ap_rec err=%d tn=%d", (int)e, (int)tn);
-        return 0;
-    }
-    for (int i = 0; i < (int)tn; i++) {
+extern "C" void nav_wifi_scan_cache_records(const void* records, int count) {
+    if (!records || count <= 0) return;
+    int n = count > 8 ? 8 : count;
+    wifi_ap_record_t tmp[8];
+    memcpy(tmp, records, n * sizeof(wifi_ap_record_t));
+    for (int i = 0; i < n; i++) {
         int j = i;
-        while (j > 0 && s_scan_tmp[j - 1].rssi < s_scan_tmp[j].rssi) {
-            wifi_ap_record_t t = s_scan_tmp[j - 1];
-            s_scan_tmp[j - 1] = s_scan_tmp[j];
-            s_scan_tmp[j] = t;
+        while (j > 0 && tmp[j - 1].rssi < tmp[j].rssi) {
+            wifi_ap_record_t t = tmp[j - 1];
+            tmp[j - 1] = tmp[j];
+            tmp[j] = t;
             j--;
         }
     }
-    memcpy(s_wifi_scan_aps, s_scan_tmp, tn * sizeof(wifi_ap_record_t));
-    s_wifi_scan_cnt = (int)tn;
+    memcpy(s_wifi_scan_aps, tmp, n * sizeof(wifi_ap_record_t));
+    s_wifi_scan_cnt = n;
+    s_wifi_scan_state = 2;
     s_wifi_last_err[0] = '\0';
-    return s_wifi_scan_cnt;
-}
-
-static int wifi_sync_scan(void) {
-    wifi_scan_config_t sc = {};
-    sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
-    sc.show_hidden = true;
-    esp_err_t e = esp_wifi_scan_start(&sc, true);
-    if (e != ESP_OK) {
-        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "sync_scan err=%d", (int)e);
-        s_wifi_scan_state = 0;
-        return 0;
-    }
-    uint16_t n = 0;
-    esp_err_t e2 = esp_wifi_scan_get_ap_num(&n);
-    if (e2 != ESP_OK) {
-        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "ap_num err=%d", (int)e2);
-        s_wifi_scan_state = 0;
-        return 0;
-    }
-    int cnt = wifi_cache_scan_records((int)n);
-    s_wifi_scan_state = 0;
-    return cnt;
 }
 
 static bool wifi_start_scan(void) {
     if (s_wifi_scan_state == 1) return true;
     s_wifi_last_err[0] = '\0';
+    s_wifi_scan_cnt = 0;
     wifi_scan_config_t sc = {};
     sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
     sc.show_hidden = true;
@@ -2771,17 +2745,13 @@ static bool wifi_start_scan(void) {
         return false;
     }
     s_wifi_scan_state = 1;
-    s_wifi_scan_cnt = 0;
     return true;
 }
 
 static int wifi_refresh_scan_results(void) {
     if (s_wifi_scan_state != 2) return s_wifi_scan_cnt;
     s_wifi_scan_state = 0;
-    // 先按事件报告的 AP 数尝试读取异步扫描结果；若缓冲不可用则回退同步扫描。
-    int n = wifi_cache_scan_records(s_wifi_ev_num);
-    if (n == 0) n = wifi_sync_scan();
-    return n;
+    return s_wifi_scan_cnt;
 }
 
 static bool wifi_has_saved_pwd(const char* ssid, char* out, size_t cap) {

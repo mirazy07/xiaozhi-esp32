@@ -96,6 +96,32 @@ def _patch_wifi_manager_diag() -> None:
     print("[WIFI_STAB] patched " + str(p))
 
 
+def _patch_wifi_station_scan_share() -> None:
+    # WifiStation::HandleScanResult() consumes and frees the driver's AP records
+    # on WIFI_EVENT_SCAN_DONE before nav_panel's own handler runs. Share the
+    # records with nav_panel while they are still available.
+    import glob
+    cands = glob.glob("managed_components/*esp-wifi-connect*/wifi_station.cc")
+    if not cands:
+        print("[NAV_SCAN] wifi_station.cc not found")
+        return
+    p = Path(cands[0])
+    s = p.read_text(encoding="utf-8")
+    if "NAV_SCAN_SHARE_PATCH" in s:
+        return
+    anchor_decl = '#define TAG "WifiStation"'
+    anchor_call = "esp_wifi_scan_get_ap_records(&ap_num, ap_records);"
+    if anchor_decl not in s or anchor_call not in s:
+        print("[NAV_SCAN] WARN anchors missing")
+        return
+    s = s.replace(anchor_decl,
+                  anchor_decl + '\nextern "C" void nav_wifi_scan_cache_records(const void*, int); /* NAV_SCAN_SHARE_PATCH */', 1)
+    s = s.replace(anchor_call,
+                  anchor_call + "\n    nav_wifi_scan_cache_records(ap_records, (int)ap_num);", 1)
+    p.write_text(s, encoding="utf-8")
+    print("[NAV_SCAN] patched " + str(p))
+
+
 def _run_idf(*args: str, preview: bool = False) -> None:
     command = _get_idf_command()
     if preview:
@@ -1745,6 +1771,7 @@ def build_board(
         # build.name is the compatibility-sensitive OTA-reported board identity.
         _emit_build_stage("compiling")
         _patch_wifi_manager_diag()
+        _patch_wifi_station_scan_share()
         _run_idf("build", preview=preview)
 
         # merge-bin
