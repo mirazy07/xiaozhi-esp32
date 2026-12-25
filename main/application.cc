@@ -293,7 +293,7 @@ void Application::Run() {
                         ;
                     break;
                 }
-                g_xa_tx_pkts++;
+                g_xa_tx_pkts = g_xa_tx_pkts + 1;;
             }
         }
 
@@ -638,7 +638,7 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
-        g_xa_rx_pkts++;
+        g_xa_rx_pkts = g_xa_rx_pkts + 1;;
         if (GetDeviceState() == kDeviceStateSpeaking) {
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }

@@ -5081,7 +5081,7 @@ static void process_request(int fd, const char* req, int req_len) {
             "{\"ok\":true,\"dns_ret\":%d,\"ip\":\"%s\",\"c443\":%d,\"s443\":\"%s\",\"c8883\":%d,\"s8883\":\"%s\",\"c53\":%d,\"s53\":\"%s\","
             "\"ikb\":%u,\"iblk\":%u,\"thwm\":%u,\"ds\":%d,"
             "\"mstage\":%d,\"mstart\":%d,\"mtls\":%d,\"mbits\":%u,\"mstr\":\"%s\","
-            "\"smbed\":%d,\"sesp\":%d,\"sstr\":\"%s\",\"rr\":%u,\"bc\":%u,\"minikb\":%u,\"rtag\":%u,\"rms\":%u,\"rpc\":%u}",
+            "\"smbed\":%d,\"sesp\":%d,\"sstr\":\"%s\",\"rr\":%u,\"bc\":%u,\"minikb\":%u,\"rtag\":%u,\"rms\":%u,\"rpc\":%u,\"ach\":%d,\"atx\":%u,\"arx\":%u}",
             CORS_HDR, d_err, ipbuf, c443, s443, c8883, s8883, c53, s53, (unsigned)ikb, (unsigned)iblk,
             (unsigned)g_tcp_hwm, (int)Application::GetInstance().GetDeviceState(),
             g_mqtt_diag_stage, g_mqtt_start_rc, g_mqtt_tls_err, (unsigned)g_mqtt_err_bits, mstr,
@@ -5161,7 +5161,7 @@ static void process_request(int fd, const char* req, int req_len) {
         if (q && strstr(q, "cmd=toggle")) Application::GetInstance().ToggleChatState();
         else if (q && strstr(q, "cmd=stop")) Application::GetInstance().StopListening();
         else if (q && strstr(q, "cmd=start")) Application::GetInstance().StartListening();
-        char r[256];
+        static char r[512];
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
             "{\"ok\":true,\"ds\":%d,\"ach\":%d,\"atx\":%u,\"arx\":%u}",
