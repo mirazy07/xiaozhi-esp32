@@ -2694,19 +2694,59 @@ static void serve_web_page_impl(int fd) {
 // ---------------------------------------------------------------------------
 static volatile int s_wifi_scan_state = 0; // 0=idle 1=scanning 2=done
 static wifi_ap_record_t s_wifi_scan_aps[8];
+static wifi_ap_record_t s_scan_tmp[8];
 static int s_wifi_scan_cnt = 0;
 static char s_wifi_last_err[64] = "";
 
 static void on_wifi_scan_done(void* arg, esp_event_base_t base, int32_t id, void* data) {
-    (void)arg; (void)base; (void)id; (void)data;
+    (void)arg; (void)base; (void)id;
+    // ESP-IDF 在 WIFI_EVENT_SCAN_DONE 事件分发期间持有扫描结果缓存；
+    // 必须在事件回调内读取，事件返回后读取可能拿到空列表。
+    s_wifi_scan_cnt = 0;
+    int ev_status = -1, ev_num = -1;
+    if (data) {
+        const wifi_event_sta_scan_done_t* ev = (const wifi_event_sta_scan_done_t*)data;
+        ev_status = (int)ev->status;
+        ev_num = (int)ev->number;
+    }
+    uint16_t n = 0;
+    esp_err_t e = esp_wifi_scan_get_ap_num(&n);
+    if (e != ESP_OK) {
+        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "ap_num err=%d st=%d ev=%d", (int)e, ev_status, ev_num);
+        s_wifi_scan_state = 2;
+        return;
+    }
+    if (n > 8) n = 8;
+    uint16_t tn = n;
+    if (tn > 0) {
+        esp_err_t e2 = esp_wifi_scan_get_ap_records(&tn, s_scan_tmp);
+        if (e2 == ESP_OK) {
+            for (int i = 0; i < (int)tn; i++) {
+                int j = i;
+                while (j > 0 && s_scan_tmp[j - 1].rssi < s_scan_tmp[j].rssi) {
+                    wifi_ap_record_t t = s_scan_tmp[j - 1];
+                    s_scan_tmp[j - 1] = s_scan_tmp[j];
+                    s_scan_tmp[j] = t;
+                    j--;
+                }
+            }
+            memcpy(s_wifi_scan_aps, s_scan_tmp, tn * sizeof(wifi_ap_record_t));
+            s_wifi_scan_cnt = (int)tn;
+        } else {
+            snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "ap_rec err=%d st=%d ev=%d", (int)e2, ev_status, ev_num);
+        }
+    } else if (ev_num > 0 || ev_status != 0) {
+        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "num=0 ev=%d st=%d", ev_num, ev_status);
+    }
     s_wifi_scan_state = 2;
 }
 
 static bool wifi_start_scan(void) {
     if (s_wifi_scan_state == 1) return true;
+    s_wifi_last_err[0] = '\0';
     wifi_scan_config_t sc = {};
     sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
-    sc.show_hidden = false;
+    sc.show_hidden = true;
     esp_err_t e = esp_wifi_scan_start(&sc, false);
     if (e != ESP_OK) {
         snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "scan_start err=%d", (int)e);
@@ -2719,26 +2759,6 @@ static bool wifi_start_scan(void) {
 
 static int wifi_refresh_scan_results(void) {
     if (s_wifi_scan_state != 2) return s_wifi_scan_cnt;
-    uint16_t n = 0;
-    esp_wifi_scan_get_ap_num(&n);
-    if (n > 8) n = 8;
-    wifi_ap_record_t tmp[8];
-    uint16_t tn = n;
-    if (tn > 0 && esp_wifi_scan_get_ap_records(&tn, tmp) == ESP_OK) {
-        for (int i = 0; i < (int)tn; i++) {
-            int j = i;
-            while (j > 0 && tmp[j - 1].rssi < tmp[j].rssi) {
-                wifi_ap_record_t t = tmp[j - 1];
-                tmp[j - 1] = tmp[j];
-                tmp[j] = t;
-                j--;
-            }
-        }
-        memcpy(s_wifi_scan_aps, tmp, tn * sizeof(wifi_ap_record_t));
-        s_wifi_scan_cnt = (int)tn;
-    } else {
-        s_wifi_scan_cnt = 0;
-    }
     s_wifi_scan_state = 0;
     return s_wifi_scan_cnt;
 }
@@ -2808,7 +2828,7 @@ static void __attribute__((noinline)) handle_wifi_api(int fd, const char* req) {
         snprintf(body, sizeof(body), "{\"ok\":true,\"scanning\":true,\"aps\":[]}");
         if (s_wifi_scan_state == 2) {
             int n = wifi_refresh_scan_results();
-            int len = snprintf(body, sizeof(body), "{\"ok\":true,\"scanning\":false,\"aps\":[");
+            int len = snprintf(body, sizeof(body), "{\"ok\":true,\"scanning\":false,\"err\":\"%s\",\"aps\":[", s_wifi_last_err);
             for (int i = 0; i < n && len < (int)sizeof(body) - 120; i++) {
                 const wifi_ap_record_t& a = s_wifi_scan_aps[i];
                 char saved_pw[64] = "";
