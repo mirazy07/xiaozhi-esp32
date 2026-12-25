@@ -41,6 +41,8 @@ static volatile uint32_t g_ui_hb = 0;
 #include <esp_lvgl_port.h>
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_attr.h"
+#include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
@@ -4948,6 +4950,12 @@ extern volatile int g_tcp_bind_err;
 extern volatile int g_tcp_bound_port;
 extern volatile int g_nav_init_stage;
 volatile uint32_t g_tcp_hwm = 0;
+RTC_NOINIT_ATTR uint32_t g_nav_rtc_magic;
+RTC_NOINIT_ATTR uint32_t g_nav_rtc_boot_cnt;
+RTC_NOINIT_ATTR uint32_t g_nav_rtc_reboot_tag;
+RTC_NOINIT_ATTR uint32_t g_nav_rtc_reboot_ms;
+RTC_NOINIT_ATTR uint32_t g_nav_rtc_reboot_pc;
+
 extern "C" {
 volatile int g_mqtt_diag_stage = 0;
 volatile int g_mqtt_start_rc = 0;
@@ -4957,6 +4965,23 @@ char g_mqtt_ev_str[80] = {0};
 volatile int g_ssl_mbed_err = 0;
 volatile int g_ssl_esp_err = 0;
 char g_ssl_err_str[80] = {0};
+}
+
+static uint32_t nav_get_boot_cnt(void) {
+    static bool s_done = false;
+    if (!s_done) {
+        s_done = true;
+        if (g_nav_rtc_magic != 0x4E563438u) {
+            g_nav_rtc_magic = 0x4E563438u;
+            g_nav_rtc_boot_cnt = 1;
+            g_nav_rtc_reboot_tag = 0;
+            g_nav_rtc_reboot_ms = 0;
+            g_nav_rtc_reboot_pc = 0;
+        } else {
+            g_nav_rtc_boot_cnt = g_nav_rtc_boot_cnt + 1;
+        }
+    }
+    return g_nav_rtc_boot_cnt;
 }
 
 static void process_request(int fd, const char* req, int req_len) {
@@ -5051,11 +5076,13 @@ static void process_request(int fd, const char* req, int req_len) {
             "{\"ok\":true,\"dns_ret\":%d,\"ip\":\"%s\",\"c443\":%d,\"s443\":\"%s\",\"c8883\":%d,\"s8883\":\"%s\",\"c53\":%d,\"s53\":\"%s\","
             "\"ikb\":%u,\"iblk\":%u,\"thwm\":%u,\"ds\":%d,"
             "\"mstage\":%d,\"mstart\":%d,\"mtls\":%d,\"mbits\":%u,\"mstr\":\"%s\","
-            "\"smbed\":%d,\"sesp\":%d,\"sstr\":\"%s\"}",
+            "\"smbed\":%d,\"sesp\":%d,\"sstr\":\"%s\",\"rr\":%u,\"bc\":%u,\"minikb\":%u,\"rtag\":%u,\"rms\":%u,\"rpc\":%u}",
             CORS_HDR, d_err, ipbuf, c443, s443, c8883, s8883, c53, s53, (unsigned)ikb, (unsigned)iblk,
             (unsigned)g_tcp_hwm, (int)Application::GetInstance().GetDeviceState(),
             g_mqtt_diag_stage, g_mqtt_start_rc, g_mqtt_tls_err, (unsigned)g_mqtt_err_bits, mstr,
-            g_ssl_mbed_err, g_ssl_esp_err, sstr);
+            g_ssl_mbed_err, g_ssl_esp_err, sstr,
+            (unsigned)esp_reset_reason(), (unsigned)nav_get_boot_cnt(), (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024),
+            (unsigned)g_nav_rtc_reboot_tag, (unsigned)g_nav_rtc_reboot_ms, (unsigned)g_nav_rtc_reboot_pc);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;
@@ -6782,6 +6809,7 @@ static void nav_ui_watchdog_task(void* arg) {
         }
         if (still_ms >= 18000) {
             ESP_LOGE(TAG, "UI heartbeat stalled %u ms -> auto esp_restart()", (unsigned)still_ms);
+            g_nav_rtc_reboot_tag = 1; g_nav_rtc_reboot_ms = (uint32_t)(esp_timer_get_time() / 1000); g_nav_rtc_reboot_pc = 0;
             vTaskDelay(pdMS_TO_TICKS(400));
             esp_restart();
         }

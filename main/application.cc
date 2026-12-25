@@ -1353,6 +1353,11 @@ ListeningMode Application::GetDefaultListeningMode() const {
     return aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime;
 }
 
+extern "C" {
+extern uint32_t g_nav_rtc_reboot_tag;
+extern uint32_t g_nav_rtc_reboot_ms;
+extern uint32_t g_nav_rtc_reboot_pc;
+}
 void Application::Reboot() {
     ESP_LOGI(TAG, "Rebooting...");
     if (GetDeviceState() == kDeviceStateNotifying) {
@@ -1365,6 +1370,9 @@ void Application::Reboot() {
     protocol_.reset();
     audio_service_.Stop();
 
+    g_nav_rtc_reboot_tag = 2;
+    g_nav_rtc_reboot_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    g_nav_rtc_reboot_pc = (uint32_t)(uintptr_t)__builtin_return_address(0);
     vTaskDelay(pdMS_TO_TICKS(1000));
     esp_restart();
 }
