@@ -3573,7 +3573,7 @@ static void build_settings_layer(int W, int H) {
                                      false, true, &g_set_wifi_buf, &g_set_wifi_stride);
         g_set_ip_c = moto_make_cjk(wc, 54, 36, 240, 22, "IP --", MC_QUIET, MC_CARD,
                                    false, false, &g_set_ip_buf, &g_set_ip_stride);
-        int card_w = lv_obj_get_width(wc);
+        int card_w = W - 24;
         for (int k = 0; k < 4; k++) {
             int bh = 9 + k * 5;
             g_set_sig[k] = make_rect(wc, card_w - 128 + k * 8, 48 - bh, 6, bh, MC_GRAF, 2);
