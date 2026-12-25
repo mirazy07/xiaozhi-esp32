@@ -28,6 +28,9 @@ extern "C" {
 extern volatile uint32_t g_xa_tx_pkts;
 extern volatile uint32_t g_xa_rx_pkts;
 extern volatile int g_xa_ach_open;
+void* nav_get_act_stack_mem(void);
+StaticTask_t* nav_get_act_tcb(void);
+void nav_free_act_stack_mem(void);
 }
 
 Application::Application() : notify_player_(audio_service_) {
@@ -250,6 +253,8 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_ACTIVATION_DONE) {
             HandleActivationDoneEvent();
+            vTaskDelay(pdMS_TO_TICKS(200));
+            nav_free_act_stack_mem();
         }
 
         if (bits & MAIN_EVENT_STATE_CHANGED) {
@@ -343,14 +348,32 @@ void Application::HandleNetworkConnectedEvent() {
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring || state == kDeviceStateActivating) {
         // Network is ready: start activation (retry if internal RAM was too fragmented for task stack)
         if (activation_task_handle_ == nullptr) {
-            BaseType_t trc = xTaskCreate(
-                [](void* arg) {
-                    Application* app = static_cast<Application*>(arg);
-                    app->ActivationTask();
-                    app->activation_task_handle_ = nullptr;
-                    vTaskDelete(NULL);
-                },
-                "activation", 4096 * 2, this, 2, &activation_task_handle_);
+            void* act_stk = nav_get_act_stack_mem();
+            BaseType_t trc = pdFAIL;
+            activation_task_handle_ = nullptr;
+            if (act_stk != nullptr) {
+                TaskHandle_t h = xTaskCreateStatic(
+                    [](void* arg) {
+                        Application* app = static_cast<Application*>(arg);
+                        app->ActivationTask();
+                        app->activation_task_handle_ = nullptr;
+                        vTaskDelete(NULL);
+                    },
+                    "activation", 8192, this, 2, static_cast<StackType_t*>(act_stk), nav_get_act_tcb());
+                if (h != nullptr) {
+                    activation_task_handle_ = h;
+                    trc = pdPASS;
+                }
+            } else {
+                trc = xTaskCreate(
+                    [](void* arg) {
+                        Application* app = static_cast<Application*>(arg);
+                        app->ActivationTask();
+                        app->activation_task_handle_ = nullptr;
+                        vTaskDelete(NULL);
+                    },
+                    "activation", 4096 * 2, this, 2, &activation_task_handle_);
+            }
             if (trc == pdPASS) {
                 SetDeviceState(kDeviceStateActivating);
             } else {

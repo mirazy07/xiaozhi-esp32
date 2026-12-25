@@ -43,8 +43,25 @@ extern "C" void nav_diag_get_ring(uint32_t* out_words) {
     }
 }
 
+static void* s_act_stack_mem = nullptr;
+static StaticTask_t s_act_tcb;
+
+extern "C" void* nav_get_act_stack_mem(void) { return s_act_stack_mem; }
+extern "C" StaticTask_t* nav_get_act_tcb(void) { return &s_act_tcb; }
+extern "C" void nav_free_act_stack_mem(void) {
+    void* p = s_act_stack_mem;
+    if (p != nullptr) {
+        s_act_stack_mem = nullptr;
+        heap_caps_free(p);
+        nav_diag_mark(9, (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    }
+}
+
 extern "C" void app_main(void)
 {
+    // Reserve activation stack before WiFi/BT/SD fragment internal RAM; freed back after activation done.
+    s_act_stack_mem = heap_caps_malloc(8192, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    nav_diag_mark(8, (uint32_t)s_act_stack_mem);
     nav_diag_mark(10, (uint32_t)esp_reset_reason());
 
 // Initialize NVS flash for WiFi configuration
