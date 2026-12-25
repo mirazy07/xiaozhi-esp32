@@ -83,6 +83,7 @@ public:
      */
     void Schedule(std::function<void()>&& callback);
     void NotifyProtocolPending() { xEventGroupSetBits(event_group_, MAIN_EVENT_PROTOCOL_PENDING); }
+    void NotifyExternalNetworkConnected() { xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_CONNECTED); }
 
     /**
      * Alert with status, message, emotion and optional sound

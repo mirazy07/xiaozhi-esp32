@@ -48,6 +48,7 @@ static volatile uint32_t g_ui_hb = 0;
 #include "esp_netif.h"
 #include "esp_sntp.h"
 #include <ssid_manager.h>
+#include "wifi_manager.h"
 #include "board.h"
 #include "display/display.h"
 #include "application.h"
@@ -4757,6 +4758,24 @@ extern "C" void nav_wifi_scan_cache_records(const void* records, int count) {
     s_wifi_last_err[0] = '\0';
 }
 
+static bool board_has_wifi_ip(void);
+static volatile bool s_wifi_scan_retry_busy = false;
+static void wifi_scan_retry_task(void* /*arg*/) {
+    wifi_scan_config_t sc = {};
+    sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    sc.show_hidden = true;
+    for (int i = 0; i < 25; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        if (s_wifi_scan_state == 1 || s_wifi_scan_state == 2) break;
+        esp_err_t e = esp_wifi_scan_start(&sc, false);
+        if (e == ESP_OK) { s_wifi_scan_state = 1; break; }
+        if (e == ESP_ERR_WIFI_STATE && !board_has_wifi_ip()) esp_wifi_disconnect();
+        snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "重试扫描中(%d)", i + 1);
+    }
+    s_wifi_scan_retry_busy = false;
+    vTaskDelete(nullptr);
+}
+
 static bool wifi_start_scan(void) {
     if (s_wifi_scan_state == 1) return true;
     s_wifi_last_err[0] = '\0';
@@ -4766,6 +4785,14 @@ static bool wifi_start_scan(void) {
     sc.show_hidden = true;
     esp_err_t e = esp_wifi_scan_start(&sc, false);
     if (e != ESP_OK) {
+        if (e == ESP_ERR_WIFI_STATE && !s_wifi_scan_retry_busy) {
+            s_wifi_scan_retry_busy = true;
+            s_wifi_last_err[0] = '\0';
+            if (xTaskCreate(wifi_scan_retry_task, "wf_scan_rt", 4096, nullptr, 5, nullptr) == pdPASS) {
+                return true; // 后台自动断开后重试，UI 显示扫描中
+            }
+            s_wifi_scan_retry_busy = false;
+        }
         snprintf(s_wifi_last_err, sizeof(s_wifi_last_err), "scan_start err=%d", (int)e);
         return false;
     }
@@ -6243,12 +6270,12 @@ static void build_launcher_layer(lv_obj_t* scr) {
     lv_label_set_long_mode(g_lch_clk, LV_LABEL_LONG_CLIP);
 
     make_rect_simple(sb, 250, 18, 2, 56, 0x263244u, 1);
-    g_lch_date_lbl = moto_make_cjk(sb, 266, 10, 172, 28, "----/--/--", MC_WHITE, 0x0B111Au,
+    g_lch_date_lbl = moto_make_cjk(sb, 266, 10, 164, 28, "----/--/--", MC_WHITE, 0x0B111Au,
                                    false, false, nullptr, nullptr);
     set_label_font(g_lch_date_lbl, &nav_smooth_22, 28);
     lv_label_set_long_mode(g_lch_date_lbl, LV_LABEL_LONG_CLIP);
 
-    g_lch_dot = make_rect_simple(sb, 426, 16, 10, 10, MC_GREEN, LV_RADIUS_CIRCLE);
+    g_lch_dot = make_rect_simple(sb, 434, 16, 10, 10, MC_GREEN, LV_RADIUS_CIRCLE);
     moto_style_obj(g_lch_dot, MC_GREEN, MC_GREEN, 0, LV_RADIUS_CIRCLE);
     g_lch_stat_c = moto_make_cjk(sb, 266, 42, 174, 44, "Nav35B", MC_SOFT, 0x0B111Au,
                                  false, false, &g_lch_stat_buf, &g_lch_stat_stride);
@@ -6612,6 +6639,136 @@ static void nav_tcp_init_check_task(void* /*arg*/) {
     vTaskDelete(nullptr);
 }
 
+static bool board_has_wifi_ip(void) {
+    esp_netif_t* sn = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!sn) return false;
+    esp_netif_ip_info_t info;
+    memset(&info, 0, sizeof(info));
+    if (esp_netif_get_ip_info(sn, &info) != ESP_OK) return false;
+    return info.ip.addr != 0;
+}
+
+static void start_nav_tcp_once(void) {
+    if (g_tcp_created > 0) return;
+    BaseType_t ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
+    if (ok == pdPASS) g_tcp_created = 1;
+    else {
+        ok = xTaskCreate(nav_tcp_task, "nav_tcp", 6144, nullptr, 5, nullptr);
+        if (ok == pdPASS) g_tcp_created = 3;
+        else g_tcp_created = -1;
+    }
+}
+
+static wifi_ap_record_t s_rescue_aps[32];
+static wifi_config_t s_rescue_cfg;
+
+static void nav_net_bootstrap_task(void* /*arg*/) {
+    bool tcp_started = false;
+    uint32_t down_ms = 0;
+    uint32_t last_ms = now_ms();
+    while (true) {
+        uint32_t now = now_ms();
+        uint32_t dt = now - last_ms;
+        last_ms = now;
+        if (dt > 60000) dt = 60000;
+
+        if (board_has_wifi_ip()) {
+            down_ms = 0;
+            if (!tcp_started) {
+                start_nav_tcp_once();
+                tcp_started = true;
+                g_nav_init_stage = 10; // HTTP started after WiFi IP acquired
+            }
+            DeviceState ds = Application::GetInstance().GetDeviceState();
+            if (ds == kDeviceStateStarting || ds == kDeviceStateWifiConfiguring) {
+                Application::GetInstance().NotifyExternalNetworkConnected();
+            }
+        } else {
+            down_ms += dt;
+            // 宽限 35 秒让小智原生 WifiStation 自己连；超时就接管做干净直连，避免它无限 connecting 循环饿死 BLE
+            if (down_ms > 35000) {
+                down_ms = 0;
+                g_nav_init_stage = 20; // rescue started
+                WifiManager::GetInstance().StopStation();
+                if (WifiManager::GetInstance().IsConfigMode()) WifiManager::GetInstance().StopConfigAp();
+                vTaskDelay(pdMS_TO_TICKS(400));
+
+                esp_netif_t* sn = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+                if (!sn) sn = esp_netif_create_default_wifi_sta();
+                esp_wifi_set_mode(WIFI_MODE_STA);
+                esp_wifi_start();
+                vTaskDelay(pdMS_TO_TICKS(300));
+                esp_wifi_disconnect();
+
+                // 阻塞扫描一次（此时没有任何正在进行的连接，绝不会返回 ESP_ERR_WIFI_STATE）
+                wifi_scan_config_t sc;
+                memset(&sc, 0, sizeof(sc));
+                sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+                sc.show_hidden = true;
+                esp_wifi_scan_start(&sc, true);
+                uint16_t apn = 0;
+                esp_wifi_scan_get_ap_num(&apn);
+                if (apn > 32) apn = 32;
+                if (apn > 0) esp_wifi_scan_get_ap_records(&apn, s_rescue_aps);
+
+                auto ssid_list = SsidManager::GetInstance().GetSsidList();
+                // 候选队列：优先选扫描到信号最强的已存热点；扫不到则按已存顺序尝试
+                std::string cand_ssid[8];
+                std::string cand_pass[8];
+                int cand_auth[8];
+                int nc = 0;
+                for (int k = 0; k < (int)ssid_list.size() && nc < 8; ++k) {
+                    const char* target = ssid_list[k].ssid.c_str();
+                    bool found = false;
+                    int best_rssi = -200;
+                    for (int a = 0; a < (int)apn; ++a) {
+                        if (strcmp((const char*)s_rescue_aps[a].ssid, target) == 0 && s_rescue_aps[a].rssi > best_rssi) {
+                            found = true; best_rssi = s_rescue_aps[a].rssi;
+                        }
+                    }
+                    if (found) { cand_ssid[nc] = ssid_list[k].ssid; cand_pass[nc] = ssid_list[k].password; cand_auth[nc] = 1; nc++; }
+                }
+                // 未在扫描结果里的已存热点也放到后面兜底
+                for (int k = 0; k < (int)ssid_list.size() && nc < 8; ++k) {
+                    bool dup = false;
+                    for (int q = 0; q < nc; ++q) if (cand_ssid[q] == ssid_list[k].ssid) dup = true;
+                    if (!dup) { cand_ssid[nc] = ssid_list[k].ssid; cand_pass[nc] = ssid_list[k].password; cand_auth[nc] = 1; nc++; }
+                }
+
+                for (int c = 0; c < nc && c < 4; ++c) {
+                    if (board_has_wifi_ip()) break;
+                    memset(&s_rescue_cfg, 0, sizeof(s_rescue_cfg));
+                    snprintf((char*)s_rescue_cfg.sta.ssid, sizeof(s_rescue_cfg.sta.ssid), "%s", cand_ssid[c].c_str());
+                    snprintf((char*)s_rescue_cfg.sta.password, sizeof(s_rescue_cfg.sta.password), "%s", cand_pass[c].c_str());
+                    s_rescue_cfg.sta.channel = 0; // 全信道搜索，绝不锁死单信道
+                    s_rescue_cfg.sta.bssid_set = false;
+                    s_rescue_cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+                    s_rescue_cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+                    s_rescue_cfg.sta.threshold.authmode = cand_pass[c].empty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+                    s_rescue_cfg.sta.failure_retry_cnt = 2;
+                    esp_wifi_disconnect();
+                    esp_wifi_set_config(WIFI_IF_STA, &s_rescue_cfg);
+                    if (esp_wifi_connect() != ESP_OK) continue;
+
+                    uint32_t t0 = now_ms();
+                    while (now_ms() - t0 < 15000) {
+                        vTaskDelay(pdMS_TO_TICKS(500));
+                        if (board_has_wifi_ip()) break;
+                    }
+                    if (board_has_wifi_ip()) {
+                        g_nav_init_stage = 21; // rescue got IP
+                        Application::GetInstance().NotifyExternalNetworkConnected();
+                        break;
+                    }
+                    esp_wifi_disconnect();
+                }
+                down_ms = 0;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
 void nav_panel_init(void) {
     xTaskCreate(nav_ui_watchdog_task, "nav_ui_wd", 3072, nullptr, 4, nullptr);
     setenv("TZ", "CST-8", 1);
@@ -6686,19 +6843,10 @@ void nav_panel_init(void) {
 
 
     nav_diag_mark(20, 1);
-    BaseType_t ok = xTaskCreate(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr);
-    if (ok == pdPASS) g_tcp_created = 1;
-    else {
-        ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
-        if (ok == pdPASS) g_tcp_created = 3;
-        else {
-            ok = xTaskCreate(nav_tcp_task, "nav_tcp", 6144, nullptr, 5, nullptr);
-            if (ok == pdPASS) g_tcp_created = 4;
-        }
-    }
-    if (g_tcp_created == 0) g_tcp_created = -1; // 标记全部创建失败
     g_nav_init_stage = 4;
+    // HTTP 服务延后到 WiFi 拿到 IP 后由 net_bootstrap 拉起，避免启动期占用内部 SRAM 栈挤占 WiFi/BLE
     g_nav_init_done = 1;
+    xTaskCreate(nav_net_bootstrap_task, "nav_net_boot", 6144, nullptr, 5, nullptr);
     nav_diag_mark(24, 0);
     nav_tf_init();
     nav_diag_mark(25, 0);
