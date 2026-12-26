@@ -3125,15 +3125,16 @@ static void on_vec_icon_draw(lv_event_t* e) {
         vdisc(layer, col, cx + 7 * s, cy + 6.5f * s, 3.2f * s);
         break;
     }
-    case 17: { // 选路线：起点分叉的两条候选路线 + 起终点圆点
-        lv_color_t dim = lv_color_hex(0x64748Bu);
-        vline_seg(layer, dim, 2, cx - 9 * s, cy + 9 * s, cx - 5 * s, cy - 3 * s);
-        vline_seg(layer, dim, 2, cx - 5 * s, cy - 3 * s, cx + 9 * s, cy - 10 * s);
-        vline_seg(layer, col, 3, cx - 9 * s, cy + 9 * s, cx + 1 * s, cy + 3 * s);
-        vline_seg(layer, col, 3, cx + 1 * s, cy + 3 * s, cx + 9 * s, cy + 10 * s);
-        vdisc(layer, lv_color_hex(0x00E676u), cx - 9 * s, cy + 9 * s, 6 * s);
-        vdisc(layer, col, cx + 9 * s, cy + 10 * s, 5.5f * s);
-        vdisc(layer, dim, cx + 9 * s, cy - 10 * s, 4.5f * s);
+    case 17: { // 天气：暖阳（右上露半轮+光芒）+ 圆润云朵
+        lv_color_t sun_c = lv_color_hex(0xFFD166u);
+        vdisc(layer, sun_c, cx + 5 * s, cy - 5 * s, 6.5f * s);
+        vline_seg(layer, sun_c, (int)(1.8f * s + 1), cx + 5 * s, cy - 14 * s, cx + 5 * s, cy - 11.5f * s);
+        vline_seg(layer, sun_c, (int)(1.8f * s + 1), cx + 12 * s, cy - 11 * s, cx + 10 * s, cy - 9 * s);
+        vline_seg(layer, sun_c, (int)(1.8f * s + 1), cx + 13 * s, cy - 3 * s, cx + 11 * s, cy - 3 * s);
+        vdisc(layer, col, cx - 5 * s, cy + 3 * s, 6.5f * s);
+        vdisc(layer, col, cx + 2 * s, cy, 8.0f * s);
+        vdisc(layer, col, cx + 8 * s, cy + 4 * s, 5.0f * s);
+        vline_seg(layer, col, (int)(9.0f * s), cx - 5 * s, cy + 7 * s, cx + 8 * s, cy + 7 * s);
         break;
     }
     default:
@@ -4116,17 +4117,17 @@ static void build_layer(lv_timer_t* /*timer*/) {
     make_rect(sp_card, 11, 95, 52, 4, 0x202B3Bu, 2);
     g_speed_bar_fill = make_rect(sp_card, 11, 95, 0, 4, MP.route, 2);
 
-    // 3) 第二排：海拔与温度合并薄胶囊 (8,126,224,32)，把 30px 高度还给地图
-    lv_obj_t* alt_strip = make_rect(g_layer, 8, 126, 224, 32, 0x0B1018u, 16);
-    glass_style(alt_strip, 0x0B1018u, MC_GRAF, 16, LV_OPA_80);
-    moto_make_cjk(alt_strip, 10, 2, 34, 28, "海拔", MC_QUIET, 0x0B1018u, false, false, nullptr, nullptr);
-    g_alt_val_c = moto_make_cjk(alt_strip, 46, 2, 64, 28, "--", MC_WHITE, 0x0B1018u, false, true, nullptr, nullptr);
-    set_label_font(g_alt_val_c, &nav_smooth_22, 28);
+    // 3) 第二排：海拔与温度胶囊加宽到 296（'1234m' 实测 84px 给 92px 标签，绝不把 'm' 裁成 'n'）
+    lv_obj_t* alt_strip = make_rect(g_layer, 8, 126, 296, 34, 0x0B1018u, 17);
+    glass_style(alt_strip, 0x0B1018u, MC_GRAF, 17, LV_OPA_80);
+    moto_make_cjk(alt_strip, 12, 3, 38, 28, "海拔", MC_QUIET, 0x0B1018u, false, false, nullptr, nullptr);
+    g_alt_val_c = moto_make_cjk(alt_strip, 52, 2, 92, 30, "--", MC_WHITE, 0x0B1018u, false, true, nullptr, nullptr);
+    set_label_font(g_alt_val_c, &nav_smooth_22, 30);
     lv_label_set_long_mode(g_alt_val_c, LV_LABEL_LONG_CLIP);
-    make_rect(alt_strip, 112, 8, 2, 16, 0x2A3648u, 1);
-    moto_make_cjk(alt_strip, 120, 2, 34, 28, "温度", MC_QUIET, 0x0B1018u, false, false, nullptr, nullptr);
-    g_temp_val_c = moto_make_cjk(alt_strip, 154, 2, 66, 28, "--", MC_AMBER, 0x0B1018u, false, true, nullptr, nullptr);
-    set_label_font(g_temp_val_c, &nav_smooth_22, 28);
+    make_rect(alt_strip, 150, 9, 2, 16, 0x2A3648u, 1);
+    moto_make_cjk(alt_strip, 160, 3, 38, 28, "温度", MC_QUIET, 0x0B1018u, false, false, nullptr, nullptr);
+    g_temp_val_c = moto_make_cjk(alt_strip, 200, 2, 92, 30, "--", MC_AMBER, 0x0B1018u, false, true, nullptr, nullptr);
+    set_label_font(g_temp_val_c, &nav_smooth_22, 30);
     lv_label_set_long_mode(g_temp_val_c, LV_LABEL_LONG_CLIP);
     g_alt_card_obj = alt_strip;
     g_temp_card_obj = nullptr;
@@ -7257,7 +7258,20 @@ static void process_request(int fd, const char* req, int req_len) {
         query_param(req, "title", mt, sizeof(mt));
         query_param(req, "artist", ma, sizeof(ma));
         int mplay = query_int(req, "play", 1);
-        nav_panel_ble_music(mt, ma, "", mplay != 0, nullptr);
+        int mopen_q = query_int(req, "open", 0);
+        bool has_title_arg = (strstr(req, "title=") != nullptr);
+        if (has_title_arg || mopen_q == 0) {
+            nav_panel_ble_music(mt, ma, "", mplay != 0, nullptr);
+        }
+        if (mopen_q == 1) {
+            g_music_snooze = false;
+            g_music_auto = (g_music_title[0] != '\0');
+            g_music_manual = (g_music_title[0] == '\0');
+            g_music_open = true;
+            g_music_dirty = true;
+            nav_tf_yield_to_phone();
+            if (!g_portrait_on) enter_portrait();
+        }
         if (query_int(req, "close", 0) == 1) close_music_now();
         char r[512];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"mopen\":%d}", CORS_HDR, (int)g_music_open);
@@ -8612,10 +8626,10 @@ static void settings_poll(lv_timer_t* /*timer*/) {
 // 480x320 横屏：顶部深色状态卡（时钟 + TF/WiFi 状态），4x2 共 8 个独立功能卡片单元
 // ---------------------------------------------------------------------------
 static const char* LCH_LABELS[8] = {
-    "小智AI", "音乐", "徽章", "导航", "设置", "AI监控", "收音机", "仪表盘"
+    "小智AI", "音乐", "徽章", "导航", "设置", "AI监控", "收音机", "天气"
 };
 static const char* LCH_EN[8] = {
-    "XIAOZHI", "MUSIC", "BADGE", "NAV", "SETTING", "AI MON", "RADIO", "ROUTE"
+    "XIAOZHI", "MUSIC", "BADGE", "NAV", "SETTING", "AI MON", "RADIO", "WEATHER"
 };
 
 static void ensure_xz_back_btn(lv_obj_t* scr) {
@@ -8644,16 +8658,16 @@ static void build_launcher_layer(lv_obj_t* scr) {
     lv_obj_t* sb_hl = make_rect_simple(sb, 20, 2, 416, 2, 0x26364Cu, 1);
     lv_obj_remove_flag(sb_hl, LV_OBJ_FLAG_CLICKABLE);
     // 时间 54：最宽 "23:59" 实测 164px，给 172px；下移到卡片垂直中心
-    g_lch_clk = moto_make_cjk(sb, 12, 42, 172, 58, "--:--", MC_WHITE, 0x0B111Au, false, false,
+    g_lch_clk = moto_make_cjk(sb, 12, 26, 172, 66, "--:--", MC_WHITE, 0x0B111Au, false, false,
                               &g_lch_clk_buf, &g_lch_clk_stride);
-    set_label_font(g_lch_clk, &nav_smooth_54, 58);
+    set_label_font(g_lch_clk, &nav_smooth_54, 66);
     lv_label_set_long_mode(g_lch_clk, LV_LABEL_LONG_CLIP);
 
-    make_rect_simple(sb, 186, 44, 2, 44, 0x263244u, 1);
-    // 日期 40：实测 "2026-12-26" 宽 256px，给 262px，与时间字形中心对齐
-    g_lch_date_lbl = moto_make_cjk(sb, 190, 44, 262, 46, "----/--/--", MC_WHITE, 0x0B111Au,
+    make_rect_simple(sb, 186, 38, 2, 44, 0x263244u, 1);
+    // 日期 40 与 54 号时钟同基线(卡内 y=76)，标签上下留足 pad，墨水顶部绝不贴边裁切
+    g_lch_date_lbl = moto_make_cjk(sb, 190, 37, 262, 52, "----/--/--", MC_WHITE, 0x0B111Au,
                                    false, false, nullptr, nullptr);
-    set_label_font(g_lch_date_lbl, &nav_smooth_40, 46);
+    set_label_font(g_lch_date_lbl, &nav_smooth_40, 52);
     lv_label_set_long_mode(g_lch_date_lbl, LV_LABEL_LONG_CLIP);
 
     // 右上角电量：电池图标 + 百分比，与蓝牙信号灯同排，位于日期行上方
@@ -11114,6 +11128,7 @@ static void launch_app_by_index(int id) {
     if (id != 7) close_route_picker_page();
     if (id != 2) close_badge_page();
     if (id != 4) nav_settings_set(false);
+    if (id != 7 && g_weather_open) close_weather_page();
     switch (id) {
     case 0: // 小智 AI
         go_xiaozhi_chat_now();
@@ -11153,8 +11168,8 @@ static void launch_app_by_index(int id) {
     case 6: // 本机 Wi-Fi 网络收音机（MicroMkr 布局）
         open_radio_page();
         break;
-    case 7: // 仪表盘（大字车速/海拔/航向），与第 4 格地图导航区分，开发板无选路入口
-        open_dash_page();
+    case 7: // 天气详情页（实况/逐小时/降水/AQI/预警），与导航、选路彻底分离
+        open_weather_page();
         break;
     }
 }
