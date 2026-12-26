@@ -1719,7 +1719,7 @@ static void draw_map_3d_scene(lv_layer_t* layer, const lv_area_t& area, const Ma
             for (int k = 0; k < n; k++) {
                 int j = (k + 1) % n;
                 float ex = c_rx[j] - c_rx[k], ey = c_ry[j] - c_ry[k];
-                float onx = -ey * sgn, ony = ex * sgn;
+                float onx = ey * sgn, ony = -ex * sgn; // 外法线（CCW 多边形边方向右侧）
                 float mx = (c_rx[k] + c_rx[j]) * 0.5f, my = (c_ry[k] + c_ry[j]) * 0.5f;
                 float dot = onx * (0.0f - mx) + ony * (-cam.camBack - my);
                 if (dot <= 0.0f) continue;
