@@ -192,6 +192,7 @@ static uint32_t g_ai_test_until_ms = 0;
 static lv_obj_t* g_ai_task_layer = nullptr;
 static lv_obj_t* g_ai_task_banner = nullptr;
 static lv_obj_t* g_ai_task_banner_lbl = nullptr;
+static lv_obj_t* g_ai_task_title = nullptr;
 static lv_obj_t* g_ai_task_name = nullptr;
 static lv_obj_t* g_ai_task_model = nullptr;
 static lv_obj_t* g_ai_task_pct = nullptr;
@@ -8160,7 +8161,7 @@ static void rebuild_all_layers_for_theme(int W, int H) {
     close_ai_page();
     if (g_ai_layer) { lv_obj_delete(g_ai_layer); g_ai_layer = nullptr; }
     if (g_ai_task_layer) { lv_obj_delete(g_ai_task_layer); g_ai_task_layer = nullptr; }
-    g_ai_task_banner = g_ai_task_banner_lbl = g_ai_task_name = g_ai_task_model = nullptr;
+    g_ai_task_banner = g_ai_task_banner_lbl = g_ai_task_title = g_ai_task_name = g_ai_task_model = nullptr;
     g_ai_task_pct = g_ai_task_bar = g_ai_task_hint = nullptr;
     g_ai_task_to_usage_btn = g_ai_task_back_btn = g_ai_task_test_btn = nullptr;
     g_ai_dot = g_ai_upd_lbl = g_ai_hm_obj = nullptr;
@@ -8410,9 +8411,9 @@ static void build_launcher_layer(lv_obj_t* scr) {
     glass_style(g_lch_w_btn, 0x0E1520u, MC_ICE, 17, LV_OPA_80);
     lv_obj_set_style_border_width(g_lch_w_btn, 1, 0);
 
-    g_lch_bt_ic = moto_make_canvas(g_lch_w_btn, &g_lch_bt_ic_buf, &g_lch_bt_ic_stride, 5, 7, 20, 20);
-    g_lch_w_ic = moto_make_canvas(g_lch_w_btn, &g_lch_w_ic_buf, &g_lch_w_ic_stride, 27, 3, 28, 28);
-    g_lch_w_lbl = moto_make_cjk(g_lch_w_btn, 58, 3, 143, 28, "天气 --°", MC_ICE, 0x0E1520u,
+    g_lch_bt_ic = nullptr; g_lch_bt_ic_buf = nullptr;  // 去掉左下角鱼骨蓝牙图标（右上已有蓝牙信号灯）
+    g_lch_w_ic = moto_make_canvas(g_lch_w_btn, &g_lch_w_ic_buf, &g_lch_w_ic_stride, 12, 3, 28, 28);
+    g_lch_w_lbl = moto_make_cjk(g_lch_w_btn, 44, 3, 157, 28, "天气 --°", MC_ICE, 0x0E1520u,
                                 false, true, nullptr, nullptr);
     set_label_font(g_lch_w_lbl, &nav_smooth_16, 28);
 
@@ -8484,6 +8485,10 @@ static void launcher_refresh_status(void) {
             bool ok = Board::GetInstance().GetBatteryLevel(lvl, chg, dis);
             if (ok && lvl >= 0) {
                 if (lvl > 100) lvl = 100;
+                lv_obj_remove_flag(g_lch_bat_body, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_remove_flag(g_lch_bat_cap, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_remove_flag(g_lch_bat_fill, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_remove_flag(g_lch_bat_lbl, LV_OBJ_FLAG_HIDDEN);
                 char bb[12];
                 snprintf(bb, sizeof(bb), "%d%%", lvl);
                 set_label_if_changed(g_lch_bat_lbl, bb);
@@ -8495,8 +8500,10 @@ static void launcher_refresh_status(void) {
                     lv_obj_set_style_bg_color(g_lch_bat_fill, lv_color_hex(bcol), 0);
                 }
             } else {
-                set_label_if_changed(g_lch_bat_lbl, "--%");
-                if (g_lch_bat_fill) lv_obj_set_width(g_lch_bat_fill, 0);
+                if (g_lch_bat_body) lv_obj_add_flag(g_lch_bat_body, LV_OBJ_FLAG_HIDDEN);
+                if (g_lch_bat_cap) lv_obj_add_flag(g_lch_bat_cap, LV_OBJ_FLAG_HIDDEN);
+                if (g_lch_bat_fill) lv_obj_add_flag(g_lch_bat_fill, LV_OBJ_FLAG_HIDDEN);
+                if (g_lch_bat_lbl) lv_obj_add_flag(g_lch_bat_lbl, LV_OBJ_FLAG_HIDDEN);
             }
         }
     }
@@ -8727,6 +8734,8 @@ static bool ai_parse_summary(char* buf) {
         json_get_str(cseg, "label1", tmp.cards[i].l1, sizeof(tmp.cards[i].l1));
         json_get_str(cseg, "val1", tmp.cards[i].v1, sizeof(tmp.cards[i].v1));
         json_get_str(cseg, "label2", tmp.cards[i].l2, sizeof(tmp.cards[i].l2));
+        snprintf(tmp.cards[i].l1, sizeof(tmp.cards[i].l1), "今日");
+        snprintf(tmp.cards[i].l2, sizeof(tmp.cards[i].l2), "近7天");
         json_get_str(cseg, "val2", tmp.cards[i].v2, sizeof(tmp.cards[i].v2));
         tmp.cards[i].p1 = json_get_int(cseg, "pct1", 0);
         tmp.cards[i].p2 = json_get_int(cseg, "pct2", 0);
@@ -8786,7 +8795,7 @@ static bool ai_parse_summary(char* buf) {
         if (mp) mp++;
     }
     if (tmp.cards[0].name[0] == '\0') return false;
-    snprintf(tmp.status, sizeof(tmp.status), "已连接 %s", tmp.stamp[0] ? tmp.stamp : "--:--");
+    snprintf(tmp.status, sizeof(tmp.status), "连接 %s", tmp.stamp[0] ? tmp.stamp : "--:--");
     ensure_ai_mutex();
     if (g_ai_mux && xSemaphoreTake(g_ai_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
         uint32_t r = s_ai.rev + 1;
@@ -8815,7 +8824,7 @@ static bool ai_http_fetch_once(void) {
     if (net) {
         auto http = net->CreateHttp(0);
         if (http) {
-            http->SetTimeout(5000);
+            http->SetTimeout(3500);
             http->SetKeepAlive(false);
             http->SetHeader("Connection", "close");
             http->SetHeader("Accept-Encoding", "identity");
@@ -8841,7 +8850,7 @@ static bool ai_http_fetch_once(void) {
     if (!ok) {
         ensure_ai_mutex();
         if (g_ai_mux && xSemaphoreTake(g_ai_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
-            snprintf(s_ai.status, sizeof(s_ai.status), "桥接未响应·查电脑脚本");
+            snprintf(s_ai.status, sizeof(s_ai.status), "未连接");
             s_ai.rev++;
             xSemaphoreGive(g_ai_mux);
         }
@@ -8849,19 +8858,95 @@ static bool ai_http_fetch_once(void) {
     return ok;
 }
 
+static int s_ai_last_seq = -1;
+
+static bool ai_http_fetch_task_state(void) {
+    // 由 g_ai_url（如 http://192.168.88.51:8765/api/summary）推导电脑 host，向 8766 拉任务状态（不碰 8765）
+    char host[64] = "192.168.88.51";
+    const char* h0 = g_ai_url;
+    if (strncmp(h0, "http://", 7) == 0) h0 += 7;
+    const char* he = h0;
+    while (*he && *he != ':' && *he != '/' && he - h0 < (int)sizeof(host) - 1) he++;
+    if (he > h0) { size_t n = (size_t)(he - h0); memcpy(host, h0, n); host[n] = '\0'; }
+    char url[96];
+    snprintf(url, sizeof(url), "http://%s:8766/task", host);
+
+    char buf[2048];
+    size_t total = 0;
+    bool ok = false;
+    auto net = Board::GetInstance().GetNetwork();
+    if (!net) return false;
+    auto http = net->CreateHttp(0);
+    if (!http) return false;
+    http->SetTimeout(2000);
+    http->SetKeepAlive(false);
+    http->SetHeader("Connection", "close");
+    if (http->Open("GET", url)) {
+        auto sc = http->GetStatusCode();
+        if (sc && *sc == 200) {
+            while (total + 1 < sizeof(buf)) {
+                auto r = http->Read(buf + total, sizeof(buf) - 1 - total);
+                if (!r || *r <= 0) break;
+                total += (size_t)(*r);
+            }
+            ok = (total > 10);
+        }
+    }
+    http->Close();
+    if (!ok) return false;
+    buf[total] = '\0';
+
+    // 时间校准：8766 返回电脑当前 UTC epoch（秒），修正 OTA timezone_offset 重复叠加导致的快 16 小时
+    int now_epoch = json_get_int(buf, "now", 0);
+    if (now_epoch > 1700000000) {
+        time_t cur = time(nullptr);
+        long diff = (long)now_epoch - (long)cur;
+        if (diff > 2 || diff < -2) {
+            struct timeval tv;
+            tv.tv_sec = (time_t)now_epoch;
+            tv.tv_usec = 0;
+            settimeofday(&tv, nullptr);
+        }
+    }
+
+    int seq = json_get_int(buf, "seq", 0);
+    if (seq == s_ai_last_seq) {
+        s_ai_task_stamp_ms = now_ms();
+        return true;
+    }
+    s_ai_last_seq = seq;
+    int st = json_get_int(buf, "state", 0);
+    int pct = json_get_int(buf, "pct", 0);
+    char nm[64] = {0}, md[48] = {0};
+    json_get_str(buf, "name", nm, sizeof(nm));
+    json_get_str(buf, "model", md, sizeof(md));
+    bool popup = (st == 1 || st == 3);
+    ai_task_apply_http(st, pct, nm, md, popup);
+    return true;
+}
+
 static void ai_fetch_task(void* /*arg*/) {
     uint32_t last_try = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(450));
         uint32_t now = now_ms();
+        auto ds = Application::GetInstance().GetDeviceState();
+        bool ds_ok = (ds == kDeviceStateIdle || ds == kDeviceStateListening);
         bool want_open = (g_ai_open && !g_portrait_on);
         bool force = s_ai_force_fetch.load();
-        if (!want_open && !force) { vTaskDelay(pdMS_TO_TICKS(600)); continue; }
+        // 任务状态：即使 AI 页未打开也每 1.5 秒拉一次（待机/语音待命监听均可），用于自动弹出确认页
+        static uint32_t s_last_tsk_poll = 0;
+        if (now >= 15000u && ds_ok && ai_has_wifi_ip() &&
+            (s_last_tsk_poll == 0 || now - s_last_tsk_poll >= 1500u)) {
+            s_last_tsk_poll = now;
+            ai_http_fetch_task_state();
+        }
+        if (!want_open && !force) { vTaskDelay(pdMS_TO_TICKS(400)); continue; }
         if (now < 25000u) continue; // 启动前 25 秒留给配网/MQTT/OTA 稳定
         if (!ai_has_wifi_ip()) continue;
-        if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) continue; // 铁律：ds!=3 绝不拉取
+        if (!ds_ok) continue;
         if (last_try != 0 && now - last_try < 4000u) continue;
-        if (!force && want_open && now - last_try < 25000u) continue;
+        if (!force && want_open && now - last_try < 12000u) continue;
         force = s_ai_force_fetch.exchange(false);
         last_try = now;
         s_ai_fetching = true;
@@ -8939,30 +9024,30 @@ static void build_ai_layer(lv_obj_t* scr) {
         set_label_font(g_ai_sub[i], &nav_smooth_16, 20);
         lv_label_set_long_mode(g_ai_sub[i], LV_LABEL_LONG_CLIP);
 
-        g_ai_l1[i] = moto_make_cjk(g_ai_card[i], 10, 50, 80, 20, "", MC_SOFT, 0x0F1520u, false, false, nullptr, nullptr);
+        g_ai_l1[i] = moto_make_cjk(g_ai_card[i], 10, 50, 52, 20, "今日", MC_SOFT, 0x0F1520u, false, false, nullptr, nullptr);
         set_label_font(g_ai_l1[i], &nav_smooth_16, 20);
         lv_label_set_long_mode(g_ai_l1[i], LV_LABEL_LONG_CLIP);
-        g_ai_v1[i] = moto_make_cjk(g_ai_card[i], 84, 49, 56, 22, "--", MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
+        g_ai_v1[i] = moto_make_cjk(g_ai_card[i], 62, 49, 76, 22, "--", MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
         set_label_font(g_ai_v1[i], &nav_smooth_16, 22);
         lv_obj_set_style_text_align(g_ai_v1[i], LV_TEXT_ALIGN_RIGHT, 0);
         lv_label_set_long_mode(g_ai_v1[i], LV_LABEL_LONG_CLIP);
 
-        lv_obj_t* tr1 = make_rect_simple(g_ai_card[i], 10, 70, 128, 5, 0x202B3Bu, 2);
+        lv_obj_t* tr1 = make_rect_simple(g_ai_card[i], 10, 72, 128, 4, 0x202B3Bu, 2);
         lv_obj_remove_flag(tr1, LV_OBJ_FLAG_CLICKABLE);
-        g_ai_b1[i] = make_rect_simple(g_ai_card[i], 10, 70, 1, 5, kAiAcc[i], 2);
+        g_ai_b1[i] = make_rect_simple(g_ai_card[i], 10, 72, 1, 4, kAiAcc[i], 2);
         lv_obj_remove_flag(g_ai_b1[i], LV_OBJ_FLAG_CLICKABLE);
 
-        g_ai_l2[i] = moto_make_cjk(g_ai_card[i], 10, 79, 80, 20, "", MC_SOFT, 0x0F1520u, false, false, nullptr, nullptr);
+        g_ai_l2[i] = moto_make_cjk(g_ai_card[i], 10, 80, 52, 20, "近7天", MC_SOFT, 0x0F1520u, false, false, nullptr, nullptr);
         set_label_font(g_ai_l2[i], &nav_smooth_16, 20);
         lv_label_set_long_mode(g_ai_l2[i], LV_LABEL_LONG_CLIP);
-        g_ai_v2[i] = moto_make_cjk(g_ai_card[i], 84, 78, 56, 22, "--", MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
+        g_ai_v2[i] = moto_make_cjk(g_ai_card[i], 62, 79, 76, 22, "--", MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
         set_label_font(g_ai_v2[i], &nav_smooth_16, 22);
         lv_obj_set_style_text_align(g_ai_v2[i], LV_TEXT_ALIGN_RIGHT, 0);
         lv_label_set_long_mode(g_ai_v2[i], LV_LABEL_LONG_CLIP);
 
-        lv_obj_t* tr2 = make_rect_simple(g_ai_card[i], 10, 102, 128, 5, 0x202B3Bu, 2);
+        lv_obj_t* tr2 = make_rect_simple(g_ai_card[i], 10, 103, 128, 4, 0x202B3Bu, 2);
         lv_obj_remove_flag(tr2, LV_OBJ_FLAG_CLICKABLE);
-        g_ai_b2[i] = make_rect_simple(g_ai_card[i], 10, 102, 1, 5, kAiAcc[i], 2);
+        g_ai_b2[i] = make_rect_simple(g_ai_card[i], 10, 103, 1, 4, kAiAcc[i], 2);
         lv_obj_remove_flag(g_ai_b2[i], LV_OBJ_FLAG_CLICKABLE);
     }
 
@@ -8971,7 +9056,7 @@ static void build_ai_layer(lv_obj_t* scr) {
     glass_style(hmc, 0x0F1520u, MC_GRAF, 16, LV_OPA_COVER);
     lv_obj_t* ht = moto_make_cjk(hmc, 12, 6, 112, 22, "Token 趋势", MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
     set_label_font(ht, &nav_smooth_16, 22);
-    g_ai_upd_lbl = moto_make_cjk(hmc, 122, 7, 104, 20, "加载中…", MC_QUIET, 0x0F1520u, false, false, nullptr, nullptr);
+    g_ai_upd_lbl = moto_make_cjk(hmc, 114, 7, 114, 20, "加载中", MC_QUIET, 0x0F1520u, false, false, nullptr, nullptr);
     set_label_font(g_ai_upd_lbl, &nav_smooth_16, 20);
     lv_obj_set_style_text_align(g_ai_upd_lbl, LV_TEXT_ALIGN_RIGHT, 0);
     lv_label_set_long_mode(g_ai_upd_lbl, LV_LABEL_LONG_CLIP);
@@ -8998,10 +9083,10 @@ static void build_ai_layer(lv_obj_t* scr) {
         int y = 32 + j * 22;
         lv_obj_t* rb = make_rect_simple(mc, 12, y + 5, 3, 12, kAiAcc[j % 3], 1);
         lv_obj_remove_flag(rb, LV_OBJ_FLAG_CLICKABLE);
-        g_ai_mname[j] = moto_make_cjk(mc, 20, y, 124, 22, "", MC_SOFT, 0x0F1520u, false, false, nullptr, nullptr);
+        g_ai_mname[j] = moto_make_cjk(mc, 20, y, 116, 22, "", MC_SOFT, 0x0F1520u, false, false, nullptr, nullptr);
         set_label_font(g_ai_mname[j], &nav_smooth_16, 22);
-        lv_label_set_long_mode(g_ai_mname[j], LV_LABEL_LONG_CLIP);
-        g_ai_mtok[j] = moto_make_cjk(mc, 144, y, 58, 22, "", MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
+        lv_label_set_long_mode(g_ai_mname[j], LV_LABEL_LONG_DOT);
+        g_ai_mtok[j] = moto_make_cjk(mc, 138, y, 68, 22, "", MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
         set_label_font(g_ai_mtok[j], &nav_smooth_16, 22);
         lv_obj_set_style_text_align(g_ai_mtok[j], LV_TEXT_ALIGN_RIGHT, 0);
         lv_label_set_long_mode(g_ai_mtok[j], LV_LABEL_LONG_CLIP);
@@ -9018,10 +9103,10 @@ static void build_ai_task_layer(lv_obj_t* scr) {
 
     lv_obj_t* dot = make_rect_simple(g_ai_task_layer, 14, 19, 10, 10, MC_AMBER, LV_RADIUS_CIRCLE);
     lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_t* title = moto_make_cjk(g_ai_task_layer, 32, 9, 216, 30, "AI 任务监控 · 进行中", MC_WHITE, 0x06090Fu,
+    g_ai_task_title = moto_make_cjk(g_ai_task_layer, 32, 9, 216, 30, "AI 任务监控", MC_WHITE, 0x06090Fu,
                                     false, true, nullptr, nullptr);
-    set_label_font(title, &nav_smooth_16, 30);
-    lv_label_set_long_mode(title, LV_LABEL_LONG_CLIP);
+    set_label_font(g_ai_task_title, &nav_smooth_16, 30);
+    lv_label_set_long_mode(g_ai_task_title, LV_LABEL_LONG_CLIP);
     g_ai_task_to_usage_btn = ai_make_btn(g_ai_task_layer, 256, 10, 80, 30, MC_ICE, "用量", MC_ICE);
     g_ai_task_test_btn = ai_make_btn(g_ai_task_layer, 342, 10, 60, 30, MC_AMBER, "测试", MC_AMBER);
     g_ai_task_back_btn = ai_make_btn(g_ai_task_layer, 408, 10, 62, 30, MC_GRAF, "返回", MC_WHITE);
@@ -9033,6 +9118,7 @@ static void build_ai_task_layer(lv_obj_t* scr) {
     g_ai_task_banner_lbl = moto_make_cjk(g_ai_task_banner, 8, 4, 440, 46, "暂无待确认任务", MC_WHITE, 0x1B2433u,
                                          true, true, nullptr, nullptr);
     set_label_font(g_ai_task_banner_lbl, &nav_smooth_22, 46);
+    lv_label_set_long_mode(g_ai_task_banner_lbl, LV_LABEL_LONG_DOT);
 
     // 任务名卡
     lv_obj_t* nc = make_rect_simple(g_ai_task_layer, 12, 114, 456, 56, 0x0F1520u, 14);
@@ -9143,9 +9229,18 @@ static void ai_task_ui_tick(uint32_t now) {
         lv_obj_set_style_border_color(g_ai_task_banner, lv_color_hex(bd), 0);
         lv_obj_set_style_border_width(g_ai_task_banner, (st == 1 || test_alert || st == 3) ? 2 : 1, 0);
     }
-    const char* btxt = (st == 1 || test_alert) ? "有任务需要我来确认"
-                    : (st == 3 ? "任务已完成" : (st == 2 ? "任务进行中" : "暂无待确认任务"));
-    set_label_if_changed(g_ai_task_banner_lbl, btxt);
+    char bbuf[112];
+    if (st == 1 || test_alert) snprintf(bbuf, sizeof(bbuf), "有任务需要我来确认");
+    else if (st == 3) snprintf(bbuf, sizeof(bbuf), "任务已完成");
+    else if (st == 2) snprintf(bbuf, sizeof(bbuf), "监测中：%s", s_ai_task_name);
+    else snprintf(bbuf, sizeof(bbuf), "暂无待确认任务");
+    set_label_if_changed(g_ai_task_banner_lbl, bbuf);
+    if (g_ai_task_title) {
+        const char* tt = (st == 1 || test_alert) ? "AI 任务监控 · 待确认"
+                       : (st == 3 ? "AI 任务监控 · 已完成"
+                       : (st == 2 ? "AI 任务监控 · 监测中" : "AI 任务监控"));
+        set_label_if_changed(g_ai_task_title, tt);
+    }
     set_label_if_changed(g_ai_task_name, s_ai_task_name);
     set_label_if_changed(g_ai_task_model, s_ai_task_model);
     char pb[16];
@@ -9181,8 +9276,9 @@ static void ai_task_apply_http(int state, int pct, const char* name, const char*
 static void ai_ui_tick(void) {
     // 待确认 / 完成事件自动弹到 AI 监控任务页（语音交互或导航中不打断，结束后弹）
     if (s_ai_task_popup_pending) {
-        if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle &&
-            !g_portrait_on && !g_music_open && !g_rad_open) {
+        auto ds = Application::GetInstance().GetDeviceState();
+        if ((ds == kDeviceStateIdle || ds == kDeviceStateListening) &&
+            !g_portrait_on && !g_rad_open) {
             s_ai_task_popup_pending = false;
             g_ai_page_idx = 1;
             open_ai_page();
@@ -9194,6 +9290,14 @@ static void ai_ui_tick(void) {
         return;
     }
     uint32_t now = now_ms();
+    if (g_ai_test_btn) {
+        bool fl = ((now / 550u) % 2u == 0u);
+        int tst = s_ai_task_state;
+        uint32_t tbg = (tst == 1) ? (fl ? 0xFF9F1Cu : 0x3A2408u) : (tst == 3 ? 0x16803Cu : MC_PANEL);
+        uint32_t tbd = (tst == 1) ? 0xFFB300u : (tst == 3 ? 0x22C55Eu : MC_ICE);
+        lv_obj_set_style_bg_color(g_ai_test_btn, lv_color_hex(tbg), 0);
+        lv_obj_set_style_border_color(g_ai_test_btn, lv_color_hex(tbd), 0);
+    }
     if (g_ai_page_idx == 1) {
         ai_task_ui_tick(now);
         static uint32_t s_last_task_top_ms = 0;
