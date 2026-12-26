@@ -5451,7 +5451,7 @@ static void process_request(int fd, const char* req, int req_len) {
             g_bri_target_ui = sb ? (int)sb->brightness() : -1;
         }
         // nav_tcp_task 单任务串行处理，静态缓冲避免 -Werror=frame-larger-than=1536
-        static char r[2048];
+        static EXT_RAM_BSS_ATTR char r[3072];
         static char tf_f[160];
         nav_tf_status_fields(tf_f, sizeof(tf_f));
         const char* xraw = nav_xiaozhi_real_status();
@@ -7347,7 +7347,8 @@ static bool board_ip_geolocate(bool apply_loc, char* city_out, size_t city_cap) 
     if (city_out && city_cap > 0) { snprintf(city_out, city_cap, "%s", city); }
     if (apply_loc) {
         portENTER_CRITICAL(&g_w_lock);
-        snprintf(g_w.loc, sizeof(g_w.loc), "%s", city);
+        snprintf(g_w.loc, sizeof(g_w.loc), "%.21s", city);
+        utf8_trim_partial(g_w.loc);
         g_w.lmk[0] = '\0';
         memcpy(s_wloc_src, "ip", 3);
         portEXIT_CRITICAL(&g_w_lock);
