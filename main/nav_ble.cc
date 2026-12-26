@@ -34,8 +34,8 @@ int g_nav_ble_int_blk = 0;
 static const char* TAG = "nav_ble";
 
 #define BLE_DEV_NAME     "Nav35B"
-#define MAX_MSG_LEN      16384
-#define REASM_TIMEOUT_MS 1500
+#define MAX_MSG_LEN      45056
+#define REASM_TIMEOUT_MS 3000
 
 // UUID 字节序为小端（BLE 线上格式），与字符串 7e57b000-b50c-4b6a-9c57-40a54e8e1000 对应
 static const ble_uuid128_t s_svc_uuid = BLE_UUID128_INIT(
@@ -52,7 +52,7 @@ static volatile uint16_t s_session_id = 0;
 static uint16_t s_tx_val_handle = 0;
 static uint16_t s_tx_seq = 1;
 
-static uint8_t* s_rx_msg = nullptr;      // PSRAM 16KB 重组缓冲
+static uint8_t* s_rx_msg = nullptr;      // PSRAM 45KB 重组缓冲（兼容 128x128 RGB565 封面）
 static NavBleRoad* s_ble_roads = nullptr; // PSRAM 64 条道路临时解码缓冲
 static int16_t s_route_xy[240];          // 120 点 x (dx,dy)，仅 BLE host task 写
 
@@ -378,22 +378,22 @@ void nav_ble_send_trace_payload(const uint8_t* p, uint16_t len) {
 }
 
 void nav_ble_handle_music_payload(const uint8_t* p, int len) {
-    // 音乐信息：[ver, flags, title_len u16, artist_len u16, lyric_len u16] + 文本 + 可选 64x64 RGB565 封面
+    // 音乐信息：[ver, flags, title_len u16, artist_len u16, lyric_len u16] + 文本 + 可选 128x128 RGB565 封面
     // BLE 0x15 与 WiFi POST /music 共用同一解析入口
     if (!p || len < 8) return;
     uint8_t flags = p[1];
     int tl = rd_u16(p + 2), al = rd_u16(p + 4), ll = rd_u16(p + 6);
-    if (tl > 80 || al > 60 || ll > 120) return;
+    if (tl > 120 || al > 60 || ll > 120) return;
     int pos = 8;
     if (pos + tl + al + ll > len) return;
-    char title[81], artist[61], lyric[121];
+    char title[121], artist[61], lyric[121];
     memcpy(title, p + pos, tl); title[tl] = '\0'; pos += tl;
     memcpy(artist, p + pos, al); artist[al] = '\0'; pos += al;
     memcpy(lyric, p + pos, ll); lyric[ll] = '\0'; pos += ll;
-    static EXT_RAM_BSS_ATTR uint16_t cover[64 * 64];
+    static EXT_RAM_BSS_ATTR uint16_t cover[128 * 128];
     const uint16_t* cov = nullptr;
-    if ((flags & 0x02) && pos + 64 * 64 * 2 <= len) {
-        for (int i = 0; i < 64 * 64; i++) cover[i] = rd_u16(p + pos + i * 2);
+    if ((flags & 0x02) && pos + 128 * 128 * 2 <= len) {
+        for (int i = 0; i < 128 * 128; i++) cover[i] = rd_u16(p + pos + i * 2);
         cov = cover;
     }
     nav_panel_ble_music(title, artist, lyric, (flags & 0x01) != 0, cov);

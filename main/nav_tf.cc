@@ -23,6 +23,7 @@ extern "C" void nav_diag_mark(int step, uint32_t arg);
 #include <vector>
 #include <utility>
 #include <algorithm>
+#include <new>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -2155,10 +2156,13 @@ static int rad_stream_once(const NavRadioStation* st, uint32_t my_gen, long star
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
     cfg.user_agent = "XiaoZhi-Radio/1.0";
 
+    g_rad_kbps.store(0);
     rad_set_status("连接电台中…");
+    g_rad_playing.store(false);
     g_rad_busy.store(true);
     esp_http_client_handle_t h = esp_http_client_init(&cfg);
     if (!h) { g_rad_busy.store(false); rad_set_status("HTTP 初始化失败"); return 1; }
+    esp_http_client_set_header(h, "Icy-MetaData", "0");
 
     long seek_byte = start_byte > 0 ? start_byte : 0;
     char range_hdr[48];
@@ -2208,9 +2212,9 @@ static int rad_stream_once(const NavRadioStation* st, uint32_t my_gen, long star
         g_rad_dur_ms.store(0);
     }
 
-    g_rad_busy.store(false);
-    g_rad_playing.store(true);
-    rad_set_status(pod_like ? "正在播放播客" : "正在播放直播");
+    // 先不置 playing：等真正解码出首帧 MP3 再对外报告播放中（避免连上了非 MP3 流却假播放）
+    g_rad_busy.store(true);
+    rad_set_status("缓冲解码中…");
     ESP_LOGI(TAG_TF, "radio open st=%d file=%d cl=%lld seek=%ld", st_code, (int)is_file, (long long)cl, seek_byte);
 
     memset(&j->dec, 0, sizeof(j->dec));
@@ -2220,12 +2224,22 @@ static int rad_stream_once(const NavRadioStation* st, uint32_t my_gen, long star
     long cur_byte = seek_byte;
     long base_pos_byte = seek_byte;
     bool eof = false;
+    bool started = false;
     int result = 1;
     uint32_t last_save_ms = tf_now_ms();
+    uint32_t last_yield_ms = tf_now_ms();
+    uint32_t first_read_ms = tf_now_ms();
 
     while (g_rad_want.load() && g_rad_gen.load() == my_gen) {
         DeviceState ds = Application::GetInstance().GetDeviceState();
         if (ds != kDeviceStateIdle) { result = 0; break; }
+        if (!started && tf_now_ms() - first_read_ms > 12000) {
+            // 12 秒仍解不出一帧 MP3：多为 AAC/AAC+ 流，提示并不自动重连外放
+            rad_set_status("未解出 MP3 帧（AAC流暂不支持）");
+            g_rad_want.store(false);
+            result = 0;
+            break;
+        }
 
         if (!eof && in_avail < 8192) {
             if (in_off > 0) {
@@ -2233,7 +2247,7 @@ static int rad_stream_once(const NavRadioStation* st, uint32_t my_gen, long star
                 in_off = 0;
             }
             int room = RAD_IN_CAP - in_avail;
-            int want = room > 12288 ? 12288 : room;
+            int want = room > 2048 ? 2048 : room; // 每次 2KB 小块拉流（64kbps 约 0.25s），快速响应暂停/语音让路
             int got = esp_http_client_read(h, (char*)(j->inbuf + in_avail), want);
             if (!g_rad_want.load() || g_rad_gen.load() != my_gen ||
                 Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
@@ -2257,23 +2271,32 @@ static int rad_stream_once(const NavRadioStation* st, uint32_t my_gen, long star
             in_avail -= j->info.frame_bytes;
             consumed_bytes += j->info.frame_bytes;
         } else if (in_avail < 4 || eof) {
-            if (in_avail > 0) {
-                // 尾段不足一帧：允许逐字节找最后一帧，找不到才收尾
-            }
             in_off += 1;
             in_avail -= 1;
             consumed_bytes += 1;
             continue;
         } else {
-            in_off += 1;
-            in_avail -= 1;
-            consumed_bytes += 1;
+            // 非 MP3 垃圾数据重同步：每次跳 16B 推进并周期让出 CPU，绝不 1B 死循环拖垮调度
+            int skip = in_avail > 4096 ? 16 : 1;
+            in_off += skip;
+            in_avail -= skip;
+            consumed_bytes += skip;
+            if (tf_now_ms() - last_yield_ms >= 30) {
+                last_yield_ms = tf_now_ms();
+                vTaskDelay(pdMS_TO_TICKS(1));
+            }
             continue;
         }
 
         cur_byte = seek_byte + consumed_bytes;
         *cur_byte_io = cur_byte;
         if (samples > 0 && j->info.hz > 0) {
+            if (!started) {
+                started = true;
+                g_rad_busy.store(false);
+                g_rad_playing.store(true);
+                rad_set_status(pod_like ? "正在播放播客" : "正在播放直播");
+            }
             if (j->info.bitrate_kbps >= 16 && j->info.bitrate_kbps <= 512) {
                 g_rad_kbps.store(j->info.bitrate_kbps);
                 if (pod_like) {
@@ -2289,15 +2312,17 @@ static int rad_stream_once(const NavRadioStation* st, uint32_t my_gen, long star
             if (audio_bus_free_for_music()) {
                 rad_resample_push(j->mono, samples, j->info.hz, j, codec, my_gen);
             }
+            int kb_now = g_rad_kbps.load();
+            if (kb_now > 16) {
+                // 直播与播客都按已解码字节换算已播放毫秒数，便于界面与诊断确认流在推进
+                g_rad_pos_ms.store((uint32_t)((double)cur_byte * 8.0 / (double)kb_now));
+            }
             if (pod_like) {
                 uint32_t dur_ms = g_rad_dur_ms.load();
-                uint32_t pms = 0;
-                int kb = g_rad_kbps.load();
-                if (kb > 16) pms = (uint32_t)((double)cur_byte * 8.0 / (double)kb);
-                else if (dur_ms > 0 && total_file_bytes > 0) pms = (uint32_t)((uint64_t)cur_byte * dur_ms / (uint64_t)total_file_bytes);
+                if (kb_now <= 16 && dur_ms > 0 && total_file_bytes > 0)
+                    g_rad_pos_ms.store((uint32_t)((uint64_t)cur_byte * dur_ms / (uint64_t)total_file_bytes));
                 if (dur_ms == 0 && total_file_bytes <= 0 && st->dur_s > 0) { dur_ms = (uint32_t)st->dur_s * 1000U; g_rad_dur_ms.store(dur_ms); }
                 (void)base_pos_byte;
-                g_rad_pos_ms.store(pms);
                 if (tf_now_ms() - last_save_ms > 15000) {
                     last_save_ms = tf_now_ms();
                     if (total_file_bytes <= 0 || cur_byte < total_file_bytes - 65536) rad_save_pod_pos(st->url, cur_byte, false);
@@ -2315,6 +2340,7 @@ static int rad_stream_once(const NavRadioStation* st, uint32_t my_gen, long star
     esp_http_client_close(h);
     esp_http_client_cleanup(h);
     g_rad_playing.store(false);
+    g_rad_busy.store(false);
     // 仅在空闲态关闭功放，绝不打断小智语音正在使用的扬声器
     if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
         codec->EnableOutput(false);
@@ -2420,7 +2446,8 @@ static void radio_stream_task(void* /*arg*/) {
 
 void nav_radio_init_engine(void) {
     if (!s_rad_job) {
-        s_rad_job = (RadioMp3Job*)heap_caps_calloc(1, sizeof(RadioMp3Job), MALLOC_CAP_SPIRAM);
+        void* raw = heap_caps_calloc(1, sizeof(RadioMp3Job), MALLOC_CAP_SPIRAM);
+        s_rad_job = raw ? new (raw) RadioMp3Job() : nullptr; // placement new 正确构造 std::vector 成员
         if (s_rad_job) {
             s_rad_job->inbuf = (uint8_t*)heap_caps_calloc(1, RAD_IN_CAP, MALLOC_CAP_SPIRAM);
             s_rad_job->out_vec.reserve(1200);
@@ -2433,7 +2460,12 @@ void nav_radio_init_engine(void) {
     }
     bool expected = false;
     if (s_rad_task_started.compare_exchange_strong(expected, true)) {
-        BaseType_t ok = xTaskCreate(radio_stream_task, "nav_radio", 12288, nullptr, 4, nullptr);
+        // minimp3 内部 mp3dec_scratch_t 栈帧约 16KB + 调用链约 4KB，必须给足栈：
+        // 优先在 PSRAM 分配 40KB 栈（不占内部 RAM），优先级 3 低于 HTTP 服务(nav_tcp 优先级 5)
+        BaseType_t ok = xTaskCreateWithCaps(radio_stream_task, "nav_radio", 40960, nullptr, 3, nullptr, MALLOC_CAP_SPIRAM);
+        if (ok != pdPASS) {
+            ok = xTaskCreate(radio_stream_task, "nav_radio", 32768, nullptr, 3, nullptr);
+        }
         if (ok != pdPASS) { s_rad_task_started.store(false); rad_set_status("收音任务创建失败"); }
     }
 }

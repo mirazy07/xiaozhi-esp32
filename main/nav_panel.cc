@@ -546,10 +546,10 @@ static bool      g_set_open = false;
 static bool      g_set_built = false;
 static volatile bool     g_music_auto = false;
 static volatile uint32_t g_music_last_ms = 0;
-static char      g_music_title[81] = "";
+static char      g_music_title[121] = "";
 static char      g_music_artist[61] = "";
 static char      g_music_lyric[121] = "";
-static EXT_RAM_BSS_ATTR uint16_t g_music_cover565[64 * 64];
+static EXT_RAM_BSS_ATTR uint16_t g_music_cover565[128 * 128];
 
 // ---- MOTO 开源矢量 UI（kBlack/kWhite/kIce/kGraphite）专用控件句柄与前置声明 ----
 static lv_obj_t* g_set_close_btn = nullptr;
@@ -3059,12 +3059,41 @@ static void music_draw_cover_px(void) {
     uint16_t* dst = (uint16_t*)g_music_cover_buf;
     int stride = g_music_cover_stride > 0 ? g_music_cover_stride : MUSIC_CW;
     if (g_music_has_cover) {
+        // 128x128 原图双线性插值到 160x160 画布（Q8 定点权重，消颗粒锯齿、避免最近邻硬放大）
+        static int s_x0[MUSIC_CW], s_xw[MUSIC_CW], s_y0[MUSIC_CH], s_yw[MUSIC_CH];
+        static bool s_bil_init = false;
+        if (!s_bil_init) {
+            s_bil_init = true;
+            for (int x = 0; x < MUSIC_CW; x++) {
+                int q = (x * 127 * 256) / (MUSIC_CW - 1);
+                s_x0[x] = q >> 8;
+                s_xw[x] = q & 255;
+            }
+            for (int y = 0; y < MUSIC_CH; y++) {
+                int q = (y * 127 * 256) / (MUSIC_CH - 1);
+                s_y0[y] = q >> 8;
+                s_yw[y] = q & 255;
+            }
+        }
         for (int y = 0; y < MUSIC_CH; y++) {
-            int sy = y * 64 / MUSIC_CH;
+            int y0 = s_y0[y], yw = s_yw[y];
+            const uint16_t* r0 = g_music_cover565 + y0 * 128;
+            const uint16_t* r1 = r0 + 128;
             uint16_t* row = dst + (size_t)y * stride;
             for (int x = 0; x < MUSIC_CW; x++) {
-                int sx = x * 64 / MUSIC_CW;
-                row[x] = g_music_cover565[sy * 64 + sx];
+                int x0 = s_x0[x], xw = s_xw[x];
+                uint16_t p00 = r0[x0], p10 = r0[x0 + 1], p01 = r1[x0], p11 = r1[x0 + 1];
+                int r00 = p00 >> 11, g00 = (p00 >> 5) & 63, b00 = p00 & 31;
+                int r10 = p10 >> 11, g10 = (p10 >> 5) & 63, b10 = p10 & 31;
+                int r01 = p01 >> 11, g01 = (p01 >> 5) & 63, b01 = p01 & 31;
+                int r11 = p11 >> 11, g11 = (p11 >> 5) & 63, b11 = p11 & 31;
+                int rt = r00 + (((r10 - r00) * xw) >> 8), rb = r01 + (((r11 - r01) * xw) >> 8);
+                int gt = g00 + (((g10 - g00) * xw) >> 8), gb = g01 + (((g11 - g01) * xw) >> 8);
+                int bt = b00 + (((b10 - b00) * xw) >> 8), bb = b01 + (((b11 - b01) * xw) >> 8);
+                int r = rt + (((rb - rt) * yw) >> 8);
+                int g = gt + (((gb - gt) * yw) >> 8);
+                int b = bt + (((bb - bt) * yw) >> 8);
+                row[x] = (uint16_t)((r << 11) | (g << 5) | b);
             }
         }
     } else {
@@ -3129,6 +3158,32 @@ static void fmt_mmss(uint32_t ms, char* out, size_t sz) {
     snprintf(out, sz, "%02lu:%02lu", (unsigned long)(s / 60u), (unsigned long)(s % 60u));
 }
 
+// 估算 16px SmoothFont 文本宽度（中文约 16px，ASCII 平均 9px），超宽切平滑循环滚动
+static int music_est_text_w(const char* s) {
+    if (!s) return 0;
+    int w = 0;
+    const char* p = s;
+    while (*p) {
+        uint32_t cp = utf8_next(&p);
+        if (cp == '\r' || cp == '\n') continue;
+        w += (cp < 128) ? 9 : 16;
+    }
+    return w;
+}
+
+static void music_set_full_label(lv_obj_t* lab, const char* txt, int box_w) {
+    if (!lab || !txt) return;
+    if (strcmp(lv_label_get_text(lab), txt) == 0) return;
+    lv_label_set_text(lab, txt);
+    if (music_est_text_w(txt) > box_w - 8) {
+        lv_label_set_long_mode(lab, LV_LABEL_LONG_SCROLL_CIRCULAR);
+        lv_obj_set_style_text_align(lab, LV_TEXT_ALIGN_LEFT, 0);
+    } else {
+        lv_label_set_long_mode(lab, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(lab, LV_TEXT_ALIGN_CENTER, 0);
+    }
+}
+
 static void music_redraw(void) {
     bool disp_playing = g_music_playing;
     uint32_t new_acc = music_compute_accent();
@@ -3136,7 +3191,7 @@ static void music_redraw(void) {
     g_music_accent_hex = new_acc;
 
     uint32_t csig = g_music_has_cover ? 1u : 0u;
-    for (int i = 0; i < 64 * 64; i += 97) csig = csig * 131u + g_music_cover565[i];
+    for (int i = 0; i < 128 * 128; i += 193) csig = csig * 131u + g_music_cover565[i];
     if (g_music_has_cover || csig != s_last_cover_sig || acc_chg) {
         s_last_cover_sig = csig;
         music_draw_cover_px();
@@ -3167,8 +3222,8 @@ static void music_redraw(void) {
         set_label_if_changed(g_music_src_lbl, disp_playing ? "手机播放中 · 遥控" : "手机媒体 · 遥控");
         lv_obj_set_style_text_color(g_music_src_lbl, lv_color_hex(disp_playing ? MC_ICE : MC_QUIET), 0);
     }
-    set_label_if_changed(g_music_title_c, g_music_title[0] ? g_music_title : "未播放音乐");
-    set_label_if_changed(g_music_artist_c, g_music_artist[0] ? g_music_artist : "连接手机音乐 App 后自动同步封面与歌词");
+    music_set_full_label(g_music_title_c, g_music_title[0] ? g_music_title : "未播放音乐", 280);
+    music_set_full_label(g_music_artist_c, g_music_artist[0] ? g_music_artist : "连接手机音乐 App 后自动同步封面与歌词", 280);
     const char* lyr = g_music_lyric[0] ? g_music_lyric : "歌词来自手机媒体会话 / 通知栏歌词";
     set_label_if_changed(g_music_lyric_c, lyr);
     if (g_music_lyric_c) lv_obj_set_style_text_color(g_music_lyric_c, lv_color_hex(g_music_lyric[0] ? 0xBFE3FFu : MC_QUIET), 0);
@@ -3330,7 +3385,7 @@ static void build_music_layer(lv_obj_t* scr) {
     lv_obj_add_event_cb(g_music_like_btn, on_heart_draw, LV_EVENT_DRAW_MAIN, nullptr);
 
     // 歌名 / 歌手 / 歌词玻璃卡（全部 SmoothFont）
-    g_music_title_c = mu_lbl(g_music_layer, 20, 224, 280, 32, "", MC_WHITE, &nav_smooth_22, true, false);
+    g_music_title_c = mu_lbl(g_music_layer, 20, 224, 280, 32, "", MC_WHITE, &nav_smooth_16, true, false);
     g_music_artist_c = mu_lbl(g_music_layer, 20, 256, 280, 24, "", MC_QUIET, &nav_smooth_16, true, false);
     g_music_state_c = nullptr;
 
@@ -6425,7 +6480,7 @@ static void process_request(int fd, const char* req, int req_len) {
             const char* clp = strstr(req, "Content-Length:");
             if (!clp) clp = strstr(req, "content-length:");
             if (clp) { long cl = atol(clp + 15); if (cl >= 0 && cl < blen) blen = (int)cl; }
-            if (blen >= 8 && blen <= 32768) nav_ble_handle_music_payload((const uint8_t*)(req + hdr_len), blen);
+            if (blen >= 8 && blen <= 45056) nav_ble_handle_music_payload((const uint8_t*)(req + hdr_len), blen);
         }
         char r[512];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true}", CORS_HDR);
