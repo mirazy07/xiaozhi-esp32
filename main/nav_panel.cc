@@ -1091,11 +1091,12 @@ static uint32_t map_mix_hex(uint32_t a, uint32_t b, int wa) {
 // 半透明毛玻璃圆角底座：LVGL 原生 alpha 混合 + 精细柔和边界 + 锁定 PRESSED 样式
 static lv_obj_t* glass_style(lv_obj_t* o, uint32_t bg, uint32_t border, int radius, lv_opa_t bg_opa) {
     if (!o) return nullptr;
+    (void)bg_opa; // 3.5B 普通 LCD 像素密度低，取消半透明透底，统一实色曜石黑卡片提升文字对比度
     lv_obj_set_style_bg_color(o, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_opa(o, bg_opa, 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(o, 1, 0);
     lv_obj_set_style_border_color(o, lv_color_hex(border), 0);
-    lv_obj_set_style_border_opa(o, LV_OPA_40, 0);
+    lv_obj_set_style_border_opa(o, LV_OPA_80, 0);
     lv_obj_set_style_pad_all(o, 0, 0);
     lv_obj_set_style_radius(o, radius, 0);
     lv_obj_set_style_shadow_width(o, 0, 0);
@@ -1103,7 +1104,7 @@ static lv_obj_t* glass_style(lv_obj_t* o, uint32_t bg, uint32_t border, int radi
     lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_bg_color(o, lv_color_hex(bg), LV_STATE_PRESSED);
-    lv_obj_set_style_bg_opa(o, bg_opa, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, LV_STATE_PRESSED);
     lv_obj_set_style_border_color(o, lv_color_hex(border), LV_STATE_PRESSED);
     lv_obj_set_style_border_width(o, 1, LV_STATE_PRESSED);
     lv_obj_set_style_radius(o, radius, LV_STATE_PRESSED);
@@ -1803,8 +1804,8 @@ static void draw_lane_bar_overlay(lv_layer_t* layer, const lv_area_t& area, cons
     int pw = cnt * cw + 16;
     int32_t ax = (int32_t)((float)area.x1 + ((float)lv_area_get_width(&area) - (float)pw) * 0.5f);
     int32_t ay = (int32_t)((float)area.y1 + (float)lv_area_get_height(&area) - 136.0f); // y=344..390，位于 ETA 条正上方
-    map_fill_rect(layer, ax, ay, pw, 46, 22, MC_GRAF, LV_OPA_90);
-    map_fill_rect(layer, ax + 1, ay + 1, pw - 2, 44, 21, 0x0B1018u, LV_OPA_90);
+    map_fill_rect(layer, ax, ay, pw, 46, 22, MC_GRAF, LV_OPA_COVER);
+    map_fill_rect(layer, ax + 1, ay + 1, pw - 2, 44, 21, 0x0B1018u, LV_OPA_COVER);
     for (int i = 0; i < cnt; i++) {
         uint8_t c = s_lane_code[i];
         bool rec = (c & 0x80) != 0;
@@ -3658,7 +3659,7 @@ static void build_music_layer(lv_obj_t* scr) {
     g_music_src_lbl = mu_lbl(g_music_layer, 34, 12, 136, 28, "手机媒体 · 遥控", MC_ICE, &nav_smooth_16, false, false);
     g_music_vol_lbl = mu_lbl(g_music_layer, 166, 12, 100, 28, "音量 --", MC_QUIET, &nav_smooth_12, false, true);
     g_music_close_btn = mu_circle_btn(g_music_layer, 274, 8, 36, 0x101722u, MC_GRAF, 1);
-    lv_obj_set_style_bg_opa(g_music_close_btn, LV_OPA_80, 0);
+    lv_obj_set_style_bg_opa(g_music_close_btn, LV_OPA_COVER, 0);
     make_vec_icon(g_music_close_btn, 10, 10, 16, 16, 8, MC_WHITE);
 
     // 黑胶底座大圆 + 圆角封面外框（封面主色呼吸描边）
@@ -3673,7 +3674,7 @@ static void build_music_layer(lv_obj_t* scr) {
 
     // 暂停时封面中央半透明圆底播放三角（播放时自动隐藏）
     g_mu_cover_play_wrap = mu_circle_btn(g_music_cover_ring, 60, 60, 52, 0x05080Eu, 0xFFFFFFu, 1);
-    lv_obj_set_style_bg_opa(g_mu_cover_play_wrap, LV_OPA_70, 0);
+    lv_obj_set_style_bg_opa(g_mu_cover_play_wrap, LV_OPA_COVER, 0);
     lv_obj_set_style_border_opa(g_mu_cover_play_wrap, LV_OPA_40, 0);
     make_vec_icon(g_mu_cover_play_wrap, 13, 11, 28, 28, 6, 0xFFFFFFu);
     lv_obj_add_flag(g_mu_cover_play_wrap, LV_OBJ_FLAG_HIDDEN);
@@ -3965,7 +3966,7 @@ static void update_nav_widgets(const NavData& d) {
         }
         if (g_map_3d_btn) {
             lv_obj_set_style_bg_color(g_map_3d_btn, lv_color_hex(g_map_3d ? MP.route : 0x0B1018u), 0);
-            lv_obj_set_style_bg_opa(g_map_3d_btn, LV_OPA_90, 0);
+            lv_obj_set_style_bg_opa(g_map_3d_btn, LV_OPA_COVER, 0);
             lv_obj_set_style_bg_color(g_map_3d_btn, lv_color_hex(g_map_3d ? MP.route : 0x0B1018u), LV_STATE_PRESSED);
             lv_obj_set_style_border_color(g_map_3d_btn, lv_color_hex(g_map_3d ? MP.route : MC_GRAF), 0);
         }
