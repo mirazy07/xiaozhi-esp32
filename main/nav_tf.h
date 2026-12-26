@@ -99,7 +99,7 @@ void nav_badge_set_active(int slot0);
 void nav_badge_delete_slot(int slot0);       // 删除指定槽位图片与 TF 卡文件
 bool nav_badge_ui_open_state(void);          // 由 nav_panel.cc 实现：徽章页当前是否在前台
 int  nav_badge_next_filled(int slot0, int dir);// 找下一个有图槽位（dir=+1/-1），无图返回 -1
-bool nav_badge_copy_px(int slot0, uint16_t* dst, int dst_stride_px); // 拷贝 240x240 RGB565
+bool nav_badge_copy_px(int slot0, uint16_t* dst, int dst_stride_px, int out_w = 240, int out_h = 240); // 缩放拷贝 RGB565
 uint32_t nav_badge_rev(void);                  // 图像/槽位变化版本号
 bool nav_badge_slide_enabled(void);
 void nav_badge_set_slide(bool on);

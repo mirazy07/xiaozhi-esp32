@@ -1621,10 +1621,10 @@ refresh(false); setInterval(()=>refresh(false), 8000);
 </script></body></html>
 )HTML";
 
-// ===================== 电子徽章（6 槽 240x240 RGB565） =====================
+// ===================== 电子徽章（6 槽 320x320 RGB565，全屏 1:1 高清） =====================
 #define BD_SLOTS 6
-#define BD_W 240
-#define BD_H 240
+#define BD_W 320
+#define BD_H 320
 
 static uint16_t* s_bd_px[BD_SLOTS] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 static bool s_bd_has[BD_SLOTS] = {false, false, false, false, false, false};
@@ -1669,7 +1669,7 @@ static int bd_pick_filled_locked(void) {
     return s_bd_active;
 }
 
-// 解码 JPEG 并 cover-fit 到 240x240；成功后替换槽位像素（原图保持不动直到解码成功）
+// 解码 JPEG 并 cover-fit 到 320x320；成功后替换槽位像素（原图保持不动直到解码成功）
 static bool bd_decode_store(int slot0, const uint8_t* jpg, size_t jlen, bool make_active, bool save_sd, bool* sd_written) {
     if (sd_written) *sd_written = false;
     if (slot0 < 0 || slot0 >= BD_SLOTS || !jpg || jlen < 128 || jlen > 4 * 1024 * 1024) return false;
@@ -1835,14 +1835,41 @@ int nav_badge_next_filled(int slot0, int dir) {
     return found;
 }
 
-bool nav_badge_copy_px(int slot0, uint16_t* dst, int dst_stride_px) {
-    if (!dst || dst_stride_px < BD_W || slot0 < 0 || slot0 >= BD_SLOTS) return false;
+bool nav_badge_copy_px(int slot0, uint16_t* dst, int dst_stride_px, int out_w, int out_h) {
+    if (!dst || dst_stride_px < out_w || out_w <= 0 || out_h <= 0 || slot0 < 0 || slot0 >= BD_SLOTS) return false;
     ensure_bd_sync();
     if (xSemaphoreTake(s_bd_mu, pdMS_TO_TICKS(60)) != pdTRUE) return false;
     bool ok = false;
     if (s_bd_has[slot0] && s_bd_px[slot0]) {
         const uint16_t* sp = s_bd_px[slot0];
-        for (int y = 0; y < BD_H; y++) memcpy(dst + y * dst_stride_px, sp + y * BD_W, BD_W * sizeof(uint16_t));
+        if (out_w == BD_W && out_h == BD_H) {
+            for (int y = 0; y < BD_H; y++) memcpy(dst + y * dst_stride_px, sp + y * BD_W, BD_W * sizeof(uint16_t));
+        } else {
+            // 双线性缩放（主框 240x240 下采样保持锐利，避免最近邻锯齿）
+            for (int y = 0; y < out_h; y++) {
+                float fy = ((float)y + 0.5f) * (float)BD_H / (float)out_h - 0.5f;
+                int y0 = (int)floorf(fy); if (y0 < 0) y0 = 0;
+                int y1 = y0 + 1; if (y1 >= BD_H) y1 = BD_H - 1;
+                float wy = fy - (float)y0; if (wy < 0.0f) wy = 0.0f; if (wy > 1.0f) wy = 1.0f;
+                uint16_t* drow = dst + (size_t)y * dst_stride_px;
+                const uint16_t* r0 = sp + (size_t)y0 * BD_W;
+                const uint16_t* r1 = sp + (size_t)y1 * BD_W;
+                for (int x = 0; x < out_w; x++) {
+                    float fx = ((float)x + 0.5f) * (float)BD_W / (float)out_w - 0.5f;
+                    int x0 = (int)floorf(fx); if (x0 < 0) x0 = 0;
+                    int x1 = x0 + 1; if (x1 >= BD_W) x1 = BD_W - 1;
+                    float wx = fx - (float)x0; if (wx < 0.0f) wx = 0.0f; if (wx > 1.0f) wx = 1.0f;
+                    uint16_t c00 = r0[x0], c10 = r0[x1], c01 = r1[x0], c11 = r1[x1];
+                    int r = (int)(((c00 >> 11) * (1 - wx) + (c10 >> 11) * wx) * (1 - wy)
+                                + ((c01 >> 11) * (1 - wx) + (c11 >> 11) * wx) * wy + 0.5f);
+                    int g = (int)((((c00 >> 5) & 63) * (1 - wx) + ((c10 >> 5) & 63) * wx) * (1 - wy)
+                                + (((c01 >> 5) & 63) * (1 - wx) + ((c11 >> 5) & 63) * wx) * wy + 0.5f);
+                    int b = (int)(((c00 & 31) * (1 - wx) + (c10 & 31) * wx) * (1 - wy)
+                                + ((c01 & 31) * (1 - wx) + (c11 & 31) * wx) * wy + 0.5f);
+                    drow[x] = (uint16_t)((r << 11) | (g << 5) | b);
+                }
+            }
+        }
         ok = true;
     }
     xSemaphoreGive(s_bd_mu);
