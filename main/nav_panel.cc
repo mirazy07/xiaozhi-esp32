@@ -8305,7 +8305,7 @@ static void settings_poll(lv_timer_t* /*timer*/) {
 // 480x320 横屏：顶部深色状态卡（时钟 + TF/WiFi 状态），4x2 共 8 个独立功能卡片单元
 // ---------------------------------------------------------------------------
 static const char* LCH_LABELS[8] = {
-    "小智AI", "音乐", "徽章", "导航", "设置", "AI监控", "收音机", "高德导航"
+    "小智AI", "音乐", "徽章", "导航", "设置", "AI监控", "收音机", "仪表盘"
 };
 static const char* LCH_EN[8] = {
     "XIAOZHI", "MUSIC", "BADGE", "NAV", "SETTING", "AI MON", "RADIO", "ROUTE"
@@ -10345,9 +10345,8 @@ static void route_picker_refresh_view(void) {
 
 static void open_route_picker_page(void) {
     // 选路线/选方案全部在手机 APP 完成，副屏不再呈现路线选择页
-    // 开发板彻底取消选路入口：第 8 格改为一键反推手机拉起高德导航并开启镜像
-    rp_send_req("AMAP|");
-    rp_set_status_local("已通知手机拉起高德导航");
+    // 开发板彻底取消选路入口（选路只在手机 APP 完成），函数保留仅为旧引用兼容，空操作
+    return;
     return;
     nav_settings_set(false);
     close_info_panel();
@@ -10917,8 +10916,8 @@ static void launch_app_by_index(int id) {
     case 6: // 本机 Wi-Fi 网络收音机（MicroMkr 布局）
         open_radio_page();
         break;
-    case 7: // 选路线 / 周边快捷服务（无收藏）
-        open_route_picker_page();
+    case 7: // 仪表盘（大字车速/海拔/航向），与第 4 格地图导航区分，开发板无选路入口
+        open_dash_page();
         break;
     }
 }
