@@ -188,7 +188,31 @@ static lv_obj_t* g_ai_test_btn = nullptr;
 static lv_obj_t* g_lch_loc_pill = nullptr;
 static char g_ai_url[160] = "http://192.168.88.51:8765/api/summary";
 static uint32_t g_ai_test_until_ms = 0;
+// AI 任务页（0=用量总览 1=任务进行；参考 dust365/claude_claw 的 Approval/Stop 状态机）
+static lv_obj_t* g_ai_task_layer = nullptr;
+static lv_obj_t* g_ai_task_banner = nullptr;
+static lv_obj_t* g_ai_task_banner_lbl = nullptr;
+static lv_obj_t* g_ai_task_name = nullptr;
+static lv_obj_t* g_ai_task_model = nullptr;
+static lv_obj_t* g_ai_task_pct = nullptr;
+static lv_obj_t* g_ai_task_bar = nullptr;
+static lv_obj_t* g_ai_task_hint = nullptr;
+static lv_obj_t* g_ai_task_to_usage_btn = nullptr;
+static lv_obj_t* g_ai_task_back_btn = nullptr;
+static lv_obj_t* g_ai_task_test_btn = nullptr;
+static int g_ai_page_idx = 1; // 默认进入「任务进行」页，左右滑或点「用量」切到 Token 总览
+static volatile int s_ai_task_state = 0;   // 0=空闲 1=待确认(橙闪) 2=进行中 3=完成(绿)
+static volatile int s_ai_task_pct = 0;     // 0..100
+static char s_ai_task_name[64] = "暂无进行中的任务";
+static char s_ai_task_model[48] = "WorkBuddy";
+static uint32_t s_ai_task_stamp_ms = 0;
+static volatile bool s_ai_task_popup_pending = false;
 static void open_ai_page(void);
+static void close_ai_page(void);
+static void ai_ui_tick(void);
+static void ai_task_show_page(int idx);
+static void ai_task_ui_tick(uint32_t now);
+static void ai_task_apply_http(int state, int pct, const char* name, const char* model, bool popup);
 static void close_ai_page(void);
 static void ai_ui_tick(void);
 static void ai_request_fetch(bool force);
@@ -5296,19 +5320,28 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                     badge_handle_tap(s_sx, s_sy);
                 }
             } else if (g_ai_open) {
-                int adx = s_lx - s_sx; if (adx < 0) adx = -adx;
-                int ady = s_ly - s_sy; if (ady < 0) ady = -ady;
+                int ddx = s_lx - s_sx, ddy = s_ly - s_sy;
+                int adx = ddx < 0 ? -ddx : ddx;
+                int ady = ddy < 0 ? -ddy : ddy;
                 if (s_moved && ady > 56 && ady > adx) {
                     close_ai_page();
                     go_launcher_home();
+                } else if (s_moved && adx > 60 && adx > ady) {
+                    ai_task_show_page(1 - g_ai_page_idx);
                 } else if (!s_moved) {
-                    if (obj_hit(g_ai_back_btn, s_sx, s_sy, 8)) {
+                    if (obj_hit(g_ai_back_btn, s_sx, s_sy, 8) ||
+                        obj_hit(g_ai_task_back_btn, s_sx, s_sy, 8)) {
                         close_ai_page();
                         go_launcher_home();
+                    } else if (obj_hit(g_ai_task_to_usage_btn, s_sx, s_sy, 8)) {
+                        ai_task_show_page(0);
+                    } else if (obj_hit(g_ai_test_btn, s_sx, s_sy, 10)) {
+                        ai_task_show_page(1);
                     } else if (obj_hit(g_ai_refresh_btn, s_sx, s_sy, 10)) {
                         ai_request_fetch(true);
-                    } else if (obj_hit(g_ai_test_btn, s_sx, s_sy, 10)) {
+                    } else if (obj_hit(g_ai_task_test_btn, s_sx, s_sy, 10)) {
                         g_ai_test_until_ms = now_ms() + 6000u;
+                        ai_task_ui_tick(now_ms());
                     }
                 }
             } else if (info_vis) {
@@ -6549,7 +6582,7 @@ static void process_request(int fd, const char* req, int req_len) {
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
             "\"dev_state\":%d,\"map_th\":%d,\"ui_light\":%d,\"xiao_status\":\"%s\",\"heap\":%u,\"time_ok\":%d,\"mc\":%d,\"ml\":%d,"
-            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"wcond\":\"%s\",\"wloc\":\"%s\",\"wlmk\":\"%s\",\"wlsrc\":\"%s\",\"icdr\":%d,\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"m3d\":%d,\"ai_open\":%d,\"nst\":%d%s}",
+            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"wcond\":\"%s\",\"wloc\":\"%s\",\"wlmk\":\"%s\",\"wlsrc\":\"%s\",\"icdr\":%d,\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"m3d\":%d,\"ai_open\":%d,\"ai_task\":%d,\"ai_task_pct\":%d,\"ai_page\":%d,\"nst\":%d%s}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
             (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
@@ -6558,9 +6591,43 @@ static void process_request(int fd, const char* req, int req_len) {
             xs, (unsigned)esp_get_free_heap_size(), (int)time_ok,
             (int)g_music_has_cover, (int)strlen(g_music_lyric),
             (unsigned long)g_ui_hb, ac, mqtt_cfg, ws_cfg, (unsigned long)nav_lcd_flush_timeouts(), ou,
-            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, wcs, wlocs, wlms, wls, icdr, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_map_3d, (int)g_ai_open, (int)g_nav_init_stage, tf_f);
+            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, wcs, wlocs, wlms, wls, icdr, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_map_3d, (int)g_ai_open, (int)s_ai_task_state, (int)s_ai_task_pct, g_ai_page_idx, (int)g_nav_init_stage, tf_f);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
+        return;
+    }
+
+    if (strncmp(req, "GET /aitask", 11) == 0 || strncmp(req, "POST /aitask", 12) == 0) {
+        char ev[64] = {0}, nm[96] = {0}, md[64] = {0}, stb[16] = {0}, pcb[16] = {0};
+        query_param(req, "event", ev, sizeof(ev));
+        query_param(req, "state", stb, sizeof(stb));
+        query_param(req, "pct", pcb, sizeof(pcb));
+        query_param(req, "name", nm, sizeof(nm));
+        query_param(req, "model", md, sizeof(md));
+        int state = stb[0] ? atoi(stb) : -1;
+        int pct = pcb[0] ? atoi(pcb) : -1;
+        if (state < 0) {
+            if (strstr(ev, "PermissionRequest") || strstr(ev, "Elicitation") ||
+                strstr(ev, "approval") || strstr(ev, "confirm")) state = 1;
+            else if (strstr(ev, "TaskCompleted") || strstr(ev, "Stop") || strstr(ev, "done")) state = 3;
+            else if (strstr(ev, "TaskCreated") || strstr(ev, "PreToolUse") || strstr(ev, "PostToolUse") ||
+                     strstr(ev, "working")) state = 2;
+            else state = 0;
+        }
+        if (state == 3 && pct < 0) pct = 100;
+        if (state == 2 && pct < 0) pct = 50;
+        if (state == 1 && pct < 0) pct = s_ai_task_pct;
+        if (state == 0) pct = 0;
+        bool popup = (query_int(req, "popup", 1) != 0);
+        ai_task_apply_http(state, pct, nm, md, popup);
+        static EXT_RAM_BSS_ATTR char atb[512];
+        int n = snprintf(atb, sizeof(atb),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
+            "{\"ok\":true,\"state\":%d,\"pct\":%d,\"ai_page\":%d,\"popup\":%d}",
+            CORS_HDR, (int)s_ai_task_state, (int)s_ai_task_pct, g_ai_page_idx,
+            (int)(s_ai_task_popup_pending ? 1 : 0));
+        if (n < 0 || n >= (int)sizeof(atb)) n = (int)sizeof(atb) - 1;
+        send_all_blocking(fd, atb, n);
         return;
     }
 
@@ -8092,6 +8159,10 @@ static void rebuild_all_layers_for_theme(int W, int H) {
     if (g_info_layer) { lv_obj_delete(g_info_layer); g_info_layer = nullptr; }
     close_ai_page();
     if (g_ai_layer) { lv_obj_delete(g_ai_layer); g_ai_layer = nullptr; }
+    if (g_ai_task_layer) { lv_obj_delete(g_ai_task_layer); g_ai_task_layer = nullptr; }
+    g_ai_task_banner = g_ai_task_banner_lbl = g_ai_task_name = g_ai_task_model = nullptr;
+    g_ai_task_pct = g_ai_task_bar = g_ai_task_hint = nullptr;
+    g_ai_task_to_usage_btn = g_ai_task_back_btn = g_ai_task_test_btn = nullptr;
     g_ai_dot = g_ai_upd_lbl = g_ai_hm_obj = nullptr;
     g_ai_back_btn = g_ai_refresh_btn = g_ai_test_btn = nullptr;
     g_lch_loc_pill = nullptr;
@@ -8849,7 +8920,7 @@ static void build_ai_layer(lv_obj_t* scr) {
     set_label_font(title, &nav_smooth_16, 30);
     lv_label_set_long_mode(title, LV_LABEL_LONG_CLIP);
 
-    g_ai_test_btn = ai_make_btn(g_ai_layer, 256, 10, 80, 30, MC_AMBER, "测试告警", MC_AMBER);
+    g_ai_test_btn = ai_make_btn(g_ai_layer, 256, 10, 80, 30, MC_ICE, "任务", MC_ICE);
     g_ai_refresh_btn = ai_make_btn(g_ai_layer, 342, 10, 60, 30, MC_ICE, "刷新", MC_ICE);
     g_ai_back_btn = ai_make_btn(g_ai_layer, 408, 10, 62, 30, MC_GRAF, "返回", MC_WHITE);
 
@@ -8938,6 +9009,89 @@ static void build_ai_layer(lv_obj_t* scr) {
     lv_obj_add_flag(g_ai_layer, LV_OBJ_FLAG_HIDDEN);
 }
 
+// 任务进行页：任务名 / 所在模型 / 进度百分比 / 待确认橙闪 / 完成绿
+static void build_ai_task_layer(lv_obj_t* scr) {
+    if (g_ai_task_layer || !scr) return;
+    g_ai_task_layer = make_rect_simple(scr, 0, 0, 480, 320, 0x06090Fu, 0);
+    lv_obj_add_event_cb(g_ai_task_layer, on_glow_bg_draw, LV_EVENT_DRAW_MAIN, nullptr);
+    lv_obj_add_flag(g_ai_task_layer, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t* dot = make_rect_simple(g_ai_task_layer, 14, 19, 10, 10, MC_AMBER, LV_RADIUS_CIRCLE);
+    lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t* title = moto_make_cjk(g_ai_task_layer, 32, 9, 216, 30, "AI 任务监控 · 进行中", MC_WHITE, 0x06090Fu,
+                                    false, true, nullptr, nullptr);
+    set_label_font(title, &nav_smooth_16, 30);
+    lv_label_set_long_mode(title, LV_LABEL_LONG_CLIP);
+    g_ai_task_to_usage_btn = ai_make_btn(g_ai_task_layer, 256, 10, 80, 30, MC_ICE, "用量", MC_ICE);
+    g_ai_task_test_btn = ai_make_btn(g_ai_task_layer, 342, 10, 60, 30, MC_AMBER, "测试", MC_AMBER);
+    g_ai_task_back_btn = ai_make_btn(g_ai_task_layer, 408, 10, 62, 30, MC_GRAF, "返回", MC_WHITE);
+
+    // 状态横幅：待确认=橙色闪烁，完成=绿色
+    g_ai_task_banner = make_rect_simple(g_ai_task_layer, 12, 50, 456, 54, 0x1B2433u, 14);
+    glass_style(g_ai_task_banner, 0x1B2433u, MC_AMBER, 14, LV_OPA_COVER);
+    lv_obj_remove_flag(g_ai_task_banner, LV_OBJ_FLAG_CLICKABLE);
+    g_ai_task_banner_lbl = moto_make_cjk(g_ai_task_banner, 8, 4, 440, 46, "暂无待确认任务", MC_WHITE, 0x1B2433u,
+                                         true, true, nullptr, nullptr);
+    set_label_font(g_ai_task_banner_lbl, &nav_smooth_22, 46);
+
+    // 任务名卡
+    lv_obj_t* nc = make_rect_simple(g_ai_task_layer, 12, 114, 456, 56, 0x0F1520u, 14);
+    glass_style(nc, 0x0F1520u, MC_ICE, 14, LV_OPA_COVER);
+    lv_obj_set_style_border_opa(nc, LV_OPA_60, 0);
+    lv_obj_remove_flag(nc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t* nl = moto_make_cjk(nc, 12, 5, 92, 22, "任务名称", MC_QUIET, 0x0F1520u,
+                                 false, false, nullptr, nullptr);
+    set_label_font(nl, &nav_smooth_16, 22);
+    g_ai_task_name = moto_make_cjk(nc, 12, 27, 430, 26, "暂无进行中的任务", MC_WHITE, 0x0F1520u,
+                                   false, true, nullptr, nullptr);
+    set_label_font(g_ai_task_name, &nav_smooth_22, 26);
+    lv_label_set_long_mode(g_ai_task_name, LV_LABEL_LONG_DOT);
+
+    // 模型卡 + 百分比大字
+    lv_obj_t* mc = make_rect_simple(g_ai_task_layer, 12, 178, 456, 82, 0x0F1520u, 14);
+    glass_style(mc, 0x0F1520u, 0xA78BFAu, 14, LV_OPA_COVER);
+    lv_obj_set_style_border_opa(mc, LV_OPA_60, 0);
+    lv_obj_remove_flag(mc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t* ml = moto_make_cjk(mc, 12, 6, 92, 22, "所在模型", MC_QUIET, 0x0F1520u,
+                                 false, false, nullptr, nullptr);
+    set_label_font(ml, &nav_smooth_16, 22);
+    g_ai_task_model = moto_make_cjk(mc, 12, 30, 300, 28, "WorkBuddy", MC_WHITE, 0x0F1520u,
+                                    false, true, nullptr, nullptr);
+    set_label_font(g_ai_task_model, &nav_smooth_22, 28);
+    lv_label_set_long_mode(g_ai_task_model, LV_LABEL_LONG_DOT);
+    g_ai_task_pct = moto_make_cjk(mc, 326, 10, 118, 44, "0%", MC_WHITE, 0x0F1520u,
+                                  true, true, nullptr, nullptr);
+    set_label_font(g_ai_task_pct, &nav_smooth_40, 44);
+    lv_obj_t* tr = make_rect_simple(mc, 12, 65, 432, 7, 0x202B3Bu, 3);
+    lv_obj_remove_flag(tr, LV_OBJ_FLAG_CLICKABLE);
+    g_ai_task_bar = make_rect_simple(mc, 12, 65, 1, 7, MC_ICE, 3);
+    lv_obj_remove_flag(g_ai_task_bar, LV_OBJ_FLAG_CLICKABLE);
+
+    g_ai_task_hint = moto_make_cjk(g_ai_task_layer, 12, 268, 456, 28,
+                                   "左右滑动或点「用量」切换页面 · 待确认橙闪 / 完成绿", MC_QUIET, 0x06090Fu,
+                                   true, false, nullptr, nullptr);
+    set_label_font(g_ai_task_hint, &nav_smooth_16, 28);
+    lv_obj_add_flag(g_ai_task_layer, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void ai_task_show_page(int idx) {
+    if (idx != 0 && idx != 1) return;
+    g_ai_page_idx = idx;
+    if (g_ai_layer) {
+        if (idx == 0) { lv_obj_remove_flag(g_ai_layer, LV_OBJ_FLAG_HIDDEN); lv_obj_move_to_index(g_ai_layer, -1); }
+        else lv_obj_add_flag(g_ai_layer, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (g_ai_task_layer) {
+        if (idx == 1) {
+            lv_obj_remove_flag(g_ai_task_layer, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_to_index(g_ai_task_layer, -1);
+        } else {
+            lv_obj_add_flag(g_ai_task_layer, LV_OBJ_FLAG_HIDDEN);
+        }
+        ai_task_ui_tick(now_ms());
+    }
+}
+
 static void open_ai_page(void) {
     nav_settings_set(false);
     close_info_panel();
@@ -8952,6 +9106,7 @@ static void open_ai_page(void) {
     lv_obj_t* scr = lv_screen_active();
     apply_home_wallpaper(scr);
     build_ai_layer(scr);
+    build_ai_task_layer(scr);
     if (!g_ai_layer) return;
     if (lv_obj_get_parent(g_ai_layer) != scr) lv_obj_set_parent(g_ai_layer, scr);
     lv_obj_set_size(g_ai_layer, 480, 320);
@@ -8960,21 +9115,95 @@ static void open_ai_page(void) {
     lv_obj_remove_flag(g_ai_layer, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_to_index(g_ai_layer, -1);
     lv_obj_invalidate(g_ai_layer);
+    ai_task_show_page(g_ai_page_idx);
     ai_request_fetch(!s_ai.valid);
 }
 
 static void close_ai_page(void) {
     g_ai_open = false;
     if (g_ai_layer) lv_obj_add_flag(g_ai_layer, LV_OBJ_FLAG_HIDDEN);
+    if (g_ai_task_layer) lv_obj_add_flag(g_ai_task_layer, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void ai_task_ui_tick(uint32_t now) {
+    if (!g_ai_task_layer) return;
+    int st = s_ai_task_state;
+    int pct = s_ai_task_pct;
+    if (st < 0) st = 0;
+    if (st > 3) st = 3;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    bool test_alert = (now < g_ai_test_until_ms);
+    bool flash = (st == 1 || test_alert) && ((now / 550u) % 2u == 0u);
+    uint32_t bg = (st == 1 || test_alert) ? (flash ? 0xFF9F1Cu : 0x3A2408u)
+               : (st == 3 ? 0x16803Cu : (st == 2 ? 0x122B44u : 0x1B2433u));
+    uint32_t bd = (st == 1 || test_alert) ? 0xFFB300u : (st == 3 ? 0x22C55Eu : (st == 2 ? MC_ICE : MC_AMBER));
+    if (g_ai_task_banner) {
+        lv_obj_set_style_bg_color(g_ai_task_banner, lv_color_hex(bg), 0);
+        lv_obj_set_style_border_color(g_ai_task_banner, lv_color_hex(bd), 0);
+        lv_obj_set_style_border_width(g_ai_task_banner, (st == 1 || test_alert || st == 3) ? 2 : 1, 0);
+    }
+    const char* btxt = (st == 1 || test_alert) ? "有任务需要我来确认"
+                    : (st == 3 ? "任务已完成" : (st == 2 ? "任务进行中" : "暂无待确认任务"));
+    set_label_if_changed(g_ai_task_banner_lbl, btxt);
+    set_label_if_changed(g_ai_task_name, s_ai_task_name);
+    set_label_if_changed(g_ai_task_model, s_ai_task_model);
+    char pb[16];
+    snprintf(pb, sizeof(pb), "%d%%", pct);
+    set_label_if_changed(g_ai_task_pct, pb);
+    if (g_ai_task_bar) {
+        int w = pct * 432 / 100;
+        lv_obj_set_width(g_ai_task_bar, w > 0 ? w : 1);
+        lv_obj_set_style_bg_color(g_ai_task_bar,
+            lv_color_hex(st == 1 || test_alert ? 0xFFB300u : (st == 3 ? 0x22C55Eu : MC_ICE)), 0);
+        lv_obj_set_style_bg_opa(g_ai_task_bar, w > 0 ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    }
+}
+
+static void ai_task_apply_http(int state, int pct, const char* name, const char* model, bool popup) {
+    if (state < 0) state = 0;
+    if (state > 3) state = 3;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (state == 3 && pct < 100) pct = 100;
+    s_ai_task_state = state;
+    s_ai_task_pct = pct;
+    if (name && name[0]) snprintf(s_ai_task_name, sizeof(s_ai_task_name), "%.63s", name);
+    if (model && model[0]) snprintf(s_ai_task_model, sizeof(s_ai_task_model), "%.47s", model);
+    s_ai_task_stamp_ms = now_ms();
+    if (popup && (state == 1 || state == 3)) {
+        g_ai_page_idx = 1;
+        s_ai_task_popup_pending = true;
+    }
+    ai_task_ui_tick(s_ai_task_stamp_ms);
 }
 
 static void ai_ui_tick(void) {
+    // 待确认 / 完成事件自动弹到 AI 监控任务页（语音交互或导航中不打断，结束后弹）
+    if (s_ai_task_popup_pending) {
+        if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle &&
+            !g_portrait_on && !g_music_open && !g_rad_open) {
+            s_ai_task_popup_pending = false;
+            g_ai_page_idx = 1;
+            open_ai_page();
+        }
+    }
     if (!g_ai_open || !g_ai_layer) return;
     if (g_portrait_on || g_set_open || g_music_open || g_weather_open) {
         close_ai_page();
         return;
     }
     uint32_t now = now_ms();
+    if (g_ai_page_idx == 1) {
+        ai_task_ui_tick(now);
+        static uint32_t s_last_task_top_ms = 0;
+        if (now - s_last_task_top_ms > 450u) {
+            s_last_task_top_ms = now;
+            if (g_ai_task_layer && lv_obj_get_parent(g_ai_task_layer) == lv_screen_active())
+                lv_obj_move_to_index(g_ai_task_layer, -1);
+        }
+        return;
+    }
     static uint32_t s_last_top_ms = 0, s_last_lbl_ms = 0;
     static int s_last_blink_key = -1;
 
