@@ -480,7 +480,7 @@ static volatile uint32_t g_music_last_ms = 0;
 static char      g_music_title[81] = "";
 static char      g_music_artist[61] = "";
 static char      g_music_lyric[121] = "";
-static uint16_t  g_music_cover565[64 * 64];
+static EXT_RAM_BSS_ATTR uint16_t g_music_cover565[64 * 64];
 
 // ---- MOTO 开源矢量 UI（kBlack/kWhite/kIce/kGraphite）专用控件句柄与前置声明 ----
 static lv_obj_t* g_set_close_btn = nullptr;
@@ -1815,7 +1815,7 @@ static void __attribute__((unused)) moto_draw_lyric(uint16_t* dst, int stride, i
 
 // ---- 纯矢量图标（LV_EVENT_DRAW_MAIN 原生 lv_draw_*，带抗锯齿与圆角线帽） ----
 struct VecIconCfg { int id; uint32_t hex; uint32_t bg_hex; };
-static VecIconCfg s_vec_cfg[512];
+static EXT_RAM_BSS_ATTR VecIconCfg s_vec_cfg[512];
 static int s_vec_cfg_cnt = 0;
 
 static void vline_seg(lv_layer_t* layer, lv_color_t col, int width,
@@ -5036,7 +5036,7 @@ static const char WIFI_CFG_HTML[] = R"html(<!doctype html><html lang="zh-CN"><he
 
 static void __attribute__((noinline)) handle_wifi_api(int fd, const char* req) {
     static char body[2048];
-    static char r[2400];
+    static EXT_RAM_BSS_ATTR char r[2400];
     if (strncmp(req, "GET /api/wifi/scan", 18) == 0) {
         snprintf(body, sizeof(body), "{\"ok\":true,\"scanning\":true,\"aps\":[]}");
         if (s_wifi_scan_state == 2) {
@@ -5863,7 +5863,7 @@ void nav_panel_ble_areas(const uint8_t* b, int len) {
     int cnt = b[0];
     if (cnt > MAP_MAX_AREAS) cnt = MAP_MAX_AREAS;
     int pos = 1;
-    static MapArea tmp[MAP_MAX_AREAS];
+    static EXT_RAM_BSS_ATTR MapArea tmp[MAP_MAX_AREAS];
     int good = 0;
     for (int i = 0; i < cnt && pos + 2 <= len; i++) {
         int kind = b[pos++];

@@ -249,6 +249,51 @@ def _patch_mqtt_publish_diag() -> None:
             else:
                 print("[MQPUB] WARN pub anchor missing in esp_mqtt.cc")
 
+
+def _patch_mqtt_live_stage_and_retry() -> None:
+    import glob
+    # A) Update g_mqtt_diag_stage on live MQTT events (so stage reflects current state, not sticky history)
+    mc = glob.glob("managed_components/*esp-ml307*/src/esp/esp_mqtt.cc")
+    if mc:
+        mp = Path(mc[0])
+        ms = mp.read_text(encoding="utf-8")
+        if "g_mqtt_diag_stage" in ms and "NAV_LIVE_MQTT_STAGE" not in ms:
+            ok_c = "case MQTT_EVENT_CONNECTED:" in ms
+            ok_d = "case MQTT_EVENT_DISCONNECTED:" in ms
+            if ok_c and ok_d:
+                ms = ms.replace("case MQTT_EVENT_CONNECTED:", "case MQTT_EVENT_CONNECTED:/n        g_mqtt_diag_stage = 4; /* NAV_LIVE_MQTT_STAGE */", 1)
+                ms = ms.replace("case MQTT_EVENT_DISCONNECTED:", "case MQTT_EVENT_DISCONNECTED:/n        g_mqtt_diag_stage = 3;", 1)
+                mp.write_text(ms, encoding="utf-8")
+                print("[MLIVE] live mqtt stage patch applied OK")
+            else:
+                print("[MLIVE] WARN MQTT event case labels missing")
+        else:
+            print("[MLIVE] skip stage patch (already patched or extern missing)")
+
+    # B) Retry transient MQTT zero-write (poll timeout) instead of immediately aborting connection
+    cands = glob.glob("managed_components/*/mqtt_client.c")
+    for c in cands:
+        p = Path(c)
+        txt = p.read_text(encoding="utf-8")
+        if "esp_mqtt_write(esp_mqtt_client_handle_t" not in txt or "mqtt_publish_fragmented" not in txt:
+            continue
+        if "nav_zero_retries" in txt:
+            print("[MLIVE] write retry already patched")
+            break
+        head_old = "static esp_err_t esp_mqtt_write(esp_mqtt_client_handle_t client, const mqtt_message_t *message)\n{\n    int wlen = 0, widx = 0, len = message->length;\n\n    while (len > 0) {"
+        head_new = "static esp_err_t esp_mqtt_write(esp_mqtt_client_handle_t client, const mqtt_message_t *message)\n{\n    int wlen = 0, widx = 0, len = message->length;\n    int nav_zero_retries = 0;\n\n    while (len > 0) {"
+        z_old = "        if (wlen == 0) {\n            ESP_LOGE(TAG, \"Writing didn't complete in specified timeout: errno=%d\", errno);\n            return ESP_ERR_TIMEOUT;\n        }"
+        z_new = "        if (wlen == 0) {\n            ESP_LOGW(TAG, \"Writing poll timeout: retry %d\", nav_zero_retries);\n            if (++nav_zero_retries <= 4) {\n                vTaskDelay(pdMS_TO_TICKS(120));\n                continue;\n            }\n            ESP_LOGE(TAG, \"Writing didn't complete in specified timeout: errno=%d\", errno);\n            return ESP_ERR_TIMEOUT;\n        }"
+        if head_old in txt and z_old in txt:
+            txt = txt.replace(head_old, head_new, 1).replace(z_old, z_new, 1)
+            if '#include "freertos/task.h"' not in txt and '#include "freertos/FreeRTOS.h"' not in txt:
+                txt = '#include "freertos/FreeRTOS.h"\n#include "freertos/task.h"\n' + txt
+            p.write_text(txt, encoding="utf-8")
+            print("[MLIVE] esp_mqtt_write timeout retry patch applied OK")
+        else:
+            print("[MLIVE] WARN mqtt write anchors missing (head=%s, zero=%s)" % (head_old in txt, z_old in txt))
+        break
+
 def _run_idf(*args: str, preview: bool = False) -> None:
     command = _get_idf_command()
     if preview:
@@ -1904,6 +1949,7 @@ def build_board(
         _patch_wifi_station_scan_share()
         _patch_ml307_net_diag()
         _patch_mqtt_publish_diag()
+        _patch_mqtt_live_stage_and_retry()
         _run_idf("build", preview=preview)
 
         # merge-bin

@@ -330,7 +330,7 @@ void nav_ble_handle_music_payload(const uint8_t* p, int len) {
     memcpy(title, p + pos, tl); title[tl] = '\0'; pos += tl;
     memcpy(artist, p + pos, al); artist[al] = '\0'; pos += al;
     memcpy(lyric, p + pos, ll); lyric[ll] = '\0'; pos += ll;
-    static uint16_t cover[64 * 64];
+    static EXT_RAM_BSS_ATTR uint16_t cover[64 * 64];
     const uint16_t* cov = nullptr;
     if ((flags & 0x02) && pos + 64 * 64 * 2 <= len) {
         for (int i = 0; i < 64 * 64; i++) cover[i] = rd_u16(p + pos + i * 2);

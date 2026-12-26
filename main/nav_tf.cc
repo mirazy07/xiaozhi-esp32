@@ -6,6 +6,7 @@ extern "C" void nav_diag_mark(int step, uint32_t arg);
 #include <esp_log.h>
 #include <esp_err.h>
 #include <esp_heap_caps.h>
+#include <esp_attr.h>
 #include <esp_timer.h>
 
 #include <dirent.h>
@@ -81,9 +82,9 @@ static std::atomic<bool> g_sd_ok{false};
 static uint32_t g_sd_free_mb = 0;
 static uint32_t g_sd_total_mb = 0;
 
-static TfTrack g_songs[TF_MAX_SONGS];
+static EXT_RAM_BSS_ATTR TfTrack g_songs[TF_MAX_SONGS];
 static int g_n_songs = 0;
-static TfPic g_pics[TF_MAX_PICS];
+static EXT_RAM_BSS_ATTR TfPic g_pics[TF_MAX_PICS];
 static int g_n_pics = 0;
 
 // 播放控制原子状态
