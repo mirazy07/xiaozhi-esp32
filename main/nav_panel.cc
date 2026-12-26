@@ -236,6 +236,7 @@ static int s_pending_push_target = 0;  // 1=设置从右滑入 2=音乐从左滑
 static void push_layer_from(lv_obj_t* o, int from_x, int from_y);
 static void on_glow_bg_draw(lv_event_t* e);
 static void cycle_map_theme(void);
+static void badge_refresh_view(void);
 static void enter_portrait();
 static void leave_portrait();
 static lv_obj_t* glass_style(lv_obj_t* o, uint32_t bg, uint32_t border, int radius, lv_opa_t bg_opa);
