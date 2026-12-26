@@ -304,6 +304,11 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
         nav_panel_ble_route_opts(p, (int)len);
         return;
     }
+    if (type == 0x22) {
+        // 来电横幅（空串清除）
+        nav_panel_set_call_banner((const char*)p, (int)len);
+        return;
+    }
 }
 
 // 副屏 → 手机 分片 Notify（支持任意 MTU，保持同一 seq 与递增 off）

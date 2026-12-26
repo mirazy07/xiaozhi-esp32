@@ -211,6 +211,7 @@ static void open_route_picker_page(void);
 static void close_route_picker_page(void);
 static void route_picker_tick(void);
 static void route_picker_handle_tap(int x, int y);
+static void call_banner_tick(void);
 static lv_obj_t* g_speed_bar_fill = nullptr;
 static lv_obj_t* g_lch_date_lbl = nullptr;
 static lv_obj_t* g_lch_dot = nullptr;
@@ -5924,6 +5925,7 @@ static uint32_t nav_get_boot_cnt(void) {
 static void http_routeopts_apply(const uint8_t* b, int len);
 static int http_routeopts_count(void);
 static void http_routeopts_status(int* cnt, int* sel, int* mode, char* req_s, size_t rsz, uint32_t* seq);
+void nav_panel_set_call_banner(const char* txt, int len);
 
 static const char* json_val_start(const char* body, const char* key) {
     if (!body || !key || !key[0]) return nullptr;
@@ -6432,6 +6434,39 @@ static void process_request(int fd, const char* req, int req_len) {
             CORS_HDR, rc_cnt);
         if (n < 0 || n >= (int)sizeof(rpo)) n = (int)sizeof(rpo) - 1;
         send_all_blocking(fd, rpo, n);
+        return;
+    }
+
+    if (strncmp(req, "GET /call", 9) == 0) {
+        char tb[120] = {0};
+        if (query_int(req, "clear", 0) == 1) nav_panel_set_call_banner("", 0);
+        else if (query_param(req, "text", tb, sizeof(tb))) nav_panel_set_call_banner(tb, (int)strlen(tb));
+        for (char* p = tb; *p; ++p) if (*p == '"' || *p == '\\') *p = ' ';
+        char cr[384];
+        int n = snprintf(cr, sizeof(cr), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"call\":\"%s\"}", CORS_HDR, tb);
+        if (n < 0 || n >= (int)sizeof(cr)) n = (int)sizeof(cr) - 1;
+        send_all_blocking(fd, cr, n);
+        return;
+    }
+    if (strncmp(req, "POST /call", 10) == 0) {
+        char cb[192] = {0};
+        const char* hdr_end = strstr(req, "\r\n\r\n");
+        if (hdr_end) {
+            int blen = req_len - (int)((hdr_end + 4) - req);
+            if (blen < 0) blen = 0;
+            if (blen > 170) blen = 170;
+            memcpy(cb, hdr_end + 4, (size_t)blen);
+            cb[blen] = '\0';
+        }
+        if (cb[0] == '{') {
+            char tx[128] = {0};
+            if (json_get_str(cb, "text", tx, sizeof(tx))) nav_panel_set_call_banner(tx, (int)strlen(tx));
+            else if (json_get_int(cb, "clear", 0) == 1) nav_panel_set_call_banner("", 0);
+        } else if (cb[0]) {
+            nav_panel_set_call_banner(cb, (int)strlen(cb));
+        }
+        const char* ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true}";
+        send_all_blocking(fd, ok, (int)strlen(ok));
         return;
     }
 
@@ -9401,6 +9436,71 @@ static void launch_app_by_index(int id) {
     }
 }
 
+static portMUX_TYPE s_call_mux = portMUX_INITIALIZER_UNLOCKED;
+static char s_call_txt[96] = "";
+static volatile bool s_call_dirty = false;
+static uint32_t s_call_expire_ms = 0;
+
+void nav_panel_set_call_banner(const char* txt, int len) {
+    char tmp[96] = {0};
+    if (txt && len > 0) {
+        int n = len < 88 ? len : 88;
+        while (n > 0 && ((uint8_t)txt[n - 1] & 0xC0) == 0x80) n--;
+        memcpy(tmp, txt, (size_t)n);
+        tmp[n] = '\0';
+    }
+    portENTER_CRITICAL(&s_call_mux);
+    strncpy(s_call_txt, tmp, sizeof(s_call_txt) - 1);
+    s_call_txt[sizeof(s_call_txt) - 1] = '\0';
+    s_call_expire_ms = (tmp[0] && now_ms() != 0) ? (now_ms() + 60000u) : 0;
+    portEXIT_CRITICAL(&s_call_mux);
+    s_call_dirty = true;
+}
+
+static lv_obj_t* g_call_bar = nullptr;
+static lv_obj_t* g_call_lbl = nullptr;
+static void call_banner_tick(void) {
+    uint32_t now = now_ms();
+    char cur[96];
+    portENTER_CRITICAL(&s_call_mux);
+    strncpy(cur, s_call_txt, sizeof(cur) - 1); cur[sizeof(cur) - 1] = '\0';
+    if (cur[0] && s_call_expire_ms != 0 && (int32_t)(now - s_call_expire_ms) > 0) {
+        s_call_txt[0] = '\0';
+        s_call_expire_ms = 0;
+        cur[0] = '\0';
+    }
+    portEXIT_CRITICAL(&s_call_mux);
+
+    static char s_shown[96] = "";
+    if (strcmp(cur, s_shown) != 0) {
+        strncpy(s_shown, cur, sizeof(s_shown) - 1); s_shown[sizeof(s_shown) - 1] = '\0';
+        if (cur[0]) {
+            lv_obj_t* scr = lv_screen_active();
+            if (!g_call_bar) {
+                g_call_bar = make_rect_simple(scr, 60, 6, 360, 34, 0xB91C1Cu, 17);
+                moto_style_obj(g_call_bar, 0xB91C1Cu, 0xFFD23Fu, 2, 17);
+                g_call_lbl = moto_make_cjk(g_call_bar, 6, 1, 348, 32, cur, 0xFFFFFFu, 0xB91C1Cu, true, true, nullptr, nullptr);
+                lv_obj_remove_flag(g_call_bar, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+            } else {
+                if (lv_obj_get_parent(g_call_bar) != scr) lv_obj_set_parent(g_call_bar, scr);
+                lv_obj_set_pos(g_call_bar, 60, 6);
+                lv_obj_set_size(g_call_bar, 360, 34);
+            }
+            set_label_if_changed(g_call_lbl, cur);
+            lv_obj_remove_flag(g_call_bar, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_to_index(g_call_bar, -1);
+        } else if (g_call_bar) {
+            lv_obj_add_flag(g_call_bar, LV_OBJ_FLAG_HIDDEN);
+        }
+    } else if (g_call_bar && cur[0]) {
+        static uint32_t s_cb_raise = 0;
+        if (now - s_cb_raise > 500u) {
+            s_cb_raise = now;
+            if (lv_obj_get_parent(g_call_bar) == lv_screen_active()) lv_obj_move_to_index(g_call_bar, -1);
+        }
+    }
+}
+
 static void lch_poll_body(void) {
     int cmd = g_req_lch_cmd.exchange(0);
     if (cmd == 1) go_launcher_home();
@@ -9411,6 +9511,7 @@ static void lch_poll_body(void) {
     ai_ui_tick();
     radio_ui_tick();
     route_picker_tick();
+    call_banner_tick();
 
     bool ev = g_req_chat_ev.exchange(false);
     if (ev && !g_portrait_on && !g_set_open && !g_music_open && !g_music_manual && !nav_tf_gallery_open() &&

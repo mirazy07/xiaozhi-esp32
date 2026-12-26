@@ -47,6 +47,8 @@ void nav_panel_ble_ui_cmd(uint8_t cmd);
 void nav_ble_send_panel_req(const char* utf8);
 // 手机下发选路线候选压缩包（BLE type=0x21，58 字节），由 nav_panel.cc 实现
 void nav_panel_ble_route_opts(const uint8_t* p, int len);
+// 手机下发来电横幅（BLE type=0x22，UTF-8 字符串；空字符串清除横幅）
+void nav_panel_set_call_banner(const char* txt, int len);
 
 // BLE 生命周期与诊断
 void nav_ble_init(void);
