@@ -73,6 +73,12 @@ static volatile uint32_t g_ui_hb = 0;
 #include <cmath>
 #include <string>
 
+// Unified button UI palette (defined at top so every UI section can use)
+#define UI_BTN_BG_HEX 0x0E1A28u
+#define UI_BTN_BD_HEX 0x2E8CB8u
+#define UI_BTN_RAD 10
+
+
 extern "C" {
 extern const lv_img_dsc_t g_nav_wallpaper_dsc;   // nav_wallpaper.c
 }
@@ -9235,9 +9241,6 @@ static void on_ai_heatmap_draw(lv_event_t* e) {
 }
 
 // 全站统一按钮外观规范：曜石蓝黑底 + 统一青蓝边框 + 圆角 10 + 白字居中（相同字数按钮由调用处给相同宽高）
-#define UI_BTN_BG_HEX   0x0E1A28u
-#define UI_BTN_BD_HEX   0x2E8CB8u
-#define UI_BTN_RAD      10
 
 static lv_obj_t* ai_make_btn(lv_obj_t* parent, int x, int y, int w, int h,
                              uint32_t border, const char* txt, uint32_t fg) {
