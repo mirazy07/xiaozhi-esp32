@@ -299,6 +299,61 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
         if (len >= 5) nav_panel_ble_cfg(p);
         return;
     }
+    if (type == 0x21) {
+        // 选路线候选包：[ver,count,sel,mode] + count * 18B（最多 3 条）
+        nav_panel_ble_route_opts(p, (int)len);
+        return;
+    }
+}
+
+// 副屏 → 手机 分片 Notify（支持任意 MTU，保持同一 seq 与递增 off）
+static void ble_send_chunked(uint8_t type, const uint8_t* payload, uint16_t plen) {
+    if (!payload || plen == 0) return;
+    if (s_ble_tx_mtx == nullptr) s_ble_tx_mtx = xSemaphoreCreateRecursiveMutexStatic(&s_ble_tx_mtx_buf);
+    xSemaphoreTakeRecursive(s_ble_tx_mtx, portMAX_DELAY);
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || !s_tx_subscribed) {
+        xSemaphoreGiveRecursive(s_ble_tx_mtx);
+        return;
+    }
+    int max_frame = (int)s_mtu - 3;
+    if (max_frame > 512) max_frame = 512;
+    if (max_frame < 20) max_frame = 20;
+    int chunk = max_frame - 12;
+    uint16_t seq = s_tx_seq++;
+    if (s_tx_seq == 0) s_tx_seq = 1;
+    uint16_t off = 0;
+    while (off < plen) {
+        uint16_t n = (uint16_t)((plen - off) > (uint16_t)chunk ? (uint16_t)chunk : (plen - off));
+        uint8_t frame[12 + 512];
+        uint16_t flen = (uint16_t)(12 + n);
+        frame[0] = 0xB7; frame[1] = 1; frame[2] = type;
+        frame[3] = (uint8_t)(((off == 0) ? 1 : 0) | ((off + n == plen) ? 2 : 0));
+        wr_u16(frame + 4, seq);
+        wr_u16(frame + 6, off);
+        wr_u16(frame + 8, plen);
+        memcpy(frame + 10, payload + off, n);
+        wr_u16(frame + 10 + n, crc16_ccitt(frame, 10 + n));
+        struct os_mbuf* om = ble_hs_mbuf_from_flat(frame, flen);
+        if (om) {
+            int rc = ble_gatts_notify_custom(s_conn_handle, s_tx_val_handle, om);
+            if (rc != 0) ESP_LOGD(TAG, "notify chunk rc=%d", rc);
+        }
+        off = (uint16_t)(off + n);
+        if (off < plen) {
+            xSemaphoreGiveRecursive(s_ble_tx_mtx);
+            vTaskDelay(pdMS_TO_TICKS(12));
+            xSemaphoreTakeRecursive(s_ble_tx_mtx, portMAX_DELAY);
+            if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || !s_tx_subscribed) break;
+        }
+    }
+    xSemaphoreGiveRecursive(s_ble_tx_mtx);
+}
+
+void nav_ble_send_panel_req(const char* utf8) {
+    if (!utf8) return;
+    size_t n = strlen(utf8);
+    if (n > 180) n = 180;
+    ble_send_chunked(0x20, (const uint8_t*)utf8, (uint16_t)n);
 }
 
 void nav_ble_send_music_cmd(uint8_t cmd) {

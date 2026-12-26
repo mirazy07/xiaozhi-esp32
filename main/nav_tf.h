@@ -47,6 +47,41 @@ bool nav_tf_handle_http(int fd, const char* req, int req_len);
 void nav_tf_status_fields(char* out, int out_sz);
 void nav_tf_refresh_theme(void);
 
+// ---- Wi-Fi 网络收音机 / MP3 播客引擎（引擎在 nav_tf.cc，UI 在 nav_panel.cc）----
+// 铁律：音乐页副屏绝不外放歌曲；本机喇叭只在用户主动进收音机/播客页点播放时使用。
+// 小智语音交互/OTA（DeviceState != kDeviceStateIdle）或退出收音机页立即停流让出声卡。
+typedef struct {
+    char name[80];
+    char url[256];
+    char tag[16];
+    int dur_s;     // 播客已知总时长（秒）；0 表示直播或未知
+    bool is_pod;   // true 表示 MP3 文件播客（支持进度显示与 Range 断点续播）
+} NavRadioStation;
+#define NAV_RADIO_BUILTIN_COUNT 10
+
+int nav_radio_station_count(void);
+const NavRadioStation* nav_radio_station(int idx);
+int nav_radio_cur_index(void);        // -1 表示正在播放通过 URL 下发的临时单集
+const char* nav_radio_cur_name(void);
+const char* nav_radio_cur_tag(void);
+bool nav_radio_wants_play(void);
+bool nav_radio_is_playing(void);
+bool nav_radio_is_busy(void);
+const char* nav_radio_status_text(void);
+int nav_radio_bitrate_kbps(void);
+uint32_t nav_radio_pos_ms(void);
+uint32_t nav_radio_dur_ms(void);
+bool nav_radio_is_pod(void);
+void nav_radio_play_pause(void);
+void nav_radio_play_index(int idx);
+void nav_radio_prev(void);
+void nav_radio_next(void);
+void nav_radio_set_want_play(bool on);
+void nav_radio_stop_for_voice(void);  // 立即停流让出小智音频通道
+void nav_radio_play_custom(const char* url, const char* name, int dur_s, bool is_pod);
+int  nav_radio_set_podcasts(const NavRadioStation* items, int count); // 手机 RSS 解析后批量推送
+void nav_radio_init_engine(void);     // 幂等创建后台流任务
+
 // ---- 由 nav_panel.cc 实现的桥接函数（供 nav_tf.cc 调用）----
 void nav_music_open_manual_bridge(void);
 void nav_music_close_all_bridge(void);
