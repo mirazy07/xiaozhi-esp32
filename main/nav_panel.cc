@@ -10775,6 +10775,24 @@ static void wmo_to_cond_icon(int code, bool is_day, const char** cond_out, int* 
     *cond_out = c; *icon_out = ic;
 }
 
+// 手机 APP 推送天气时不覆盖其天气/地名，仅独立补拉一次地形海拔，保证首页海拔始终有值
+static void board_self_elevation_fetch(float lat, float lon) {
+    if (s_wx_elev_ok || (lat == 0.0f && lon == 0.0f)) return;
+    char url[384];
+    snprintf(url, sizeof(url),
+             "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m&forecast_days=1",
+             lat, lon);
+    char* body = https_get_psram(url, 9000, nullptr);
+    if (!body) return;
+    float elev_f = json_get_float(body, "elevation", -99999.0f);
+    if (elev_f > -1000.0f && elev_f < 9000.0f) {
+        s_wx_elev_m = (int)lroundf(elev_f);
+        s_wx_elev_ok = true;
+        ESP_LOGI(TAG, "elev-only ok: %d m", s_wx_elev_m);
+    }
+    heap_caps_free(body);
+}
+
 static bool board_self_weather_fetch(float lat, float lon) {
     if (lat == 0.0f && lon == 0.0f) return false;
     char url[512];
@@ -10862,7 +10880,7 @@ static bool board_self_weather_fetch(float lat, float lon) {
 }
 
 static void nav_loc_weather_task(void* /*arg*/) {
-    uint32_t last_geo_try = 0, last_wx_try = 0;
+    uint32_t last_geo_try = 0, last_wx_try = 0, last_elev_try = 0;
     char last_ssid[33] = {0};
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(4000));
@@ -10895,6 +10913,11 @@ static void nav_loc_weather_task(void* /*arg*/) {
         }
 
         now = now_ms();
+        if (!s_wx_elev_ok && (s_self_lat != 0.0f || s_self_lon != 0.0f)
+            && (last_elev_try == 0 || now - last_elev_try > 120000u || force)) {
+            last_elev_try = now;
+            board_self_elevation_fetch(s_self_lat, s_self_lon);
+        }
         bool ext_wx_fresh = (s_ext_wx_ms != 0 && (now - s_ext_wx_ms) < 10 * 60 * 1000u);
         bool wx_due = (!g_w.valid || now - last_wx_try > 15 * 60 * 1000u) || (force && !ext_wx_fresh);
         if (wx_due && (last_wx_try == 0 || now - last_wx_try > 60000u || force)) {
