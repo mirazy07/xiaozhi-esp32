@@ -268,7 +268,7 @@ struct WeatherState {
     int min_mm10[4];
     int h_hour[5], h_icon[5], h_temp_c10[5], h_prob[5];
     int alert_lvl;             // 0无官方预警 1蓝 2黄 3橙 4红
-    char cond[16];
+    char cond[24];
     char alert_title[64];
     char alert_text[180];
     uint32_t upd_ms;
@@ -570,7 +570,55 @@ static void settings_set_bri_pct(int pct);
 // ---------------------------------------------------------------------------
 // 极简 JSON 取字段（扁平字段，零堆分配）
 // ---------------------------------------------------------------------------
+static int hex4_val(const char* p) {
+    int v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return -1;
+        v = (v << 4) | d;
+    }
+    return v;
+}
+
+static size_t utf8_put_cp(char* out, size_t cap, size_t i, unsigned cp) {
+    unsigned char b[4]; int n = 0;
+    if (cp < 0x80) { b[n++] = (unsigned char)cp; }
+    else if (cp < 0x800) { b[n++] = 0xC0 | (cp >> 6); b[n++] = 0x80 | (cp & 0x3F); }
+    else if (cp < 0x10000) { b[n++] = 0xE0 | (cp >> 12); b[n++] = 0x80 | ((cp >> 6) & 0x3F); b[n++] = 0x80 | (cp & 0x3F); }
+    else { b[n++] = 0xF0 | (cp >> 18); b[n++] = 0x80 | ((cp >> 12) & 0x3F); b[n++] = 0x80 | ((cp >> 6) & 0x3F); b[n++] = 0x80 | (cp & 0x3F); }
+    if (i + (size_t)n >= cap) return i;
+    for (int k = 0; k < n; k++) out[i++] = (char)b[k];
+    return i;
+}
+
+// Decode any remaining literal \uXXXX sequences in a buffer (handles double-escaped JSON from Tasker etc.)
+static void decode_residual_u_escapes(char* s, size_t cap) {
+    size_t n = strlen(s);
+    if (n < 6) return;
+    char tmp[192];
+    if (cap > sizeof(tmp)) cap = sizeof(tmp);
+    size_t j = 0;
+    for (size_t i = 0; i < n && j + 1 < cap; ) {
+        if (s[i] == '\\' && i + 5 < n && s[i+1] == 'u') {
+            int cp = hex4_val(s + i + 2);
+            if (cp >= 0 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+                j = utf8_put_cp(tmp, cap, j, (unsigned)cp);
+                i += 6;
+                continue;
+            }
+        }
+        tmp[j++] = s[i++];
+    }
+    tmp[j] = '\0';
+    memcpy(s, tmp, j + 1);
+}
+
 static void json_get_str(const char* json, const char* key, char* out, size_t cap) {
+    if (cap == 0) return;
     out[0] = '\0';
     char pat[40];
     snprintf(pat, sizeof(pat), "\"%s\"", key);
@@ -583,8 +631,44 @@ static void json_get_str(const char* json, const char* key, char* out, size_t ca
     if (*p != '"') return;
     ++p;
     size_t i = 0;
-    while (*p && *p != '"' && i + 1 < cap) out[i++] = *p++;
+    while (*p) {
+        if (*p == '"') break;
+        unsigned cp = 0;
+        size_t adv = 1;
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '\\' && p[1]) {
+            char e = p[1];
+            adv = 2;
+            if (e == '"' || e == '\\' || e == '/') cp = (unsigned char)e;
+            else if (e == 'n') cp = '\n';
+            else if (e == 'r') cp = '\r';
+            else if (e == 't') cp = '\t';
+            else if (e == 'b') cp = 8;
+            else if (e == 'f') cp = 12;
+            else if (e == 'u') {
+                int v = hex4_val(p + 2);
+                if (v < 0) { cp = '?'; }
+                else {
+                    cp = (unsigned)v;
+                    adv = 6;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && p[6] == '\\' && p[7] == 'u') {
+                        int v2 = hex4_val(p + 8);
+                        if (v2 >= 0xDC00 && v2 <= 0xDFFF) {
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (v2 - 0xDC00u));
+                            adv = 12;
+                        }
+                    }
+                }
+            } else { cp = (unsigned char)e; }
+        } else {
+            cp = ch;
+        }
+        p += adv;
+        if (cp < 0x20) cp = ' ';
+        i = utf8_put_cp(out, cap, i, cp);
+    }
     out[i] = '\0';
+    decode_residual_u_escapes(out, cap);
 }
 
 static const char* find_val(const char* json, const char* key) {
@@ -4511,7 +4595,7 @@ static void weather_store_from_ble(const uint8_t* b, int len) {
     }
     nw.alert_lvl = rd16(b + 60);
     if (nw.alert_lvl > 4) nw.alert_lvl = 0;
-    memcpy(nw.cond, b + 62, sizeof(nw.cond) - 1); nw.cond[sizeof(nw.cond) - 1] = '\0';
+    memcpy(nw.cond, b + 62, 15); nw.cond[15] = '\0';
     memcpy(nw.alert_title, b + 78, sizeof(nw.alert_title) - 1); nw.alert_title[sizeof(nw.alert_title) - 1] = '\0';
     memcpy(nw.alert_text, b + 142, sizeof(nw.alert_text) - 1); nw.alert_text[sizeof(nw.alert_text) - 1] = '\0';
     utf8_trim_partial(nw.cond);
@@ -5126,7 +5210,18 @@ static void process_request(int fd, const char* req, int req_len) {
         nav_tf_status_fields(tf_f, sizeof(tf_f));
         const char* xraw = nav_xiaozhi_real_status();
         if (!xraw || !xraw[0]) xraw = nav_xiaozhi_status_text();
-        char xs[64], ac[16], ou[48];
+        char xs[64], ac[16], ou[48], wcs[28];
+        {
+            portENTER_CRITICAL(&g_w_lock);
+            int wi = 0;
+            for (int k = 0; k < (int)sizeof(g_w.cond) - 1 && wi < (int)sizeof(wcs) - 1; k++) {
+                char ch = g_w.cond[k];
+                if (ch == '\0') break;
+                wcs[wi++] = (ch < 32 || ch == '"' || ch == '\\') ? ' ' : ch;
+            }
+            wcs[wi] = '\0';
+            portEXIT_CRITICAL(&g_w_lock);
+        }
         int xi = 0;
         for (const char* p = xraw; p && *p && xi < (int)sizeof(xs) - 1; ++p) {
             char ch = *p;
@@ -5146,7 +5241,7 @@ static void process_request(int fd, const char* req, int req_len) {
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
             "\"dev_state\":%d,\"map_th\":%d,\"ui_light\":%d,\"xiao_status\":\"%s\",\"heap\":%u,\"time_ok\":%d,\"mc\":%d,\"ml\":%d,"
-            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"nst\":%d%s}",
+            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"wcond\":\"%s\",\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"nst\":%d%s}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
             (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
@@ -5155,7 +5250,7 @@ static void process_request(int fd, const char* req, int req_len) {
             xs, (unsigned)esp_get_free_heap_size(), (int)time_ok,
             (int)g_music_has_cover, (int)strlen(g_music_lyric),
             (unsigned long)g_ui_hb, ac, mqtt_cfg, ws_cfg, (unsigned long)nav_lcd_flush_timeouts(), ou,
-            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_nav_init_stage, tf_f);
+            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, wcs, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_nav_init_stage, tf_f);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;
@@ -6582,13 +6677,13 @@ static void launcher_refresh_status(void) {
     if (g_lch_w_lbl) {
         portENTER_CRITICAL(&g_w_lock);
         bool wok = g_w.valid;
-        char cond[16]; memcpy(cond, g_w.cond, sizeof(cond)); cond[15] = '\0';
+        char cond[24]; memcpy(cond, g_w.cond, sizeof(cond)); cond[23] = '\0';
         int t10 = g_w.temp_c10, hum = g_w.humidity;
         portEXIT_CRITICAL(&g_w_lock);
-        char wb[48];
+        char wb[64];
         if (wok) {
             char tc[12]; snprintf(tc, sizeof(tc), "%d", c10_round_int(t10));
-            snprintf(wb, sizeof(wb), "%.12s %s°·湿%d%%", cond, tc, hum);
+            snprintf(wb, sizeof(wb), "%.20s %s°·湿%d%%", cond, tc, hum);
         } else {
             snprintf(wb, sizeof(wb), "天气同步中…");
         }
