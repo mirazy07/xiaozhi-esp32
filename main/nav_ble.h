@@ -45,8 +45,10 @@ void nav_panel_ble_weather(const uint8_t* b, int len);
 void nav_panel_ble_ui_cmd(uint8_t cmd);
 // 副屏主动上行短指令给手机（BLE type=0x20，UTF-8 字符串，如 "POI|加油站" / "SEL|0" / "START|0|0"）
 void nav_ble_send_panel_req(const char* utf8);
-// 手机下发选路线候选压缩包（BLE type=0x21，58 字节），由 nav_panel.cc 实现
+// 手机下发选路线候选压缩包（BLE type=0x21，58 字节 + 可选目的地名尾段），由 nav_panel.cc 实现
 void nav_panel_ble_route_opts(const uint8_t* p, int len);
+// 手机下发选路线「具体目的地候选列表」（BLE type=0x23，最多 4 项），由 nav_panel.cc 实现
+void nav_panel_ble_poi_list(const uint8_t* p, int len);
 // 手机下发来电横幅（BLE type=0x22，UTF-8 字符串；空字符串清除横幅）
 void nav_panel_set_call_banner(const char* txt, int len);
 

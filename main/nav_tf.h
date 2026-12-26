@@ -57,7 +57,7 @@ typedef struct {
     int dur_s;     // 播客已知总时长（秒）；0 表示直播或未知
     bool is_pod;   // true 表示 MP3 文件播客（支持进度显示与 Range 断点续播）
 } NavRadioStation;
-#define NAV_RADIO_BUILTIN_COUNT 10
+#define NAV_RADIO_BUILTIN_COUNT 27
 
 int nav_radio_station_count(void);
 const NavRadioStation* nav_radio_station(int idx);

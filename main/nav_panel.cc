@@ -5982,6 +5982,11 @@ static uint32_t nav_get_boot_cnt(void) {
 static void http_routeopts_apply(const uint8_t* b, int len);
 static int http_routeopts_count(void);
 static void http_routeopts_status(int* cnt, int* sel, int* mode, char* req_s, size_t rsz, uint32_t* seq);
+static void http_routeopts_pois_info(char* dest, size_t dsz, int* poi_cnt);
+static void http_poilist_apply(const uint8_t* b, int len);
+static int http_poilist_count(void);
+static void rp_set_status_remote(const char* s);
+static void rp_trigger_poi_choice(int idx);
 void nav_panel_set_call_banner(const char* txt, int len);
 
 static void process_request(int fd, const char* req, int req_len) {
@@ -6399,19 +6404,51 @@ static void process_request(int fd, const char* req, int req_len) {
     }
 
     if (strncmp(req, "GET /routeopts", 14) == 0) {
+        char mb[112];
+        if (query_param(req, "msg", mb, sizeof(mb)) && mb[0]) rp_set_status_remote(mb);
+        int poi_test = query_int(req, "poi", -1);
+        if (poi_test >= 0) rp_trigger_poi_choice(poi_test);
         int opn = query_int(req, "open", -1);
         if (opn == 1) g_req_lch_app.store(7);
         else if (opn == 0) g_req_lch_cmd.store(1);
         static EXT_RAM_BSS_ATTR char ro[2048];
         int cnt = 0, lsel = 0, lmode = 0; char req_s[64] = {0}; uint32_t rseq = 0;
         http_routeopts_status(&cnt, &lsel, &lmode, req_s, sizeof(req_s), &rseq);
+        char dest_s[80] = {0}; int p_cnt = 0;
+        http_routeopts_pois_info(dest_s, sizeof(dest_s), &p_cnt);
+        char st_s[96] = {0};
+        portENTER_CRITICAL(&g_rp_mux);
+        rp_strlcpy_utf8(st_s, (int)sizeof(st_s), g_rp_status);
+        portEXIT_CRITICAL(&g_rp_mux);
         for (char* p = req_s; *p; ++p) if (*p == '"' || *p == '\\') *p = ' ';
+        for (char* p = dest_s; *p; ++p) if (*p == '"' || *p == '\\') *p = ' ';
+        for (char* p = st_s; *p; ++p) if (*p == '"' || *p == '\\') *p = ' ';
         int n = snprintf(ro, sizeof(ro),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"open\":%d,\"count\":%d,\"sel\":%d,\"mode\":%d,\"req_seq\":%lu,\"req\":\"%.60s\"}",
-            CORS_HDR, (int)g_rp_open, cnt, g_rp_sel, g_rp_mode, (unsigned long)rseq, req_s);
+            "{\"ok\":true,\"open\":%d,\"count\":%d,\"sel\":%d,\"mode\":%d,\"req_seq\":%lu,\"req\":\"%s\",\"dest\":\"%s\",\"poicnt\":%d,\"status\":\"%s\"}",
+            CORS_HDR, (int)g_rp_open, cnt, g_rp_sel, g_rp_mode, (unsigned long)rseq, req_s, dest_s, p_cnt, st_s);
         if (n < 0 || n >= (int)sizeof(ro)) n = (int)sizeof(ro) - 1;
         send_all_blocking(fd, ro, n);
+        return;
+    }
+
+    if (strncmp(req, "POST /poilist", 13) == 0) {
+        const char* hdr_end = strstr(req, "\r\n\r\n");
+        int pc_cnt = 0;
+        if (hdr_end) {
+            int blen = req_len - (int)((hdr_end + 4) - req);
+            const char* clp = strstr(req, "Content-Length:");
+            if (!clp) clp = strstr(req, "content-length:");
+            if (clp) { long cl = atol(clp + 15); if (cl >= 0 && cl < blen) blen = (int)cl; }
+            if (blen >= 3 && blen <= 230) http_poilist_apply((const uint8_t*)(hdr_end + 4), blen);
+        }
+        pc_cnt = http_poilist_count();
+        static EXT_RAM_BSS_ATTR char plo[512];
+        int n = snprintf(plo, sizeof(plo),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"poicnt\":%d}",
+            CORS_HDR, pc_cnt);
+        if (n < 0 || n >= (int)sizeof(plo)) n = (int)sizeof(plo) - 1;
+        send_all_blocking(fd, plo, n);
         return;
     }
 
@@ -6423,7 +6460,7 @@ static void process_request(int fd, const char* req, int req_len) {
             const char* clp = strstr(req, "Content-Length:");
             if (!clp) clp = strstr(req, "content-length:");
             if (clp) { long cl = atol(clp + 15); if (cl >= 0 && cl < blen) blen = (int)cl; }
-            if (blen >= 4 && blen <= 118) {
+            if (blen >= 4 && blen <= 180) {
                 http_routeopts_apply((const uint8_t*)(hdr_end + 4), blen);
                 rc_cnt = http_routeopts_count();
             }
@@ -8949,8 +8986,10 @@ static void radio_ui_tick(void) {
 // ---------------------------------------------------------------------------
 // 选路线面板（借鉴 StopWatch RoutePicker 与周边快捷服务：无收藏、默认驾车 mode=car）
 // 候选包格式（BLE 0x21 与 HTTP POST /routeopts 共用，二进制小端）：
-//   [ver=1, count(0..3), sel, mode(0车/1骑/2步)] + count * 18B
-//   每条 18B：time_min u16, dist_100m u16, lights u8, n(2..6) u8, n 组 (x,y) 各 1B(0..255 归一化)
+//   [ver=1, count(0..3), sel, mode(0车/1骑/2步)] + count * 18B [+ 可选 dest_len u8 + dest_utf8<=63B]
+// 目的地候选列表（BLE 0x23 / HTTP POST /poilist）：
+//   [ver=1, sel, cnt(1..4)] + 每项 [dist_100m u16, name_len u8, name_utf8<=44B]
+// 手机状态回传：GET /routeopts?msg=<urlencoded>；模拟点选目的地：GET /routeopts?poi=<idx>
 // ---------------------------------------------------------------------------
 struct RpItem {
     int time_min;
@@ -8961,33 +9000,89 @@ struct RpItem {
     char label[24];
 };
 
+struct RpPoiItem {
+    int dist_m;
+    char name[52];
+};
+
 static portMUX_TYPE g_rp_mux = portMUX_INITIALIZER_UNLOCKED;
 static RpItem g_rp_items[3];
 static int g_rp_count = 0;
-static uint8_t g_rp_rx[128];
+static uint8_t g_rp_rx[192];
 static int g_rp_rx_len = 0;
 static std::atomic<bool> g_rp_rx_pending{false};
+static uint8_t g_rp_poi_rx[240];
+static int g_rp_poi_rx_len = 0;
+static std::atomic<bool> g_rp_poi_rx_pending{false};
+static std::atomic<int> g_rp_popup_req{0}; // UI 线程消费：1=弹出目的地选择层，2=收起
+static RpPoiItem g_rp_pois[4];
+static int g_rp_poi_cnt = 0;
+static int g_rp_poi_sel = 0;
+static char g_rp_dest_name[72] = "未设置";
 static char g_rp_req_last[64] = "";
 static uint32_t g_rp_req_seq = 0;
-static char g_rp_status[64] = "周边找地点，或等手机算路";
+static uint32_t g_rp_ver = 1;
+static uint32_t s_rp_wait_ms = 0;
+static char g_rp_status[96] = "点分类找周边，或在手机APP搜目的地";
 
 static lv_obj_t* g_rp_back_btn = nullptr;
 static lv_obj_t* g_rp_mode_btn[3] = {nullptr, nullptr, nullptr};
 static lv_obj_t* g_rp_mode_lbl[3] = {nullptr, nullptr, nullptr};
-static lv_obj_t* g_rp_poi_btn[4] = {nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t* g_rp_poi_btn[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 static lv_obj_t* g_rp_preview = nullptr;
+static lv_obj_t* g_rp_dest_lbl = nullptr;
+static lv_obj_t* g_rp_change_btn = nullptr;
 static lv_obj_t* g_rp_card[3] = {nullptr, nullptr, nullptr};
 static lv_obj_t* g_rp_l1[3] = {nullptr, nullptr, nullptr};
 static lv_obj_t* g_rp_l2[3] = {nullptr, nullptr, nullptr};
 static lv_obj_t* g_rp_start_btn = nullptr;
 static lv_obj_t* g_rp_status_lbl = nullptr;
+static lv_obj_t* g_rp_poi_popup = nullptr;
+static lv_obj_t* g_rp_poi_item_btn[4] = {nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t* g_rp_poi_item_lbl[4] = {nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t* g_rp_poi_close_btn = nullptr;
+static bool s_rp_popup_visible = false;
+
+// 仅在临界区内调用：按 UTF-8 完整码点截断写入，避免半个汉字造成乱码
+static void rp_strlcpy_utf8(char* dst, int cap, const char* src) {
+    if (!dst || cap <= 0) return;
+    int o = 0;
+    if (src) {
+        while (*src) {
+            uint8_t c = (uint8_t)*src;
+            int l = 1;
+            if ((c & 0xE0) == 0xC0) l = 2;
+            else if ((c & 0xF0) == 0xE0) l = 3;
+            else if ((c & 0xF8) == 0xF0) l = 4;
+            if (o + l >= cap) break;
+            for (int k = 0; k < l && src[k]; k++) dst[o++] = src[k];
+            src += l;
+        }
+    }
+    dst[o] = '\0';
+}
+
+static void rp_set_status_local(const char* s) {
+    portENTER_CRITICAL(&g_rp_mux);
+    rp_strlcpy_utf8(g_rp_status, (int)sizeof(g_rp_status), s);
+    g_rp_ver++;
+    portEXIT_CRITICAL(&g_rp_mux);
+}
+
+static void rp_set_status_remote(const char* s) {
+    portENTER_CRITICAL(&g_rp_mux);
+    rp_strlcpy_utf8(g_rp_status, (int)sizeof(g_rp_status), s);
+    s_rp_wait_ms = 0; // 手机已回话，取消等待超时
+    g_rp_ver++;
+    portEXIT_CRITICAL(&g_rp_mux);
+}
 
 static void rp_send_req(const char* s) {
     if (!s || !s[0]) return;
     portENTER_CRITICAL(&g_rp_mux);
-    strncpy(g_rp_req_last, s, sizeof(g_rp_req_last) - 1);
-    g_rp_req_last[sizeof(g_rp_req_last) - 1] = '\0';
+    rp_strlcpy_utf8(g_rp_req_last, (int)sizeof(g_rp_req_last), s);
     g_rp_req_seq++;
+    s_rp_wait_ms = now_ms();
     portEXIT_CRITICAL(&g_rp_mux);
     nav_ble_send_panel_req(s);
 }
@@ -9000,6 +9095,20 @@ static void rp_apply_rx_bytes(const uint8_t* b, int len) {
     int mode = b[3];
     if (mode < 0 || mode > 2) mode = 0;
     if (len < 4 + cnt * 18) return;
+    char new_dest[72];
+    bool has_dest = false;
+    int doff = 4 + cnt * 18;
+    if (doff + 1 <= len) {
+        int dl = b[doff];
+        if (dl >= 0 && dl <= 63 && doff + 1 + dl <= len) {
+            new_dest[0] = '\0';
+            if (dl > 0) {
+                memcpy(new_dest, b + doff + 1, dl);
+                new_dest[dl] = '\0';
+            }
+            if (dl > 0) has_dest = true;
+        }
+    }
     portENTER_CRITICAL(&g_rp_mux);
     for (int i = 0; i < cnt; i++) {
         const uint8_t* q = b + 4 + i * 18;
@@ -9013,8 +9122,7 @@ static void rp_apply_rx_bytes(const uint8_t* b, int len) {
         it->n = (uint8_t)np;
         memcpy(it->xy, q + 6, 12);
         const char* def_lbl[3] = {"智能推荐", "备选方案 2", "备选方案 3"};
-        strncpy(it->label, def_lbl[i], sizeof(it->label) - 1);
-        it->label[sizeof(it->label) - 1] = '\0';
+        rp_strlcpy_utf8(it->label, (int)sizeof(it->label), def_lbl[i]);
     }
     for (int i = cnt; i < 3; i++) memset(&g_rp_items[i], 0, sizeof(g_rp_items[i]));
     g_rp_count = cnt;
@@ -9022,13 +9130,46 @@ static void rp_apply_rx_bytes(const uint8_t* b, int len) {
     if (sel >= cnt && cnt > 0) sel = 0;
     g_rp_sel = sel;
     g_rp_mode = mode;
-    strncpy(g_rp_status, cnt > 0 ? "已收到候选路线" : "手机暂无候选路线", sizeof(g_rp_status) - 1);
-    g_rp_status[sizeof(g_rp_status) - 1] = '\0';
+    if (has_dest) rp_strlcpy_utf8(g_rp_dest_name, (int)sizeof(g_rp_dest_name), new_dest);
+    else if (cnt == 0) rp_strlcpy_utf8(g_rp_dest_name, (int)sizeof(g_rp_dest_name), "未设置");
+    rp_strlcpy_utf8(g_rp_status, (int)sizeof(g_rp_status),
+                    cnt > 0 ? "路线已更新，点右侧卡片选方案" : "手机暂无候选路线");
+    s_rp_wait_ms = 0;
+    g_rp_ver++;
     portEXIT_CRITICAL(&g_rp_mux);
 }
 
+static void poi_list_apply_bytes(const uint8_t* b, int len) {
+    if (!b || len < 3 || b[0] != 1) return;
+    int cnt = b[2];
+    if (cnt > 4) cnt = 4;
+    RpPoiItem tmp[4];
+    memset(tmp, 0, sizeof(tmp));
+    int off = 3;
+    int got = 0;
+    for (int i = 0; i < cnt; i++) {
+        if (off + 3 > len) break;
+        int d100 = (int)(b[off] | (b[off + 1] << 8));
+        int nl = b[off + 2];
+        if (nl > 48 || off + 3 + nl > len) break;
+        tmp[got].dist_m = d100 * 100;
+        memcpy(tmp[got].name, b + off + 3, nl);
+        tmp[got].name[nl] = '\0';
+        got++;
+        off += 3 + nl;
+    }
+    portENTER_CRITICAL(&g_rp_mux);
+    memcpy(g_rp_pois, tmp, sizeof(tmp));
+    g_rp_poi_cnt = got;
+    g_rp_poi_sel = b[1] < got ? b[1] : 0;
+    s_rp_wait_ms = 0;
+    g_rp_ver++;
+    portEXIT_CRITICAL(&g_rp_mux);
+    if (got > 0) g_rp_popup_req.store(1);
+}
+
 void nav_panel_ble_route_opts(const uint8_t* p, int len) {
-    if (!p || len < 4 || len > 118) return;
+    if (!p || len < 4 || len > 180) return;
     portENTER_CRITICAL(&g_rp_mux);
     memcpy(g_rp_rx, p, len);
     g_rp_rx_len = len;
@@ -9036,13 +9177,44 @@ void nav_panel_ble_route_opts(const uint8_t* p, int len) {
     g_rp_rx_pending.store(true);
 }
 
-static void http_routeopts_apply(const uint8_t* b, int len) {
-    rp_apply_rx_bytes(b, len);
+void nav_panel_ble_poi_list(const uint8_t* p, int len) {
+    if (!p || len < 3 || len > 230) return;
+    portENTER_CRITICAL(&g_rp_mux);
+    memcpy(g_rp_poi_rx, p, len);
+    g_rp_poi_rx_len = len;
+    portEXIT_CRITICAL(&g_rp_mux);
+    g_rp_poi_rx_pending.store(true);
 }
+
+// 点选某个目的地候选（UI 触摸与 HTTP ?poi= 测试共用）：立即上行 POI_SEL|i 给手机并本地预显目的地名
+static void rp_trigger_poi_choice(int idx) {
+    char chosen[52] = {0};
+    portENTER_CRITICAL(&g_rp_mux);
+    if (idx < 0 || idx >= g_rp_poi_cnt) { portEXIT_CRITICAL(&g_rp_mux); return; }
+    memcpy(chosen, g_rp_pois[idx].name, sizeof(chosen));
+    chosen[sizeof(chosen) - 1] = '\0';
+    g_rp_poi_sel = idx;
+    rp_strlcpy_utf8(g_rp_dest_name, (int)sizeof(g_rp_dest_name), chosen);
+    portEXIT_CRITICAL(&g_rp_mux);
+    rp_set_status_local("已选该目的地，手机算路中…");
+    char cmd[24];
+    snprintf(cmd, sizeof(cmd), "POI_SEL|%d", idx);
+    rp_send_req(cmd);
+}
+
+static void http_routeopts_apply(const uint8_t* b, int len) { rp_apply_rx_bytes(b, len); }
+static void http_poilist_apply(const uint8_t* b, int len) { poi_list_apply_bytes(b, len); }
 
 static int http_routeopts_count(void) {
     portENTER_CRITICAL(&g_rp_mux);
     int c = g_rp_count;
+    portEXIT_CRITICAL(&g_rp_mux);
+    return c;
+}
+
+static int http_poilist_count(void) {
+    portENTER_CRITICAL(&g_rp_mux);
+    int c = g_rp_poi_cnt;
     portEXIT_CRITICAL(&g_rp_mux);
     return c;
 }
@@ -9053,10 +9225,14 @@ static void http_routeopts_status(int* cnt, int* sel, int* mode, char* req_s, si
     if (sel) *sel = g_rp_sel;
     if (mode) *mode = g_rp_mode;
     if (seq) *seq = g_rp_req_seq;
-    if (req_s && rsz > 0) {
-        strncpy(req_s, g_rp_req_last, rsz - 1);
-        req_s[rsz - 1] = '\0';
-    }
+    if (req_s && rsz > 0) rp_strlcpy_utf8(req_s, (int)rsz, g_rp_req_last);
+    portEXIT_CRITICAL(&g_rp_mux);
+}
+
+static void http_routeopts_pois_info(char* dest, size_t dsz, int* poi_cnt) {
+    portENTER_CRITICAL(&g_rp_mux);
+    if (dest && dsz > 0) rp_strlcpy_utf8(dest, (int)dsz, g_rp_dest_name);
+    if (poi_cnt) *poi_cnt = g_rp_poi_cnt;
     portEXIT_CRITICAL(&g_rp_mux);
 }
 
@@ -9080,8 +9256,8 @@ static void on_rp_preview_draw(lv_event_t* e) {
     if (!layer || !obj) return;
     lv_area_t a;
     lv_obj_get_coords(obj, &a);
-    int bx = a.x1 + 14, by = a.y1 + 14;
-    int bw = lv_area_get_width(&a) - 28, bh = lv_area_get_height(&a) - 28;
+    int bx = a.x1 + 14, by = a.y1 + 36;
+    int bw = lv_area_get_width(&a) - 28, bh = lv_area_get_height(&a) - 50;
 
     RpItem items[3];
     int cnt, sel;
@@ -9139,6 +9315,18 @@ static void on_rp_preview_draw(lv_event_t* e) {
     }
 }
 
+static void rp_set_popup_vis(bool show) {
+    s_rp_popup_visible = show;
+    if (g_rp_poi_popup) {
+        if (show) {
+            lv_obj_remove_flag(g_rp_poi_popup, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_to_index(g_rp_poi_popup, -1);
+        } else {
+            lv_obj_add_flag(g_rp_poi_popup, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
 static void build_route_picker_layer(lv_obj_t* scr) {
     if (g_rp_layer || !scr) return;
     g_rp_layer = make_rect_simple(scr, 0, 0, 480, 320, 0x0B1018u, 0);
@@ -9149,7 +9337,7 @@ static void build_route_picker_layer(lv_obj_t* scr) {
     g_rp_back_btn = make_rect_simple(g_rp_layer, 10, 10, 76, 32, 0x17242Fu, 16);
     moto_style_obj(g_rp_back_btn, 0x17242Fu, 0x2A3A4Eu, 1, 16);
     moto_make_cjk(g_rp_back_btn, 0, 0, 76, 32, "< 桌面", 0xFFFFFFu, 0x17242Fu, true, true, nullptr, nullptr);
-    moto_make_cjk(g_rp_layer, 96, 10, 96, 32, "选路线", MC_ICE, 0x0B1018u, false, true, nullptr, nullptr);
+    moto_make_cjk(g_rp_layer, 96, 10, 88, 32, "选路线", MC_ICE, 0x0B1018u, false, true, nullptr, nullptr);
 
     const char* mnames[3] = {"驾车", "骑行", "步行"};
     for (int m = 0; m < 3; m++) {
@@ -9159,46 +9347,69 @@ static void build_route_picker_layer(lv_obj_t* scr) {
         g_rp_mode_lbl[m] = moto_make_cjk(g_rp_mode_btn[m], 0, 0, 84, 30, mnames[m], MC_SOFT, MC_CARD, true, true, nullptr, nullptr);
     }
 
-    // StopWatch 周边快捷服务（不是收藏夹）：加油站 / 服务区 / 停车场 / 洗手间
-    const char* pnames[4] = {"加油站", "服务区", "停车场", "洗手间"};
-    for (int i = 0; i < 4; i++) {
-        int x = 12 + i * 116;
-        g_rp_poi_btn[i] = make_rect_simple(g_rp_layer, x, 52, 108, 30, 0x13202Eu, 10);
+    // 周边快捷分类（非收藏）：加油站 / 充电站 / 停车场 / 服务区 / 美食 / 洗手间
+    const char* pnames[6] = {"加油站", "充电站", "停车场", "服务区", "美食", "洗手间"};
+    for (int i = 0; i < 6; i++) {
+        int x = 12 + i * 76;
+        g_rp_poi_btn[i] = make_rect_simple(g_rp_layer, x, 52, 72, 30, 0x13202Eu, 10);
         moto_style_obj(g_rp_poi_btn[i], 0x13202Eu, 0x2A3E55u, 1, 10);
-        moto_make_cjk(g_rp_poi_btn[i], 0, 0, 108, 30, pnames[i], MC_SOFT, 0x13202Eu, true, true, nullptr, nullptr);
+        moto_make_cjk(g_rp_poi_btn[i], 0, 0, 72, 30, pnames[i], MC_SOFT, 0x13202Eu, true, true, nullptr, nullptr);
     }
 
-    g_rp_preview = make_rect_simple(g_rp_layer, 12, 90, 248, 168, 0x0C1420u, 14);
+    g_rp_preview = make_rect_simple(g_rp_layer, 12, 90, 248, 162, 0x0C1420u, 14);
     moto_style_obj(g_rp_preview, 0x0C1420u, 0x25364Au, 1, 14);
     lv_obj_add_event_cb(g_rp_preview, on_rp_preview_draw, LV_EVENT_DRAW_MAIN, nullptr);
+    g_rp_dest_lbl = moto_make_cjk(g_rp_preview, 8, 5, 232, 25, "目的地：未设置", MC_ICE, 0x0C1420u, false, true, nullptr, nullptr);
+
+    g_rp_change_btn = make_rect_simple(g_rp_layer, 12, 257, 248, 28, 0x17242Fu, 14);
+    moto_style_obj(g_rp_change_btn, 0x17242Fu, 0x2A3A4Eu, 1, 14);
+    moto_make_cjk(g_rp_change_btn, 0, 0, 248, 28, "换目的地 / 查看候选地点", MC_ICE, 0x17242Fu, true, true, nullptr, nullptr);
 
     for (int i = 0; i < 3; i++) {
         int y = 90 + i * 58;
         g_rp_card[i] = make_rect_simple(g_rp_layer, 270, y, 198, 52, MC_CARD, 12);
         moto_style_obj(g_rp_card[i], MC_CARD, 0x26344Au, 1, 12);
         g_rp_l1[i] = moto_make_cjk(g_rp_card[i], 10, 4, 180, 24, "暂无候选", 0xFFFFFFu, MC_CARD, false, true, nullptr, nullptr);
-        g_rp_l2[i] = moto_make_cjk(g_rp_card[i], 10, 27, 180, 22, "在手机APP发起算路", MC_QUIET, MC_CARD, false, false, nullptr, nullptr);
+        g_rp_l2[i] = moto_make_cjk(g_rp_card[i], 10, 27, 180, 22, "点上方分类或在APP搜", MC_QUIET, MC_CARD, false, false, nullptr, nullptr);
     }
 
-    moto_make_cjk(g_rp_layer, 12, 264, 248, 24, "周边按钮请手机搜附近并算路", MC_QUIET, 0x0B1018u, false, false, nullptr, nullptr);
-    g_rp_status_lbl = moto_make_cjk(g_rp_layer, 12, 288, 248, 26, "等待手机算路…", MC_SOFT, 0x0B1018u, false, true, nullptr, nullptr);
+    g_rp_status_lbl = moto_make_cjk(g_rp_layer, 12, 289, 248, 26, "点分类找周边，或在手机APP搜目的地", MC_SOFT, 0x0B1018u, false, false, nullptr, nullptr);
 
     g_rp_start_btn = make_rect_simple(g_rp_layer, 270, 268, 198, 42, RAD_BLUE, 16);
     moto_style_obj(g_rp_start_btn, RAD_BLUE, 0x4CC3FFu, 1, 16);
     moto_make_cjk(g_rp_start_btn, 0, 0, 198, 42, "开始导航", 0xFFFFFFu, RAD_BLUE, true, true, nullptr, nullptr);
+
+    // 目的地选择弹层（手机搜到多个具体地点时弹出，随时点「换目的地」再次打开）
+    g_rp_poi_popup = make_rect_simple(g_rp_layer, 40, 26, 400, 272, 0x101B28u, 16);
+    moto_style_obj(g_rp_poi_popup, 0x101B28u, MC_ICE, 2, 16);
+    moto_make_cjk(g_rp_poi_popup, 16, 8, 368, 28, "选择具体目的地（点一个立即重算）", MC_ICE, 0x101B28u, true, true, nullptr, nullptr);
+    for (int i = 0; i < 4; i++) {
+        int y = 40 + i * 44;
+        g_rp_poi_item_btn[i] = make_rect_simple(g_rp_poi_popup, 16, y, 368, 38, MC_CARD, 10);
+        moto_style_obj(g_rp_poi_item_btn[i], MC_CARD, 0x2A3A4Eu, 1, 10);
+        g_rp_poi_item_lbl[i] = moto_make_cjk(g_rp_poi_item_btn[i], 10, 4, 348, 30, "--", 0xFFFFFFu, MC_CARD, false, false, nullptr, nullptr);
+    }
+    g_rp_poi_close_btn = make_rect_simple(g_rp_poi_popup, 130, 228, 140, 32, 0x2A1A22u, 16);
+    moto_style_obj(g_rp_poi_close_btn, 0x2A1A22u, 0x5A2A3Au, 1, 16);
+    moto_make_cjk(g_rp_poi_close_btn, 0, 0, 140, 32, "关闭", 0xFFFFFFu, 0x2A1A22u, true, true, nullptr, nullptr);
+    lv_obj_add_flag(g_rp_poi_popup, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_add_flag(g_rp_layer, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void route_picker_refresh_view(void) {
     RpItem items[3];
-    int cnt, sel, mode;
-    char st_buf[64];
+    RpPoiItem pois[4];
+    int cnt, sel, mode, p_cnt;
+    char st_buf[96];
+    char dest_buf[72];
     portENTER_CRITICAL(&g_rp_mux);
     memcpy(items, g_rp_items, sizeof(items));
+    memcpy(pois, g_rp_pois, sizeof(pois));
     cnt = g_rp_count; sel = g_rp_sel; mode = g_rp_mode;
-    strncpy(st_buf, g_rp_status, sizeof(st_buf) - 1);
-    st_buf[sizeof(st_buf) - 1] = '\0';
+    p_cnt = g_rp_poi_cnt;
+    rp_strlcpy_utf8(st_buf, (int)sizeof(st_buf), g_rp_status);
+    rp_strlcpy_utf8(dest_buf, (int)sizeof(dest_buf), g_rp_dest_name);
     portEXIT_CRITICAL(&g_rp_mux);
 
     for (int m = 0; m < 3; m++) {
@@ -9207,21 +9418,40 @@ static void route_picker_refresh_view(void) {
         moto_style_obj(g_rp_mode_btn[m], bg, on ? 0x4CC3FFu : MC_GRAF, 1, 15);
         lv_obj_set_style_text_color(g_rp_mode_lbl[m], lv_color_hex(0xFFFFFFu), 0);
     }
+    if (g_rp_dest_lbl) {
+        char dtxt[112];
+        snprintf(dtxt, sizeof(dtxt), "目的地：%s", dest_buf);
+        set_label_if_changed(g_rp_dest_lbl, dtxt);
+    }
+    for (int i = 0; i < 4; i++) {
+        if (!g_rp_poi_item_lbl[i]) continue;
+        if (i < p_cnt) {
+            char itxt[112];
+            if (pois[i].dist_m > 0) {
+                double km = pois[i].dist_m / 1000.0;
+                snprintf(itxt, sizeof(itxt), "%d. %s (%.1fkm)", i + 1, pois[i].name, km);
+            } else {
+                snprintf(itxt, sizeof(itxt), "%d. %s", i + 1, pois[i].name);
+            }
+            set_label_if_changed(g_rp_poi_item_lbl[i], itxt);
+        } else {
+            set_label_if_changed(g_rp_poi_item_lbl[i], "--");
+        }
+    }
     for (int i = 0; i < 3; i++) {
         bool on = (cnt > i && i == sel);
         uint32_t bg = on ? 0x102A3Cu : MC_CARD;
         moto_style_obj(g_rp_card[i], bg, on ? MC_ICE : 0x26344Au, on ? 2 : 1, 12);
         if (i < cnt) {
-            char b1[48], b2[48];
-            float km = items[i].dist_m / 1000.0f;
-            snprintf(b1, sizeof(b1), "%d分钟 · %.1fkm", items[i].time_min, (double)km);
+            char b1[64], b2[64];
+            double km = items[i].dist_m / 1000.0;
+            snprintf(b1, sizeof(b1), "%d分钟 · %.1fkm", items[i].time_min, km);
             snprintf(b2, sizeof(b2), "灯%d · %s", items[i].lights, items[i].label);
-            b2[sizeof(b2) - 1] = '\0';
             set_label_if_changed(g_rp_l1[i], b1);
             set_label_if_changed(g_rp_l2[i], b2);
         } else {
-            set_label_if_changed(g_rp_l1[i], i == 0 ? "等待手机候选路线" : "--");
-            set_label_if_changed(g_rp_l2[i], i == 0 ? "点上方周边或在APP选点" : "");
+            set_label_if_changed(g_rp_l1[i], i == 0 ? "等待候选路线" : "--");
+            set_label_if_changed(g_rp_l2[i], i == 0 ? "点上方分类或在APP选点" : "");
         }
         lv_obj_set_style_text_color(g_rp_l1[i], lv_color_hex(on ? MC_ICE : 0xFFFFFFu), 0);
     }
@@ -9250,15 +9480,38 @@ static void open_route_picker_page(void) {
     g_rp_open = true;
     lv_obj_remove_flag(g_rp_layer, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_to_index(g_rp_layer, -1);
+    g_rp_popup_req.store(0);
+    rp_set_popup_vis(false);
     route_picker_refresh_view();
+    if (g_rp_count == 0) {
+        rp_send_req("HELLO");
+        rp_set_status_local("正在同步手机当前目的地…");
+        route_picker_refresh_view();
+    }
 }
 
 static void close_route_picker_page(void) {
     g_rp_open = false;
+    if (g_rp_poi_popup) rp_set_popup_vis(false);
     if (g_rp_layer) lv_obj_add_flag(g_rp_layer, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void route_picker_handle_tap(int x, int y) {
+    if (s_rp_popup_visible) {
+        for (int i = 0; i < 4; i++) {
+            if (obj_hit(g_rp_poi_item_btn[i], x, y, 2)) {
+                rp_trigger_poi_choice(i);
+                rp_set_popup_vis(false);
+                route_picker_refresh_view();
+                return;
+            }
+        }
+        if (obj_hit(g_rp_poi_close_btn, x, y, 6) || x < 40 || x > 440 || y < 26 || y > 298) {
+            rp_set_popup_vis(false);
+            return;
+        }
+        return; // 弹层打开期间屏蔽底层按钮误触
+    }
     if (obj_hit(g_rp_back_btn, x, y, 8)) {
         close_route_picker_page();
         go_launcher_home();
@@ -9271,26 +9524,36 @@ static void route_picker_handle_tap(int x, int y) {
                 char b[20];
                 snprintf(b, sizeof(b), "MODE|%d", m);
                 rp_send_req(b);
+                rp_set_status_local("已切换模式，等待手机重算…");
                 route_picker_refresh_view();
             }
             return;
         }
     }
-    const char* poi_kw[4] = {"加油站", "服务区", "停车场", "洗手间"};
-    for (int i = 0; i < 4; i++) {
-        if (obj_hit(g_rp_poi_btn[i], x, y, 6)) {
+    const char* poi_kw[6] = {"加油站", "充电站", "停车场", "服务区", "美食", "洗手间"};
+    for (int i = 0; i < 6; i++) {
+        if (obj_hit(g_rp_poi_btn[i], x, y, 4)) {
             char b[64];
-            snprintf(b, sizeof(b), "POI|%.20s", poi_kw[i]);
+            snprintf(b, sizeof(b), "POI|%s", poi_kw[i]);
             rp_send_req(b);
-            char sb[64];
-            snprintf(sb, sizeof(sb), "已请求手机搜：%.16s", poi_kw[i]);
-            portENTER_CRITICAL(&g_rp_mux);
-            strncpy(g_rp_status, sb, sizeof(g_rp_status) - 1);
-            g_rp_status[sizeof(g_rp_status) - 1] = '\0';
-            portEXIT_CRITICAL(&g_rp_mux);
+            rp_set_status_local("已请求手机搜周边，请稍候…");
             route_picker_refresh_view();
             return;
         }
+    }
+    if (obj_hit(g_rp_change_btn, x, y, 4)) {
+        int pc = 0;
+        portENTER_CRITICAL(&g_rp_mux);
+        pc = g_rp_poi_cnt;
+        portEXIT_CRITICAL(&g_rp_mux);
+        if (pc > 0) {
+            rp_set_popup_vis(true);
+            route_picker_refresh_view();
+        } else {
+            rp_set_status_local("点上方分类搜周边，或在手机APP搜目的地");
+            route_picker_refresh_view();
+        }
+        return;
     }
     for (int i = 0; i < 3; i++) {
         if (obj_hit(g_rp_card[i], x, y, 6)) {
@@ -9299,9 +9562,7 @@ static void route_picker_handle_tap(int x, int y) {
                 char b[24];
                 snprintf(b, sizeof(b), "SEL|%d", i);
                 rp_send_req(b);
-                portENTER_CRITICAL(&g_rp_mux);
-                strncpy(g_rp_status, "已切换选中路线", sizeof(g_rp_status) - 1);
-                portEXIT_CRITICAL(&g_rp_mux);
+                rp_set_status_local("已切换选中路线");
                 route_picker_refresh_view();
             }
             return;
@@ -9311,17 +9572,14 @@ static void route_picker_handle_tap(int x, int y) {
         char b[32];
         snprintf(b, sizeof(b), "START|%d|%d", g_rp_sel, g_rp_mode);
         rp_send_req(b);
-        portENTER_CRITICAL(&g_rp_mux);
-        strncpy(g_rp_status, "已通知手机开始导航", sizeof(g_rp_status) - 1);
-        g_rp_status[sizeof(g_rp_status) - 1] = '\0';
-        portEXIT_CRITICAL(&g_rp_mux);
+        rp_set_status_local("已通知手机开始导航…");
         route_picker_refresh_view();
     }
 }
 
 static void route_picker_tick(void) {
     if (g_rp_rx_pending.load()) {
-        uint8_t tmp[128];
+        uint8_t tmp[192];
         int len = 0;
         portENTER_CRITICAL(&g_rp_mux);
         len = g_rp_rx_len;
@@ -9334,15 +9592,43 @@ static void route_picker_tick(void) {
             if (g_rp_open) route_picker_refresh_view();
         }
     }
+    if (g_rp_poi_rx_pending.load()) {
+        uint8_t ptmp[240];
+        int plen = 0;
+        portENTER_CRITICAL(&g_rp_mux);
+        plen = g_rp_poi_rx_len;
+        if (plen > (int)sizeof(ptmp)) plen = sizeof(ptmp);
+        if (plen > 0) memcpy(ptmp, g_rp_poi_rx, plen);
+        g_rp_poi_rx_pending.store(false);
+        portEXIT_CRITICAL(&g_rp_mux);
+        if (plen > 0) {
+            poi_list_apply_bytes(ptmp, plen);
+            if (g_rp_open) route_picker_refresh_view();
+        }
+    }
+    int pop_req = g_rp_popup_req.exchange(0);
+    if (pop_req != 0) {
+        if (g_rp_open) rp_set_popup_vis(pop_req == 1);
+        if (g_rp_open) route_picker_refresh_view();
+    }
     if (!g_rp_open || !g_rp_layer) return;
     if (g_portrait_on || g_set_open || g_music_open) { close_route_picker_page(); return; }
     lv_obj_move_to_index(g_rp_layer, -1);
+
+    // 10 秒未收到手机任何回包/状态则明确提示，不再永远卡在「已请求手机搜」
+    portENTER_CRITICAL(&g_rp_mux);
+    if (s_rp_wait_ms != 0 && now_ms() - s_rp_wait_ms > 10000u) {
+        s_rp_wait_ms = 0;
+        rp_strlcpy_utf8(g_rp_status, (int)sizeof(g_rp_status), "手机未回应：请确认手机APP已连接副屏");
+        g_rp_ver++;
+    }
+    portEXIT_CRITICAL(&g_rp_mux);
+
     static uint32_t s_rp_lbl_ms = 0;
-    if (now_ms() - s_rp_lbl_ms > 600) {
+    static uint32_t s_last_ver = 0;
+    if (now_ms() - s_rp_lbl_ms > 400) {
         s_rp_lbl_ms = now_ms();
-        static int s_last_sig = -1;
-        int sig = g_rp_mode * 100 + g_rp_sel * 10 + g_rp_count;
-        if (sig != s_last_sig) { s_last_sig = sig; route_picker_refresh_view(); }
+        if (g_rp_ver != s_last_ver) { s_last_ver = g_rp_ver; route_picker_refresh_view(); }
     }
 }
 

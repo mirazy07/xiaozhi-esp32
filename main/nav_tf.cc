@@ -1981,19 +1981,37 @@ void nav_tf_init(void) {
 // - 播客：Content-Length >= 1MB 识别为文件，Range 断点续播，断点按字节存 NVS（15s 节流）
 // ---------------------------------------------------------------------------
 static const int RAD_IN_CAP = 24576;
-// 内置台源均经逐台实测：audio/mpeg 纯 MP3 直连、无 ICY 元数据夹杂、持续平滑下发
-// 注：原蜻蜓 lhttp.qingting.fm / qtfm.cn 边缘节点实测先发 ~16KB 后停流 10 秒以上，已替换
+// 内置台源均经逐台实测：纯 MP3 直连、无 ICY 元数据夹杂、15 秒连续下发零断流
+// 注：原蜻蜓 lhttp.qingting.fm / qtfm.cn 边缘节点实测先发 ~16KB 后停流 10 秒以上，不内置蜻蜓源；
+// 国内分类收录中文新闻/谈话/综合台（大陆中文网络台、海外华语台及中国电台），名称控制在 5~6 字内适配卡片宽度
 static const NavRadioStation s_rad_builtin[] = {
     {"1766 百家知识", "http://livestream.1766.today:1768/live1.mp3", "国内", 0, false},
-    {"上海新闻广播", "http://lhttp.qingting.fm/live/270/64k.mp3", "国内", 0, false},
+    {"中文即时新闻", "https://replaynewszh.ice.infomaniak.ch/replaynewszh-128.mp3", "国内", 0, false},
+    {"宝岛联播网", "http://125.227.87.206:8000/FM98.5", "国内", 0, false},
+    {"城市广播网", "http://fm929.cityfm.tw:8080/929.mp3", "国内", 0, false},
+    {"台北健康台", "http://fm901.cityfm.tw:8080/901.mp3", "国内", 0, false},
+    {"台南知音台", "http://fm971.cityfm.tw:8080/971.mp3", "国内", 0, false},
+    {"快乐联播网", "https://happyradio.com.tw/live", "国内", 0, false},
+    {"正声台北台", "http://test.taiwan-radio.tw:8000/TP.AM819", "国内", 0, false},
+    {"台湾广播1台", "http://test.taiwan-radio.tw:8000/TP.AM1323", "国内", 0, false},
+    {"客家文化台", "http://test.taiwan-radio.tw:8000/ML.FM91.7", "国内", 0, false},
+    {"大千电台", "http://taiwan-radio.tw:8000/ML.FM97.1", "国内", 0, false},
+    {"嘉义北回台", "http://test.taiwan-radio.tw:8000/CY.FM91.7", "国内", 0, false},
+    {"旧金山中文台", "http://radiokest.serverroom.us:6670/stream.mp3", "国内", 0, false},
+    {"西雅图中文台", "http://kxparadio.serverroom.us:5852/stream.mp3", "国内", 0, false},
+    {"星岛国语台", "http://nap.casthost.net:8759/;?icy=http", "国内", 0, false},
+    {"中文电影台", "https://s10.webradio-hosting.com/proxy/fredradiocn/stream", "国内", 0, false},
     {"NPR 英语新闻", "http://npr-ice.streamguys1.com/live.mp3", "国际", 0, false},
     {"R-A-DIO 日系", "https://relay0.r-a-d.io/main.mp3", "国际", 0, false},
+    {"地下电音台", "https://listen.belowground.fm/radio/8000/radio.mp3", "国际", 0, false},
+    {"亚洲热歌台", "http://hot.asiafm.net:8000/asiafm", "音乐", 0, false},
+    {"华语流行台", "https://antares.dribbcast.com/proxy/cpop?mp=/s", "音乐", 0, false},
+    {"听云音乐台", "https://m.tyradio.uk/radio.mp3", "音乐", 0, false},
+    {"国风民乐台", "http://vip.wongsong.cn/proxy/wongsong/stream-mp3-WongSong", "音乐", 0, false},
+    {"动漫音乐台", "http://pool.anison.fm:9000/AniSonFM(320)", "音乐", 0, false},
+    {"古典音乐台", "http://59.120.88.155:8000/live.mp3", "音乐", 0, false},
+    {"栗子轻音乐", "http://lizeradio.com:8080/", "音乐", 0, false},
     {"Radio Paradise", "http://stream.radioparadise.com/mp3-128", "音乐", 0, false},
-    {"SomaFM 氛围轻音", "http://ice1.somafm.com/groovesalad-128-mp3", "音乐", 0, false},
-    {"SomaFM 轻音乐", "http://ice1.somafm.com/dronezone-128-mp3", "音乐", 0, false},
-    {"SomaFM 80年代", "http://ice1.somafm.com/u80s-128-mp3", "音乐", 0, false},
-    {"SomaFM 民谣蓝调", "http://ice1.somafm.com/bootliquor-128-mp3", "音乐", 0, false},
-    {"SomaFM 特工电台", "http://ice1.somafm.com/secretagent-128-mp3", "音乐", 0, false},
 };
 #define RAD_BUILTIN_N ((int)(sizeof(s_rad_builtin) / sizeof(s_rad_builtin[0])))
 #define RAD_POD_MAX 16
