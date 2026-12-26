@@ -269,6 +269,8 @@ struct WeatherState {
     int h_hour[5], h_icon[5], h_temp_c10[5], h_prob[5];
     int alert_lvl;             // 0无官方预警 1蓝 2黄 3橙 4红
     char cond[24];
+    char loc[28];              // 区县/片区地名（如 天河区）
+    char lmk[32];              // 附近著名地标（如 广州塔）
     char alert_title[64];
     char alert_text[180];
     uint32_t upd_ms;
@@ -324,6 +326,9 @@ static lv_obj_t* d_ring_obj      = nullptr;
 static lv_obj_t* g_sp_card_obj   = nullptr;
 static lv_obj_t* g_lch_w_btn     = nullptr;
 static lv_obj_t* g_lch_w_lbl     = nullptr;
+static lv_obj_t* g_lch_w_ic      = nullptr;
+static lv_obj_t* g_lch_w_loc     = nullptr;
+static int       s_lch_w_icon_cur = -1;
 static lv_obj_t* s_w_dots[3]     = {nullptr, nullptr, nullptr};
 static portMUX_TYPE g_w_lock = portMUX_INITIALIZER_UNLOCKED;
 static int       s_w_icon_cur    = 3;
@@ -633,9 +638,15 @@ static void json_get_str(const char* json, const char* key, char* out, size_t ca
     size_t i = 0;
     while (*p) {
         if (*p == '"') break;
+        unsigned char ch = (unsigned char)*p;
+        if (ch != '\\' && ch >= 0x80) {
+            // Raw UTF-8 byte sequence: copy verbatim (never re-encode via utf8_put_cp)
+            if (i + 1 < cap) out[i++] = (char)ch;
+            p += 1;
+            continue;
+        }
         unsigned cp = 0;
         size_t adv = 1;
-        unsigned char ch = (unsigned char)*p;
         if (ch == '\\' && p[1]) {
             char e = p[1];
             adv = 2;
@@ -3291,6 +3302,55 @@ static void draw_sun_shape(lv_layer_t* layer, float cx, float cy, float r, uint3
     map_disc(layer, hex, LV_OPA_COVER, cx, cy, r * 2.0f);
 }
 
+static void on_lch_w_icon_draw(lv_event_t* e) {
+    if (lv_event_get_code(e) != LV_EVENT_DRAW_MAIN) return;
+    lv_obj_t* obj = lv_event_get_target_obj(e);
+    lv_layer_t* layer = lv_event_get_layer(e);
+    if (!obj || !layer) return;
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    float cx = (float)(a.x1 + a.x2) * 0.5f, cy = (float)(a.y1 + a.y2) * 0.5f;
+    int ic = s_lch_w_icon_cur;
+    if (ic < 0 || ic > 7) ic = 3;
+    if (ic == 0) {
+        for (int i = 0; i < 8; i++) {
+            float ang = (float)i * 0.7853982f;
+            float ca = cosf(ang), sa = sinf(ang);
+            map_line_seg(layer, 0xFFC53Du, LV_OPA_COVER, 2, cx + ca * 7.0f, cy + sa * 7.0f, cx + ca * 10.5f, cy + sa * 10.5f);
+        }
+        map_disc(layer, 0xFFC53Du, LV_OPA_COVER, cx, cy, 11.0f);
+    } else if (ic == 1) {
+        map_disc(layer, 0xFFE58Fu, LV_OPA_COVER, cx, cy, 18.0f);
+        map_disc(layer, 0x0E1520u, LV_OPA_COVER, cx + 6.0f, cy - 3.5f, 16.0f);
+        map_disc(layer, 0xFFE58Fu, LV_OPA_COVER, cx - 8.0f, cy - 8.0f, 2.5f);
+        map_disc(layer, 0xFFE58Fu, LV_OPA_COVER, cx + 7.0f, cy + 8.0f, 2.0f);
+    } else if (ic == 2) {
+        map_disc(layer, 0xFFC53Du, LV_OPA_COVER, cx + 5.0f, cy - 5.0f, 9.0f);
+        map_line_seg(layer, 0xFFC53Du, LV_OPA_COVER, 2, cx + 5.0f, cy - 11.0f, cx + 5.0f, cy - 9.5f);
+        map_line_seg(layer, 0xFFC53Du, LV_OPA_COVER, 2, cx + 11.0f, cy - 5.0f, cx + 12.0f, cy - 5.0f);
+        draw_cloud_shape(layer, cx - 2.5f, cy + 2.0f, 0.40f, 0xE2E8F0u);
+    } else if (ic == 3) {
+        draw_cloud_shape(layer, cx, cy + 0.5f, 0.47f, 0xCBD5E1u);
+    } else if (ic == 4) {
+        draw_cloud_shape(layer, cx, cy - 2.5f, 0.40f, 0x94A3B8u);
+        map_line_seg(layer, 0xCBD5E1u, LV_OPA_COVER, 2, cx - 9.5f, cy + 5.0f, cx + 9.5f, cy + 5.0f);
+        map_line_seg(layer, 0xCBD5E1u, LV_OPA_COVER, 2, cx - 7.5f, cy + 9.5f, cx + 7.5f, cy + 9.5f);
+    } else if (ic == 5) {
+        draw_cloud_shape(layer, cx, cy - 1.5f, 0.46f, 0xCBD5E1u);
+        for (int k = -1; k <= 1; k++)
+            map_line_seg(layer, 0x38BDF8u, LV_OPA_COVER, 2, cx + k * 7.0f + 1.5f, cy + 6.0f, cx + k * 7.0f - 1.5f, cy + 11.0f);
+    } else if (ic == 6) {
+        draw_cloud_shape(layer, cx, cy - 2.5f, 0.46f, 0x94A3B8u);
+        map_tri(layer, 0xFACC15u, LV_OPA_COVER, cx + 1, cy + 2, cx - 5, cy + 8, cx + 2, cy + 8);
+        map_tri(layer, 0xFACC15u, LV_OPA_COVER, cx + 1, cy + 7, cx + 5, cy + 7, cx - 2, cy + 12);
+    } else {
+        draw_cloud_shape(layer, cx, cy - 1.5f, 0.46f, 0xE2E8F0u);
+        for (int k = -1; k <= 1; k++) {
+            map_disc(layer, 0xBAE6FDu, LV_OPA_COVER, cx + k * 7.0f, cy + 7.5f + (k == 0 ? 2.5f : 0.0f), 3.5f);
+        }
+    }
+}
+
 static void on_w_icon_draw(lv_event_t* e) {
     if (lv_event_get_code(e) != LV_EVENT_DRAW_MAIN) return;
     lv_obj_t* obj = lv_event_get_target_obj(e);
@@ -4552,6 +4612,13 @@ static void parse_map_json(const char* body) {
     g_map_dirty = true;
 }
 
+static void preserve_w_loc_lmk(WeatherState& nw) {
+    portENTER_CRITICAL(&g_w_lock);
+    if (!nw.loc[0] && g_w.loc[0]) { memcpy(nw.loc, g_w.loc, sizeof(nw.loc)); nw.loc[sizeof(nw.loc) - 1] = '\0'; }
+    if (!nw.lmk[0] && g_w.lmk[0]) { memcpy(nw.lmk, g_w.lmk, sizeof(nw.lmk)); nw.lmk[sizeof(nw.lmk) - 1] = '\0'; }
+    portEXIT_CRITICAL(&g_w_lock);
+}
+
 static void commit_weather_state(const WeatherState& nw) {
     portENTER_CRITICAL(&g_w_lock);
     g_w = nw;
@@ -4601,6 +4668,15 @@ static void weather_store_from_ble(const uint8_t* b, int len) {
     utf8_trim_partial(nw.cond);
     utf8_trim_partial(nw.alert_title);
     utf8_trim_partial(nw.alert_text);
+    if (len >= 354) {
+        memcpy(nw.loc, b + 322, 27); nw.loc[27] = '\0';
+        utf8_trim_partial(nw.loc);
+    }
+    if (len >= 390) {
+        memcpy(nw.lmk, b + 354, 31); nw.lmk[31] = '\0';
+        utf8_trim_partial(nw.lmk);
+    }
+    preserve_w_loc_lmk(nw);
     commit_weather_state(nw);
 }
 
@@ -4643,11 +4719,16 @@ static void parse_weather_json(const char* body) {
     nw.alert_lvl = json_get_int(wp, "al", 0);
     if (nw.alert_lvl < 0 || nw.alert_lvl > 4) nw.alert_lvl = 0;
     json_get_str(wp, "cond", nw.cond, sizeof(nw.cond));
+    json_get_str(wp, "loc", nw.loc, sizeof(nw.loc));
+    json_get_str(wp, "lmk", nw.lmk, sizeof(nw.lmk));
     json_get_str(wp, "at", nw.alert_title, sizeof(nw.alert_title));
     json_get_str(wp, "ax", nw.alert_text, sizeof(nw.alert_text));
     utf8_trim_partial(nw.cond);
     utf8_trim_partial(nw.alert_title);
     utf8_trim_partial(nw.alert_text);
+    utf8_trim_partial(nw.loc);
+    utf8_trim_partial(nw.lmk);
+    preserve_w_loc_lmk(nw);
     commit_weather_state(nw);
 }
 
@@ -5222,6 +5303,23 @@ static void process_request(int fd, const char* req, int req_len) {
             wcs[wi] = '\0';
             portEXIT_CRITICAL(&g_w_lock);
         }
+        char wlocs[32], wlms[36];
+        {
+            portENTER_CRITICAL(&g_w_lock);
+            int li = 0;
+            for (int k = 0; k < (int)sizeof(g_w.loc) - 1 && li < (int)sizeof(wlocs) - 1; k++) {
+                char ch = g_w.loc[k]; if (!ch) break;
+                wlocs[li++] = (ch < 32 || ch == '"' || ch == '\\') ? ' ' : ch;
+            }
+            wlocs[li] = '\0';
+            int lj = 0;
+            for (int k = 0; k < (int)sizeof(g_w.lmk) - 1 && lj < (int)sizeof(wlms) - 1; k++) {
+                char ch = g_w.lmk[k]; if (!ch) break;
+                wlms[lj++] = (ch < 32 || ch == '"' || ch == '\\') ? ' ' : ch;
+            }
+            wlms[lj] = '\0';
+            portEXIT_CRITICAL(&g_w_lock);
+        }
         int xi = 0;
         for (const char* p = xraw; p && *p && xi < (int)sizeof(xs) - 1; ++p) {
             char ch = *p;
@@ -5241,7 +5339,7 @@ static void process_request(int fd, const char* req, int req_len) {
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
             "\"dev_state\":%d,\"map_th\":%d,\"ui_light\":%d,\"xiao_status\":\"%s\",\"heap\":%u,\"time_ok\":%d,\"mc\":%d,\"ml\":%d,"
-            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"wcond\":\"%s\",\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"nst\":%d%s}",
+            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"wcond\":\"%s\",\"wloc\":\"%s\",\"wlmk\":\"%s\",\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"nst\":%d%s}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
             (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
@@ -5250,7 +5348,7 @@ static void process_request(int fd, const char* req, int req_len) {
             xs, (unsigned)esp_get_free_heap_size(), (int)time_ok,
             (int)g_music_has_cover, (int)strlen(g_music_lyric),
             (unsigned long)g_ui_hb, ac, mqtt_cfg, ws_cfg, (unsigned long)nav_lcd_flush_timeouts(), ou,
-            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, wcs, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_nav_init_stage, tf_f);
+            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, wcs, wlocs, wlms, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_nav_init_stage, tf_f);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;
@@ -6440,6 +6538,8 @@ static void rebuild_all_layers_for_theme(int W, int H) {
     d_clk_lbl = d_w_lbl = d_hum_lbl = d_spd_lbl = d_kmh_lbl = d_turn_lbl = nullptr;
     d_rem_val = d_eta_val = d_alt_val = d_ring_obj = nullptr;
     g_sp_card_obj = g_lch_w_btn = g_lch_w_lbl = nullptr;
+    g_lch_w_ic = g_lch_w_loc = nullptr;
+    s_lch_w_icon_cur = -1;
     s_pending_push_target = 0;
     g_alt_val_c = g_temp_val_c = g_map_theme_btn = g_map_theme_lab = nullptr;
     g_speed_bar_fill = g_lch_date_lbl = g_lch_dot = g_lch_imu_btn = nullptr;
@@ -6615,16 +6715,28 @@ static void build_launcher_layer(lv_obj_t* scr) {
                       true, true, nullptr, nullptr);
     }
 
-    lv_obj_t* hl = moto_make_cjk(g_lch_layer, 14, 286, 258, 26, "左滑设置·右滑音乐·下滑天气", MC_QUIET, 0x070B12u,
-                                 false, false, nullptr, nullptr);
-    set_label_font(hl, &nav_smooth_12, 26);
-
+    // 底部整排天气毛玻璃条：左矢量天气图标，中温湿度状况，右地点·著名地标
     g_lch_imu_btn = nullptr;
-    g_lch_w_btn = make_rect_simple(g_lch_layer, 280, 284, 186, 30, 0x0E1520u, 15);
-    glass_style(g_lch_w_btn, 0x0E1520u, MC_ICE, 15, LV_OPA_80);
-    g_lch_w_lbl = moto_make_cjk(g_lch_w_btn, 4, 1, 178, 28, "天气 --°", MC_ICE, 0x0E1520u,
-                                true, true, nullptr, nullptr);
+    g_lch_w_btn = make_rect_simple(g_lch_layer, 14, 282, 452, 34, 0x0E1520u, 17);
+    glass_style(g_lch_w_btn, 0x0E1520u, MC_ICE, 17, LV_OPA_80);
+    lv_obj_set_style_border_width(g_lch_w_btn, 1, 0);
+
+    g_lch_w_ic = make_rect(g_lch_w_btn, 7, 3, 28, 28, 0x0E1520u, 14);
+    lv_obj_set_style_bg_opa(g_lch_w_ic, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(g_lch_w_ic, 0, 0);
+    lv_obj_remove_flag(g_lch_w_ic, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(g_lch_w_ic, on_lch_w_icon_draw, LV_EVENT_DRAW_MAIN, nullptr);
+
+    g_lch_w_lbl = moto_make_cjk(g_lch_w_btn, 41, 3, 178, 28, "天气 --°", MC_ICE, 0x0E1520u,
+                                false, true, nullptr, nullptr);
     set_label_font(g_lch_w_lbl, &nav_smooth_16, 28);
+
+    g_lch_w_loc = moto_make_cjk(g_lch_w_btn, 222, 5, 220, 24, "", MC_SOFT, 0x0E1520u,
+                                false, false, nullptr, nullptr);
+    set_label_font(g_lch_w_loc, &nav_smooth_16, 28);
+    lv_obj_set_style_text_align(g_lch_w_loc, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_long_mode(g_lch_w_loc, LV_LABEL_LONG_DOT);
+    s_lch_w_icon_cur = -1;
 
     lv_obj_add_flag(g_lch_layer, LV_OBJ_FLAG_HIDDEN);
     launcher_refresh_status();
@@ -6674,21 +6786,41 @@ static void launcher_refresh_status(void) {
         moto_canvas_text(g_lch_stat_c, g_lch_stat_buf, g_lch_stat_stride, 174, 44,
                          0x0B111Au, sb, MC_SOFT, false, false);
     }
-    if (g_lch_w_lbl) {
+    if (g_lch_w_lbl || g_lch_w_loc || g_lch_w_ic) {
         portENTER_CRITICAL(&g_w_lock);
         bool wok = g_w.valid;
         char cond[24]; memcpy(cond, g_w.cond, sizeof(cond)); cond[23] = '\0';
-        int t10 = g_w.temp_c10, hum = g_w.humidity;
+        char wloc[28]; memcpy(wloc, g_w.loc, sizeof(wloc)); wloc[27] = '\0';
+        char wlmk[32]; memcpy(wlmk, g_w.lmk, sizeof(wlmk)); wlmk[31] = '\0';
+        int t10 = g_w.temp_c10, hum = g_w.humidity, aqi = g_w.aqi, wic = g_w.icon;
         portEXIT_CRITICAL(&g_w_lock);
         char wb[64];
         if (wok) {
             char tc[12]; snprintf(tc, sizeof(tc), "%d", c10_round_int(t10));
-            snprintf(wb, sizeof(wb), "%.20s %s°·湿%d%%", cond, tc, hum);
+            snprintf(wb, sizeof(wb), "%.18s %s°·湿%d%%", cond[0] ? cond : "天气", tc, hum);
         } else {
             snprintf(wb, sizeof(wb), "天气同步中…");
         }
         utf8_trim_partial(wb);
-        set_label_if_changed(g_lch_w_lbl, wb);
+        if (g_lch_w_lbl) set_label_if_changed(g_lch_w_lbl, wb);
+
+        int show_ic = wok ? wic : 3;
+        if (show_ic < 0 || show_ic > 7) show_ic = 3;
+        if (show_ic != s_lch_w_icon_cur) {
+            s_lch_w_icon_cur = show_ic;
+            if (g_lch_w_ic) lv_obj_invalidate(g_lch_w_ic);
+        }
+
+        if (g_lch_w_loc) {
+            char lb[100];
+            if (wloc[0] && wlmk[0]) snprintf(lb, sizeof(lb), "%.24s · %.28s", wloc, wlmk);
+            else if (wloc[0]) snprintf(lb, sizeof(lb), "%s", wloc);
+            else if (wlmk[0]) snprintf(lb, sizeof(lb), "%s", wlmk);
+            else if (wok && aqi >= 0) snprintf(lb, sizeof(lb), "AQI %d · 左滑设置·右滑音乐", aqi);
+            else snprintf(lb, sizeof(lb), "左滑设置 · 右滑音乐");
+            utf8_trim_partial(lb);
+            set_label_if_changed(g_lch_w_loc, lb);
+        }
     }
 }
 
