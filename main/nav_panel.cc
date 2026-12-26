@@ -1708,9 +1708,9 @@ static bool route_point_at_dist(const MapScene* m, int cut, float dist_m, float&
 
 // 车道级引导状态（BLE 0x25 或 HTTP /lanes 写入，LVGL 绘制线程读取）
 static uint8_t s_lane_code[6] = {0};
-static volatile int s_lane_cnt = 0;
-static volatile uint32_t s_lane_rx_ms = 0;
-static volatile uint32_t s_lane_seq = 0;
+static int s_lane_cnt = 0;
+static uint32_t s_lane_rx_ms = 0;
+static uint32_t s_lane_seq = 0;
 
 void nav_panel_ble_lanes(const uint8_t* p, int len) {
     if (!p || len < 1) return;
@@ -1794,8 +1794,8 @@ static void draw_lane_bar_overlay(lv_layer_t* layer, const lv_area_t& area, cons
     int pw = cnt * cw + 16;
     int32_t ax = (int32_t)((float)area.x1 + ((float)lv_area_get_width(&area) - (float)pw) * 0.5f);
     int32_t ay = (int32_t)((float)area.y1 + (float)lv_area_get_height(&area) - 136.0f); // y=344..390，位于 ETA 条正上方
-    map_fill_rect(layer, ax, ay, pw, 46, 22, MC_GRAF, LV_OPA_95);
-    map_fill_rect(layer, ax + 1, ay + 1, pw - 2, 44, 21, 0x0B1018u, LV_OPA_92);
+    map_fill_rect(layer, ax, ay, pw, 46, 22, MC_GRAF, LV_OPA_90);
+    map_fill_rect(layer, ax + 1, ay + 1, pw - 2, 44, 21, 0x0B1018u, LV_OPA_90);
     for (int i = 0; i < cnt; i++) {
         uint8_t c = s_lane_code[i];
         bool rec = (c & 0x80) != 0;
@@ -1803,7 +1803,7 @@ static void draw_lane_bar_overlay(lv_layer_t* layer, const lv_area_t& area, cons
         float cx = (float)ax + 8.0f + (float)i * (float)cw + (float)cw * 0.5f;
         float cy = (float)ay + 23.0f;
         if (rec) {
-            map_fill_rect(layer, (int32_t)(cx - 17.0f), ay + 4, 34, 38, 11, P.route, LV_OPA_95);
+            map_fill_rect(layer, (int32_t)(cx - 17.0f), ay + 4, 34, 38, 11, P.route, LV_OPA_COVER);
             draw_lane_glyph(layer, ic, 0xFFFFFFu, cx, cy);
         } else {
             draw_lane_glyph(layer, ic, 0x7E90A8u, cx, cy);
