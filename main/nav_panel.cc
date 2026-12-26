@@ -157,6 +157,40 @@ static lv_obj_t* g_alt_val_c = nullptr;
 static lv_obj_t* g_temp_val_c = nullptr;
 static lv_obj_t* g_map_theme_btn = nullptr;
 static lv_obj_t* g_map_theme_lab = nullptr;
+static bool g_map_3d = true;            // 3D 针孔透视导航默认开启（全览时自动切回 2D）
+static float g_map_3d_pitch = 48.0f;    // 俯仰角 20..80
+static bool g_map_3d_dirty = true;
+static lv_obj_t* g_map_3d_btn = nullptr;
+static lv_obj_t* g_map_3d_lab = nullptr;
+
+// AI / Agent 用量监控（横屏 480x320 独立层，局域网桥接，零 NVS 写入）
+static bool g_ai_open = false;
+static lv_obj_t* g_ai_layer = nullptr;
+static lv_obj_t* g_ai_dot = nullptr;
+static lv_obj_t* g_ai_upd_lbl = nullptr;
+static lv_obj_t* g_ai_card[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t* g_ai_name[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t* g_ai_sub[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t* g_ai_l1[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t* g_ai_v1[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t* g_ai_l2[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t* g_ai_v2[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t* g_ai_b1[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t* g_ai_b2[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t* g_ai_tnum[3] = {nullptr, nullptr, nullptr};
+static lv_obj_t* g_ai_hm_obj = nullptr;
+static lv_obj_t* g_ai_mname[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t* g_ai_mtok[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t* g_ai_back_btn = nullptr;
+static lv_obj_t* g_ai_refresh_btn = nullptr;
+static lv_obj_t* g_ai_test_btn = nullptr;
+static lv_obj_t* g_lch_loc_pill = nullptr;
+static char g_ai_url[160] = "http://192.168.88.51:8765/api/summary";
+static uint32_t g_ai_test_until_ms = 0;
+static void open_ai_page(void);
+static void close_ai_page(void);
+static void ai_ui_tick(void);
+static void ai_request_fetch(bool force);
 static lv_obj_t* g_speed_bar_fill = nullptr;
 static lv_obj_t* g_lch_date_lbl = nullptr;
 static lv_obj_t* g_lch_dot = nullptr;
@@ -1292,6 +1326,477 @@ static void on_glow_bg_draw(lv_event_t* e) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 3D 针孔透视追尾相机（参考 esp32_Navigation StopWatch Map3D.h Cam3D，适配 320x480）
+// ---------------------------------------------------------------------------
+struct Cam3DPersp {
+    float camF, py3d, sinP, cosP, camBack, camH, nearZ, horizonY, ls;
+    float ch, sh, cxS, lw, lh;
+    int32_t ax, ay;
+
+    void setup(float mpp, float gzoom, float hdg, bool north_up, float pitchDeg,
+               float panx, float pany, int32_t _ax, int32_t _ay, float _lw, float _lh) {
+        ax = _ax; ay = _ay; lw = _lw; lh = _lh;
+        camF = 340.0f;
+        if (pitchDeg < 20.0f) pitchDeg = 20.0f;
+        if (pitchDeg > 80.0f) pitchDeg = 80.0f;
+        float tiltT = (90.0f - pitchDeg) / 70.0f;
+        if (tiltT < 0.0f) tiltT = 0.0f;
+        if (tiltT > 1.0f) tiltT = 1.0f;
+        py3d = 298.0f + 24.0f * tiltT + pany;
+        float pr = pitchDeg * 0.0174532925f;
+        sinP = sinf(pr); cosP = cosf(pr);
+        float baseLs = 0.80f / sqrtf((mpp < 0.5f ? 0.5f : mpp) / 1.6f);
+        if (baseLs < 0.40f) baseLs = 0.40f;
+        if (baseLs > 1.60f) baseLs = 1.60f;
+        ls = baseLs * (1.0f + 0.62f * tiltT) * (gzoom > 0.1f ? gzoom : 1.0f);
+        if (ls < 0.25f) ls = 0.25f;
+        float camDist = camF / ls;
+        camBack = camDist * cosP;
+        camH = camDist * sinP;
+        nearZ = fmaxf(8.0f, camDist * 0.07f);
+        horizonY = py3d - camF * (sinP / fmaxf(cosP, 0.001f));
+        float rad = hdg * 0.0174532925f;
+        ch = north_up ? 1.0f : cosf(rad);
+        sh = north_up ? 0.0f : sinf(rad);
+        cxS = lw * 0.5f + panx;
+    }
+
+    inline void toCam(float east, float north, float& rx, float& ry) const {
+        rx = east * ch - north * sh;
+        ry = east * sh + north * ch;
+    }
+    inline void fromCam(float rx, float ry, float& east, float& north) const {
+        east = rx * ch + ry * sh;
+        north = -rx * sh + ry * ch;
+    }
+    inline float zcOfRy(float ry) const { return (ry + camBack) * cosP + camH * sinP; }
+
+    inline bool projectRxRy(float rx, float ry, float z, float& sx, float& sy, float& sOut) const {
+        float vy = ry + camBack, vz = z - camH;
+        float zc = vy * cosP - vz * sinP;
+        if (zc < nearZ) return false;
+        float yc = vy * sinP + vz * cosP;
+        sOut = camF / zc;
+        sx = (float)ax + cxS + rx * sOut;
+        sy = (float)ay + py3d - yc * sOut;
+        return true;
+    }
+
+    inline bool seg(float e0, float n0, float e1, float n1,
+                    float& x0, float& y0, float& s0, float& x1, float& y1, float& s1) const {
+        float rx0, ry0, rx1, ry1;
+        toCam(e0, n0, rx0, ry0);
+        toCam(e1, n1, rx1, ry1);
+        float zc0 = zcOfRy(ry0), zc1 = zcOfRy(ry1);
+        if (zc0 < nearZ && zc1 < nearZ) return false;
+        if (zc0 < nearZ) {
+            float t = (nearZ - zc0) / (zc1 - zc0);
+            rx0 += (rx1 - rx0) * t; ry0 += (ry1 - ry0) * t; zc0 = nearZ;
+        } else if (zc1 < nearZ) {
+            float t = (nearZ - zc1) / (zc0 - zc1);
+            rx1 += (rx0 - rx1) * t; ry1 += (ry0 - ry1) * t; zc1 = nearZ;
+        }
+        float yc0 = (ry0 + camBack) * sinP - camH * cosP;
+        float yc1 = (ry1 + camBack) * sinP - camH * cosP;
+        s0 = camF / zc0; x0 = (float)ax + cxS + rx0 * s0; y0 = (float)ay + py3d - yc0 * s0;
+        s1 = camF / zc1; x1 = (float)ax + cxS + rx1 * s1; y1 = (float)ay + py3d - yc1 * s1;
+        return true;
+    }
+};
+
+// 屏幕空间耳切法填充多边形（坐标已含画布原点偏移）
+static void fill_screen_poly(lv_layer_t* layer, const float* inx, const float* iny, int n,
+                             uint32_t col, lv_opa_t opa) {
+    if (n < 3 || n > MAP_MAX_APOLY + 4) return;
+    float px[MAP_MAX_APOLY + 4], py[MAP_MAX_APOLY + 4];
+    float area2 = 0.0f;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        px[i] = inx[i]; py[i] = iny[i];
+        area2 += px[i] * py[j] - px[j] * py[i];
+    }
+    if (fabsf(area2) < 5.0f) return;
+    uint8_t idx[MAP_MAX_APOLY + 4];
+    for (int i = 0; i < n; i++) idx[i] = (uint8_t)i;
+    float sgn = area2 > 0.0f ? 1.0f : -1.0f;
+    int m = n, guard = 0;
+    while (m >= 3 && guard < 320) {
+        guard++;
+        bool found = false;
+        for (int k = 0; k < m; k++) {
+            int ip = idx[(k + m - 1) % m], ic = idx[k], in = idx[(k + 1) % m];
+            float cr = tri_cross2(px[ip], py[ip], px[ic], py[ic], px[in], py[in]);
+            if (cr * sgn <= 0.05f) continue;
+            bool inside = false;
+            for (int t = 0; t < m; t++) {
+                int it = idx[t];
+                if (it == ip || it == ic || it == in) continue;
+                if (pt_in_tri2(px[it], py[it], px[ip], py[ip], px[ic], py[ic], px[in], py[in], sgn)) {
+                    inside = true; break;
+                }
+            }
+            if (inside) continue;
+            map_tri(layer, col, opa, px[ip], py[ip], px[ic], py[ic], px[in], py[in]);
+            for (int s = k; s < m - 1; s++) idx[s] = idx[s + 1];
+            m--;
+            found = true;
+            break;
+        }
+        if (!found) break;
+    }
+    if (m >= 3) {
+        for (int k = 1; k < m - 1; k++) {
+            map_tri(layer, col, opa, px[idx[0]], py[idx[0]], px[idx[k]], py[idx[k]], px[idx[k + 1]], py[idx[k + 1]]);
+        }
+    }
+}
+
+// 地面多边形按近裁剪线 ry >= ry_min 做一维 Sutherland-Hodgman 裁剪后投影填充
+static void draw_ground_poly_3d(lv_layer_t* layer, const int16_t* dxs, const int16_t* dys, int n,
+                                const Cam3DPersp& cam, uint32_t col, lv_opa_t opa, float ry_min) {
+    if (n < 3 || n > MAP_MAX_APOLY) return;
+    float crx[MAP_MAX_APOLY + 4], cry[MAP_MAX_APOLY + 4];
+    for (int i = 0; i < n; i++) cam.toCam((float)dxs[i], (float)dys[i], crx[i], cry[i]);
+    float ox[MAP_MAX_APOLY + 6], oy[MAP_MAX_APOLY + 6];
+    int m = 0;
+    for (int i = 0; i < n && m < MAP_MAX_APOLY + 4; i++) {
+        int j = (i + 1) % n;
+        float x0 = crx[i], y0 = cry[i], x1 = crx[j], y1 = cry[j];
+        bool in0 = (y0 >= ry_min), in1 = (y1 >= ry_min);
+        if (in0) { ox[m] = x0; oy[m++] = y0; }
+        if (in0 != in1 && m < MAP_MAX_APOLY + 4) {
+            float t = (ry_min - y0) / (y1 - y0);
+            ox[m] = x0 + (x1 - x0) * t; oy[m++] = ry_min;
+        }
+    }
+    if (m < 3) return;
+    float sx[MAP_MAX_APOLY + 6], sy[MAP_MAX_APOLY + 6];
+    int sc = 0;
+    for (int i = 0; i < m; i++) {
+        float px, py, ps;
+        if (cam.projectRxRy(ox[i], oy[i], 0.0f, px, py, ps)) { sx[sc] = px; sy[sc] = py; sc++; }
+    }
+    if (sc < 3) return;
+    // 屏幕空间完全不可见剔除
+    float miny = 1e9f, maxy = -1e9f, minx = 1e9f, maxx = -1e9f;
+    for (int i = 0; i < sc; i++) {
+        if (sx[i] < minx) minx = sx[i];
+        if (sx[i] > maxx) maxx = sx[i];
+        if (sy[i] < miny) miny = sy[i];
+        if (sy[i] > maxy) maxy = sy[i];
+    }
+    if (maxy < (float)cam.ay + 182.0f || miny > (float)cam.ay + cam.lh + 20.0f ||
+        maxx < (float)cam.ax || minx > (float)cam.ax + cam.lw) return;
+    fill_screen_poly(layer, sx, sy, sc, col, opa);
+}
+
+// 单段世界线按 <=step_m 细分并做近大远小透视宽度绘制（圆头线段自动弥合拐角缝隙）
+static void draw_seg_ribbon_3d(lv_layer_t* layer, const Cam3DPersp& cam, float x0, float y0, float x1, float y1,
+                              float w_m, float w_mul, float min_px, float max_px, uint32_t hex, lv_opa_t opa,
+                              float top_clip, float step_m) {
+    float L = sqrtf((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+    int nch = (int)(L / step_m + 0.999f);
+    if (nch < 1) nch = 1;
+    if (nch > 12) nch = 12;
+    float top_lim = (float)cam.ay + top_clip;
+    for (int k = 0; k < nch; k++) {
+        float t0 = (float)k / nch, t1 = (float)(k + 1) / nch;
+        float ax0, ay0, as0, ax1, ay1, as1;
+        if (!cam.seg(x0 + (x1 - x0) * t0, y0 + (y1 - y0) * t0, x0 + (x1 - x0) * t1, y0 + (y1 - y0) * t1,
+                     ax0, ay0, as0, ax1, ay1, as1)) continue;
+        if (ay0 < top_lim && ay1 < top_lim) continue;
+        if (ay0 > (float)cam.ay + cam.lh + 24.0f && ay1 > (float)cam.ay + cam.lh + 24.0f) continue;
+        if (((ax0 < (float)cam.ax - 30.0f && ax1 < (float)cam.ax - 30.0f)) ||
+            ((ax0 > (float)cam.ax + cam.lw + 30.0f && ax1 > (float)cam.ax + cam.lw + 30.0f))) continue;
+        float w = w_m * w_mul * (as0 + as1) * 0.5f;
+        if (w < min_px) w = min_px;
+        if (w > max_px) w = max_px;
+        map_line_seg(layer, hex, opa, (int)(w + 0.5f), ax0, ay0, ax1, ay1);
+    }
+}
+
+static void draw_route_3d_ribbon(lv_layer_t* layer, const Cam3DPersp& cam, const int16_t* rx, const int16_t* ry, int n,
+                                 const MapPreset& P, bool travelled) {
+    if (n < 2) return;
+    for (int i = 0; i < n - 1; i++) {
+        float x0 = (float)rx[i], y0 = (float)ry[i], x1 = (float)rx[i + 1], y1 = (float)ry[i + 1];
+        float L = sqrtf((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+        int nch = (int)(L / 11.0f + 0.999f);
+        if (nch < 1) nch = 1;
+        if (nch > 14) nch = 14;
+        for (int k = 0; k < nch; k++) {
+            float t0 = (float)k / nch, t1 = (float)(k + 1) / nch;
+            float ax0, ay0, as0, ax1, ay1, as1;
+            if (!cam.seg(x0 + (x1 - x0) * t0, y0 + (y1 - y0) * t0, x0 + (x1 - x0) * t1, y0 + (y1 - y0) * t1,
+                         ax0, ay0, as0, ax1, ay1, as1)) continue;
+            float top_lim = (float)cam.ay + 184.0f;
+            if (ay0 < top_lim && ay1 < top_lim) continue;
+            float s_avg = (as0 + as1) * 0.5f;
+            if (travelled) {
+                float w = 9.5f * s_avg;
+                if (w < 2.0f) w = 2.0f;
+                if (w > 28.0f) w = 28.0f;
+                map_line_seg(layer, map_dim_hex(P.road, 135), LV_OPA_COVER, (int)(w + 0.5f), ax0, ay0, ax1, ay1);
+            } else {
+                float w = 11.0f * s_avg;
+                if (w < 2.5f) w = 2.5f;
+                if (w > 34.0f) w = 34.0f;
+                map_line_seg(layer, P.route2, LV_OPA_COVER, (int)(w * 1.5f + 0.5f), ax0, ay0, ax1, ay1);
+                map_line_seg(layer, P.route, LV_OPA_COVER, (int)(w + 0.5f), ax0, ay0, ax1, ay1);
+                int wc = (int)(w * 0.26f + 0.5f); if (wc < 1) wc = 1;
+                map_line_seg(layer, 0xFFFFFFu, LV_OPA_50, wc, ax0, ay0, ax1, ay1);
+            }
+        }
+    }
+}
+
+static bool clip_line_box(float& x0, float& y0, float& x1, float& y1, float xmin, float ymin, float xmax, float ymax) {
+    float dx = x1 - x0, dy = y1 - y0;
+    float t0 = 0.0f, t1 = 1.0f;
+    float p[4] = {-dx, dx, -dy, dy};
+    float q[4] = {x0 - xmin, xmax - x0, y0 - ymin, ymax - y0};
+    for (int i = 0; i < 4; i++) {
+        if (fabsf(p[i]) < 1e-6f) { if (q[i] < 0.0f) return false; }
+        else {
+            float r = q[i] / p[i];
+            if (p[i] < 0.0f) { if (r > t1) return false; if (r > t0) t0 = r; }
+            else { if (r < t0) return false; if (r < t1) t1 = r; }
+        }
+    }
+    x1 = x0 + t1 * dx; y1 = y0 + t1 * dy;
+    x0 = x0 + t0 * dx; y0 = y0 + t0 * dy;
+    return true;
+}
+
+static void draw_map_3d_scene(lv_layer_t* layer, const lv_area_t& area, const MapPreset& P, float mpp) {
+    Cam3DPersp cam;
+    cam.setup(mpp, g_zoom, g_map->hdg, g_north_up, g_map_3d_pitch, g_pan_x, g_pan_y,
+              area.x1, area.y1, (float)lv_area_get_width(&area), (float)lv_area_get_height(&area));
+    float lw = cam.lw, lh = cam.lh;
+    int32_t ax = area.x1, ay = area.y1;
+
+    // 1) 地面主题底色 + 透视网格线
+    map_fill_rect(layer, ax, ay, (int32_t)lw, (int32_t)lh, 0, P.block, LV_OPA_COVER);
+    uint32_t gcol = P.dark ? map_dim_hex(P.road, 116) : map_mix_hex(P.road, P.block, 150);
+    float ry_min = cam.nearZ / cam.cosP - cam.camBack + 1.0f;
+    float gxmin = (float)ax - 2.0f, gxmax = (float)ax + lw + 2.0f;
+    float gymin = (float)ay + 182.0f, gymax = (float)ay + lh + 2.0f;
+    for (int k = -12; k <= 12; k++) {
+        float rx = (float)(k * 50);
+        float e0, n0, e1, n1;
+        cam.fromCam(rx, ry_min + 1.0f, e0, n0);
+        cam.fromCam(rx, 760.0f, e1, n1);
+        float x0, y0, s0, x1, y1, s1;
+        if (cam.seg(e0, n0, e1, n1, x0, y0, s0, x1, y1, s1) &&
+            clip_line_box(x0, y0, x1, y1, gxmin, gymin, gxmax, gymax)) {
+            map_line_seg(layer, gcol, LV_OPA_COVER, 1, x0, y0, x1, y1);
+        }
+    }
+    for (int k = 0; k < 18; k++) {
+        float ry = (float)(k * 50);
+        if (ry < ry_min) continue;
+        float e0, n0, e1, n1;
+        cam.fromCam(-560.0f, ry, e0, n0);
+        cam.fromCam(560.0f, ry, e1, n1);
+        float x0, y0, s0, x1, y1, s1;
+        if (cam.seg(e0, n0, e1, n1, x0, y0, s0, x1, y1, s1) &&
+            clip_line_box(x0, y0, x1, y1, gxmin, gymin, gxmax, gymax)) {
+            map_line_seg(layer, gcol, LV_OPA_COVER, 1, x0, y0, x1, y1);
+        }
+    }
+
+    // 2) 地面真实地块：街区(4) -> 绿地(2) -> 水系(1)（建筑改走 3D 立体拉伸）
+    if (g_map->area_cnt > 0) {
+        static const int kGroundOrder[3] = {4, 2, 1};
+        for (int pass = 0; pass < 3; pass++) {
+            for (int i = 0; i < g_map->area_cnt && i < MAP_MAX_AREAS; i++) {
+                const MapArea& a = g_map->areas[i];
+                if ((int)a.kind != kGroundOrder[pass]) continue;
+                int abit = (a.kind == 1) ? 2 : (a.kind == 2) ? 4 : 8;
+                if (!(g_cfg_area_mask & abit)) continue;
+                lv_opa_t opa = (a.kind == 4) ? LV_OPA_90 : LV_OPA_COVER;
+                draw_ground_poly_3d(layer, a.dx, a.dy, (int)a.n, cam, area_fill_color(a.kind, P), opa, ry_min);
+            }
+        }
+    }
+
+    // 3) 3D 透视道路（路肩外圈 + 分级路芯，近宽远窄）
+    static const float kRoadW[5] = {5.0f, 6.0f, 8.0f, 10.5f, 13.5f};
+    uint32_t casing = P.dark ? map_dim_hex(P.block, 72) : map_dim_hex(P.block, 92);
+    for (int pass_cls = 1; pass_cls <= 4; pass_cls++) {
+        for (int i = 0; i < g_map->road_cnt && i < MAP_MAX_ROADS; i++) {
+            const RoadLine& r = g_map->roads[i];
+            int c = r.cls; if (c < 1) c = 1; if (c > 4) c = 4;
+            if (c != pass_cls || r.n < 2) continue;
+            for (int j = 0; j < r.n - 1; j++) {
+                draw_seg_ribbon_3d(layer, cam, (float)r.dx[j], (float)r.dy[j], (float)r.dx[j + 1], (float)r.dy[j + 1],
+                                   kRoadW[c], 1.0f, 2.0f, 44.0f, casing, LV_OPA_COVER, 184.0f, 22.0f);
+            }
+        }
+    }
+    for (int pass_cls = 1; pass_cls <= 4; pass_cls++) {
+        uint32_t col = P.road;
+        if (pass_cls == 1) col = P.dark ? map_dim_hex(P.road, 212) : map_mix_hex(P.road, P.major, 28);
+        else if (pass_cls == 2) col = P.dark ? map_dim_hex(P.road, 224) : map_mix_hex(P.road, P.major, 16);
+        else if (pass_cls == 4) col = map_mix_hex(P.major, P.road, 70);
+        for (int i = 0; i < g_map->road_cnt && i < MAP_MAX_ROADS; i++) {
+            const RoadLine& r = g_map->roads[i];
+            int c = r.cls; if (c < 1) c = 1; if (c > 4) c = 4;
+            if (c != pass_cls || r.n < 2) continue;
+            for (int j = 0; j < r.n - 1; j++) {
+                draw_seg_ribbon_3d(layer, cam, (float)r.dx[j], (float)r.dy[j], (float)r.dx[j + 1], (float)r.dy[j + 1],
+                                   kRoadW[c], 0.82f, 1.2f, 36.0f, col, LV_OPA_COVER, 184.0f, 22.0f);
+            }
+        }
+    }
+
+    // 4) 3D 立体建筑：远 -> 近画家排序，剔除自车走廊/车后，屋顶 + 背向剔除的两个立面
+    if (g_map->area_cnt > 0 && (g_cfg_area_mask & 1)) {
+        static float b_d[MAP_MAX_AREAS], b_h[MAP_MAX_AREAS];
+        static int b_i[MAP_MAX_AREAS];
+        static float c_rx[MAP_MAX_APOLY], c_ry[MAP_MAX_APOLY];
+        static float bx0[MAP_MAX_APOLY], by0[MAP_MAX_APOLY], tx0[MAP_MAX_APOLY], ty0[MAP_MAX_APOLY];
+        static float qx[4], qy[4], shx[MAP_MAX_APOLY], shy[MAP_MAX_APOLY];
+        int bn = 0;
+        for (int i = 0; i < g_map->area_cnt && i < MAP_MAX_AREAS; i++) {
+            const MapArea& a = g_map->areas[i];
+            if (a.kind != 3 || a.n < 3 || a.n > MAP_MAX_APOLY) continue;
+            float cx = 0.0f, cy = 0.0f, area2 = 0.0f;
+            for (int k = 0; k < a.n; k++) {
+                cam.toCam((float)a.dx[k], (float)a.dy[k], c_rx[k], c_ry[k]);
+                cx += c_rx[k]; cy += c_ry[k];
+                int j = (k + 1) % a.n;
+                area2 += (float)a.dx[k] * (float)a.dy[j] - (float)a.dx[j] * (float)a.dy[k];
+            }
+            cx /= (float)a.n; cy /= (float)a.n;
+            float br = 0.0f;
+            for (int k = 0; k < a.n; k++) {
+                float d = hypotf(c_rx[k] - cx, c_ry[k] - cy);
+                if (d > br) br = d;
+            }
+            if (br < 1.0f) continue;
+            if (fabsf(cx) < br + 8.0f && cy < br + 16.0f) continue; // 自车走廊避让
+            float zc_c = cam.zcOfRy(cy);
+            if (zc_c < cam.nearZ * 1.35f) continue;
+            float h = 22.0f + sqrtf(fabsf(area2) * 0.5f) * 0.85f;
+            if (h < 26.0f) h = 26.0f;
+            if (h > 95.0f) h = 95.0f;
+            int pos = bn++;
+            while (pos > 0 && b_d[pos - 1] < zc_c) {
+                b_d[pos] = b_d[pos - 1]; b_i[pos] = b_i[pos - 1]; b_h[pos] = b_h[pos - 1];
+                pos--;
+            }
+            b_d[pos] = zc_c; b_i[pos] = i; b_h[pos] = h;
+        }
+        uint32_t col_roof = P.dark ? map_mix_hex(P.block, P.major, 145) : map_mix_hex(P.block, P.major, 95);
+        uint32_t col_b = P.dark ? map_dim_hex(col_roof, 238) : map_mix_hex(col_roof, 0xFFFFFFu, 110);
+        uint32_t col_d = P.dark ? map_dim_hex(col_roof, 168) : map_mix_hex(col_roof, P.major, 85);
+        uint32_t col_edge = P.dark ? map_dim_hex(col_roof, 125) : map_mix_hex(col_roof, P.major, 55);
+
+        for (int bi = 0; bi < bn; bi++) {
+            const MapArea& a = g_map->areas[b_i[bi]];
+            int n = (int)a.n;
+            float h = b_h[bi];
+            for (int k = 0; k < n; k++) cam.toCam((float)a.dx[k], (float)a.dy[k], c_rx[k], c_ry[k]);
+            bool ok = true;
+            for (int k = 0; k < n; k++) {
+                float s_tmp;
+                if (!cam.projectRxRy(c_rx[k], c_ry[k], 0.0f, bx0[k], by0[k], s_tmp)) { ok = false; break; }
+                if (!cam.projectRxRy(c_rx[k], c_ry[k], h, tx0[k], ty0[k], s_tmp)) { ok = false; break; }
+            }
+            if (!ok) continue;
+            // 地面接触柔和阴影（半透明黑）
+            for (int k = 0; k < n; k++) { shx[k] = bx0[k] + 3.0f; shy[k] = by0[k] + 2.0f; }
+            fill_screen_poly(layer, shx, shy, n, 0x000000u, P.dark ? LV_OPA_50 : LV_OPA_30);
+
+            float a2 = 0.0f;
+            for (int k = 0; k < n; k++) {
+                int j = (k + 1) % n;
+                a2 += c_rx[k] * c_ry[j] - c_rx[j] * c_ry[k];
+            }
+            float sgn = a2 > 0.0f ? 1.0f : -1.0f;
+            for (int k = 0; k < n; k++) {
+                int j = (k + 1) % n;
+                float ex = c_rx[j] - c_rx[k], ey = c_ry[j] - c_ry[k];
+                float onx = -ey * sgn, ony = ex * sgn;
+                float mx = (c_rx[k] + c_rx[j]) * 0.5f, my = (c_ry[k] + c_ry[j]) * 0.5f;
+                float dot = onx * (0.0f - mx) + ony * (-cam.camBack - my);
+                if (dot <= 0.0f) continue;
+                float ldir = onx * 0.6f + ony * 0.4f;
+                uint32_t fc = (ldir >= 0.0f) ? col_b : col_d;
+                qx[0] = bx0[k]; qy[0] = by0[k];
+                qx[1] = bx0[j]; qy[1] = by0[j];
+                qx[2] = tx0[j]; qy[2] = ty0[j];
+                qx[3] = tx0[k]; qy[3] = ty0[k];
+                map_tri(layer, fc, LV_OPA_COVER, qx[0], qy[0], qx[1], qy[1], qx[2], qy[2]);
+                map_tri(layer, fc, LV_OPA_COVER, qx[0], qy[0], qx[2], qy[2], qx[3], qy[3]);
+            }
+            fill_screen_poly(layer, tx0, ty0, n, col_roof, LV_OPA_COVER);
+            for (int k = 0; k < n; k++) {
+                int j = (k + 1) % n;
+                map_line_seg(layer, col_edge, LV_OPA_COVER, 1, tx0[k], ty0[k], tx0[j], ty0[j]);
+            }
+        }
+    }
+
+    // 5) 远景大气透视雾化带（压在 y=186..240 之间，让远端自然淡出到毛玻璃卡片下）
+    {
+        static const lv_opa_t kHazeOpa[6] = {LV_OPA_40, LV_OPA_40, LV_OPA_30, LV_OPA_20, LV_OPA_10, LV_OPA_10};
+        for (int k = 0; k < 6; k++) {
+            map_fill_rect(layer, ax, ay + 186 + k * 9, (int32_t)lw, 10, 0, P.block, kHazeOpa[k]);
+        }
+    }
+
+    // 6) 3D 导航路线色带（近宽远窄 + 外晕/主线/亮芯；无路线时仅在非手机导航下画 3D 展示路线）
+    if (g_map->route_n >= 2) {
+        int cut = (int)((int64_t)g_map->route_n * (int)g_nav.progress / 100);
+        if (cut < 0) cut = 0;
+        if (cut > g_map->route_n - 2) cut = g_map->route_n - 2;
+        if (cut >= 1 && g_cfg_trail_mode == 0) {
+            draw_route_3d_ribbon(layer, cam, g_map->rx, g_map->ry, cut + 1, P, true);
+        }
+        draw_route_3d_ribbon(layer, cam, g_map->rx + cut, g_map->ry + cut, g_map->route_n - cut, P, false);
+        float ex, ey, es;
+        cam.toCam((float)g_map->rx[g_map->route_n - 1], (float)g_map->ry[g_map->route_n - 1], ex, ey);
+        float sx, sy, ps;
+        if (cam.projectRxRy(ex, ey, 0.0f, sx, sy, ps) && sy > (float)ay + 184.0f) {
+            map_disc(layer, P.route2, LV_OPA_COVER, sx, sy, 22);
+            map_disc(layer, P.route, LV_OPA_COVER, sx, sy, 15);
+            map_disc(layer, 0xFFFFFFu, LV_OPA_COVER, sx, sy, 5);
+        }
+    } else if (!g_nav.phone_data) {
+        static const int16_t drx[3] = {0, 0, 95};
+        static const int16_t dry[3] = {-30, 112, 112};
+        draw_route_3d_ribbon(layer, cam, drx, dry, 3, P, false);
+        float sx, sy, ps;
+        if (cam.projectRxRy(0.0f, 112.0f, 0.0f, sx, sy, ps)) {
+            map_disc(layer, P.route2, LV_OPA_COVER, sx, sy, 20);
+            map_disc(layer, P.route, LV_OPA_COVER, sx, sy, 11);
+            map_disc(layer, 0xFFFFFFu, LV_OPA_COVER, sx, sy, 4);
+        }
+        if (cam.projectRxRy(95.0f, 112.0f, 0.0f, sx, sy, ps) && sy > (float)ay + 184.0f) {
+            map_disc(layer, 0x0B1018u, LV_OPA_COVER, sx, sy, 22);
+            map_disc(layer, P.blip, LV_OPA_COVER, sx, sy, 14);
+            map_disc(layer, 0xFFFFFFu, LV_OPA_COVER, sx, sy, 5);
+        }
+    }
+
+    // 7) 自车定位 Blip（位于 3D 透视锚点）
+    {
+        float bx = (float)ax + cam.cxS, by = (float)ay + cam.py3d;
+        map_disc(layer, P.blip, LV_OPA_30, bx, by, 46);
+        map_disc(layer, 0x05080Eu, LV_OPA_COVER, bx, by, 32);
+        map_disc(layer, P.blip, LV_OPA_COVER, bx, by, 27);
+        map_disc(layer, 0x0B1018u, LV_OPA_COVER, bx, by, 21);
+        float rad = g_map->hdg * 0.0174532925f;
+        float ang = g_north_up ? rad : 0.0f;
+        float ca = cosf(ang), sa = sinf(ang);
+        draw_rot_tri(layer, bx, by, 0, -14, -10, 10, 10, 10, ca, sa, lv_color_hex(P.blip));
+        draw_rot_tri(layer, bx, by, 0, -8, -4.5f, 5, 4.5f, 5, ca, sa, lv_color_hex(0xFFFFFFu));
+    }
+}
+
 static void on_map_draw(lv_event_t* e) {
     if (lv_event_get_code(e) != LV_EVENT_DRAW_MAIN) return;
     if (!g_map || !g_map_mux) return;
@@ -1350,6 +1855,13 @@ static void on_map_draw(lv_event_t* e) {
 
     int32_t ax = area.x1, ay = area.y1;
     float bx = (float)ax + ox, by = (float)ay + oy;
+
+    if (g_map_3d && !g_overview) {
+        draw_map_3d_scene(layer, area, P, mpp);
+        draw_perimeter_ring(layer, area, P, (int)g_nav.progress);
+        xSemaphoreGive(g_map_mux);
+        return;
+    }
 
     // 0) 全屏主题地图画布底纹
     draw_themed_backdrop(layer, area, P, ox, oy, ratio, g_map->area_cnt > 0);
@@ -1454,7 +1966,7 @@ static void on_map_draw(lv_event_t* e) {
         map_disc(layer, P.route2, LV_OPA_COVER, ex, ey, 22);
         map_disc(layer, P.route, LV_OPA_COVER, ex, ey, 15);
         map_disc(layer, 0xFFFFFFu, LV_OPA_COVER, ex, ey, 5);
-    } else {
+    } else if (!g_nav.phone_data) {
         // 展示路线（未推送手机道路数据时呈现 esp32_Navigation 标志性发光路线画布）
         float y_turn = by - 54.0f;
         if (y_turn < 202.0f) y_turn = 202.0f;
@@ -1543,8 +2055,9 @@ static void apply_home_wallpaper(lv_obj_t* scr) {
                 lv_obj_set_pos(g_lch_layer, 0, 0);
                 lv_obj_set_size(g_lch_layer, 480, 320);
                 lv_obj_remove_flag(g_lch_layer, LV_OBJ_FLAG_HIDDEN);
-                if (!g_set_open) lv_obj_move_to_index(g_lch_layer, -1);
+                if (!g_set_open && !g_ai_open) lv_obj_move_to_index(g_lch_layer, -1);
             }
+            if (g_ai_open && g_ai_layer) lv_obj_move_to_index(g_ai_layer, -1);
             launcher_refresh_status();
         }
     } else {
@@ -2015,14 +2528,17 @@ static void on_vec_icon_draw(lv_event_t* e) {
         vdisc(layer, lv_color_hex(cfg->bg_hex), cx, cy, 10.0f * s);
         break;
     }
-    case 15: { // 传图传歌上传箭头 + 托盘（上下居中）
-        int lw = (int)(2.6f * s + 0.5f);
-        vline_seg(layer, col, lw, cx, cy + 2 * s, cx, cy - 11 * s);
-        vline_seg(layer, col, lw, cx, cy - 11 * s, cx - 6.5f * s, cy - 4.5f * s);
-        vline_seg(layer, col, lw, cx, cy - 11 * s, cx + 6.5f * s, cy - 4.5f * s);
-        vline_seg(layer, col, lw, cx - 11 * s, cy + 1 * s, cx - 11 * s, cy + 10 * s);
-        vline_seg(layer, col, lw, cx - 11 * s, cy + 10 * s, cx + 11 * s, cy + 10 * s);
-        vline_seg(layer, col, lw, cx + 11 * s, cy + 10 * s, cx + 11 * s, cy + 1 * s);
+    case 15: { // AI 用量监控：三根渐升立体柱状条 + 底部坐标轴（严格居中）
+        lv_draw_rect_dsc_t bd;
+        lv_draw_rect_dsc_init(&bd);
+        bd.radius = 2; bd.bg_color = col; bd.bg_opa = LV_OPA_COVER; bd.border_opa = LV_OPA_TRANSP;
+        lv_area_t b0 = {(int32_t)(cx - 11.5f * s), (int32_t)(cy + 1.0f * s), (int32_t)(cx - 6.0f * s), (int32_t)(cy + 9.0f * s)};
+        lv_area_t b1 = {(int32_t)(cx - 2.75f * s), (int32_t)(cy - 4.0f * s), (int32_t)(cx + 2.75f * s), (int32_t)(cy + 9.0f * s)};
+        lv_area_t b2 = {(int32_t)(cx + 6.0f * s), (int32_t)(cy - 9.5f * s), (int32_t)(cx + 11.5f * s), (int32_t)(cy + 9.0f * s)};
+        lv_draw_rect(layer, &bd, &b0);
+        lv_draw_rect(layer, &bd, &b1);
+        lv_draw_rect(layer, &bd, &b2);
+        vline_seg(layer, col, (int)(2.4f * s + 0.5f), cx - 12.5f * s, cy + 11.0f * s, cx + 12.5f * s, cy + 11.0f * s);
         break;
     }
     case 16: { // 重扫 TF：双圆弧与箭头同一半径 r=10s，切向箭头严格落在弧端
@@ -2422,6 +2938,7 @@ static void apply_cfg_now(const BoardCfgPend& c) {
         if (g_set_theme_lbl) lv_label_set_text(g_set_theme_lbl, kMapPresets[c.th].name);
         s_theme_dirty = true;  // 由 settings_poll 在 LVGL 线程重建全套主题层
     }
+    g_map_3d_dirty = true;
     g_map_dirty = true;
     if (g_map_obj) lv_obj_invalidate(g_map_obj);
     ESP_LOGI(TAG, "board cfg applied: th=%d br=%d nu=%d cl=%d tm=%d am=%d",
@@ -2958,25 +3475,31 @@ static void build_layer(lv_timer_t* /*timer*/) {
     lv_obj_t* hl = moto_make_cjk(g_nav_home_btn, 0, 8, 68, 28, "桌面", MP.route, 0x0B1018u, true, true, nullptr, nullptr);
     lv_obj_set_style_text_color(hl, lv_color_hex(MP.route), 0);
 
-    // 5) 底行第二排 y=444：朝向胶囊 / 全览 / 地图主题切换胶囊 / 罗盘圆钮
-    g_orient_pill = make_rect(g_layer, 8, 444, 96, 30, 0x0B1018u, 15);
+    // 5) 底行第二排 y=444：朝向 / 全览 / 3D透视切换 / 地图主题 / 罗盘圆钮
+    g_orient_pill = make_rect(g_layer, 8, 444, 74, 30, 0x0B1018u, 15);
     glass_style(g_orient_pill, 0x0B1018u, MC_GRAF, 15, LV_OPA_80);
-    g_orient_lab = moto_make_cjk(g_orient_pill, 2, 1, 92, 28, "北朝上",
+    g_orient_lab = moto_make_cjk(g_orient_pill, 2, 1, 70, 28, "北朝上",
                                  MP.route, 0x0B1018u, true, true, &g_orient_buf, &g_orient_stride);
     g_orient_dirty = true;
 
-    g_overview_btn = make_rect(g_layer, 110, 444, 62, 30, 0x0B1018u, 15);
+    g_overview_btn = make_rect(g_layer, 86, 444, 52, 30, 0x0B1018u, 15);
     glass_style(g_overview_btn, 0x0B1018u, MC_GRAF, 15, LV_OPA_80);
     lv_obj_add_flag(g_overview_btn, LV_OBJ_FLAG_CLICKABLE);
-    g_overview_lab = moto_make_cjk(g_overview_btn, 2, 1, 58, 28, "全览",
+    g_overview_lab = moto_make_cjk(g_overview_btn, 2, 1, 48, 28, "全览",
                                    MC_WHITE, 0x0B1018u, true, true, &g_ov_buf, &g_ov_stride);
     g_overview_dirty = true;
 
-    g_map_theme_btn = make_rect(g_layer, 178, 444, 88, 30, 0x0B1018u, 15);
+    g_map_3d_btn = make_rect(g_layer, 142, 444, 46, 30, MP.route, 15);
+    glass_style(g_map_3d_btn, MP.route, MP.route, 15, LV_OPA_90);
+    g_map_3d_lab = moto_make_cjk(g_map_3d_btn, 2, 1, 42, 28, "3D",
+                                 0xFFFFFFu, 0x0B1018u, true, true, nullptr, nullptr);
+    g_map_3d_dirty = true;
+
+    g_map_theme_btn = make_rect(g_layer, 192, 444, 78, 30, 0x0B1018u, 15);
     glass_style(g_map_theme_btn, 0x0B1018u, MP.route, 15, LV_OPA_80);
     lv_obj_set_style_border_color(g_map_theme_btn, lv_color_hex(MP.route), 0);
     lv_obj_set_style_border_opa(g_map_theme_btn, LV_OPA_80, 0);
-    g_map_theme_lab = moto_make_cjk(g_map_theme_btn, 2, 1, 84, 28, MP.name,
+    g_map_theme_lab = moto_make_cjk(g_map_theme_btn, 2, 1, 74, 28, MP.name,
                                     MC_WHITE, 0x0B1018u, true, true, nullptr, nullptr);
 
     g_orient_btn = make_rect(g_layer, 274, 442, 34, 34, 0x0B1018u, LV_RADIUS_CIRCLE);
@@ -3052,10 +3575,25 @@ static void update_nav_widgets(const NavData& d) {
 
     if (g_orient_dirty) {
         g_orient_dirty = false;
-        moto_canvas_text(g_orient_lab, g_orient_buf, g_orient_stride, 92, 28, 0x0B1018u,
+        moto_canvas_text(g_orient_lab, g_orient_buf, g_orient_stride, 70, 28, 0x0B1018u,
                          g_north_up ? "北朝上" : "车头朝上", MP.route, true, true);
         if (g_orient_lab) lv_obj_set_style_text_color(g_orient_lab, lv_color_hex(MP.route), 0);
         if (g_orient_btn) lv_obj_invalidate(g_orient_btn);
+    }
+
+    if (g_map_3d_dirty) {
+        g_map_3d_dirty = false;
+        if (g_map_3d_lab) {
+            set_label_if_changed(g_map_3d_lab, g_map_3d ? "3D" : "2D");
+            lv_obj_set_style_text_color(g_map_3d_lab, lv_color_hex(g_map_3d ? 0xFFFFFFu : MP.route), 0);
+        }
+        if (g_map_3d_btn) {
+            lv_obj_set_style_bg_color(g_map_3d_btn, lv_color_hex(g_map_3d ? MP.route : 0x0B1018u), 0);
+            lv_obj_set_style_bg_opa(g_map_3d_btn, LV_OPA_90, 0);
+            lv_obj_set_style_bg_color(g_map_3d_btn, lv_color_hex(g_map_3d ? MP.route : 0x0B1018u), LV_STATE_PRESSED);
+            lv_obj_set_style_border_color(g_map_3d_btn, lv_color_hex(g_map_3d ? MP.route : MC_GRAF), 0);
+        }
+        if (g_map_obj) lv_obj_invalidate(g_map_obj);
     }
 
     // 大号 SmoothFont 抗锯齿距离读数（SF40）
@@ -4308,6 +4846,22 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                 } else if (!s_moved && s_act == 33) {
                     music_exec_cmd(4);  // 点歌名/歌手反向拉起手机播放器
                 }
+            } else if (g_ai_open) {
+                int adx = s_lx - s_sx; if (adx < 0) adx = -adx;
+                int ady = s_ly - s_sy; if (ady < 0) ady = -ady;
+                if (s_moved && ady > 56 && ady > adx) {
+                    close_ai_page();
+                    go_launcher_home();
+                } else if (!s_moved) {
+                    if (obj_hit(g_ai_back_btn, s_sx, s_sy, 8)) {
+                        close_ai_page();
+                        go_launcher_home();
+                    } else if (obj_hit(g_ai_refresh_btn, s_sx, s_sy, 10)) {
+                        ai_request_fetch(true);
+                    } else if (obj_hit(g_ai_test_btn, s_sx, s_sy, 10)) {
+                        g_ai_test_until_ms = now_ms() + 6000u;
+                    }
+                }
             } else if (info_vis) {
                 if (!s_moved) {
                     if (obj_hit(g_info_btn1, s_sx, s_sy, 6)) {
@@ -4392,6 +4946,11 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                         open_dash_page();
                     } else if (obj_hit(g_overview_btn, s_sx, s_sy, 4)) {
                         set_overview(!g_overview);
+                    } else if (obj_hit(g_map_3d_btn, s_sx, s_sy, 4)) {
+                        g_map_3d = !g_map_3d;
+                        g_map_3d_dirty = true;
+                        g_map_dirty = true;
+                        if (g_map_obj) lv_obj_invalidate(g_map_obj);
                     } else if (obj_hit(s_zoom_in_btn, s_sx, s_sy, 4)) {
                         adjust_zoom(g_zoom * 1.25f);
                     } else if (obj_hit(s_zoom_out_btn, s_sx, s_sy, 4)) {
@@ -4411,7 +4970,7 @@ static void touch_poll(lv_timer_t* /*timer*/) {
         }
     }
 
-    if (g_set_open || g_music_open || gal_open || lch_vis || info_vis || g_weather_open || g_dash_open || !g_portrait_on || !g_layer) {
+    if (g_set_open || g_music_open || gal_open || lch_vis || info_vis || g_weather_open || g_dash_open || g_ai_open || !g_portrait_on || !g_layer) {
         drag_active = false; last_count = 0; pinch_prev = 0.0f;
         return;
     }
@@ -5511,7 +6070,7 @@ static void process_request(int fd, const char* req, int req_len) {
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
             "\"dev_state\":%d,\"map_th\":%d,\"ui_light\":%d,\"xiao_status\":\"%s\",\"heap\":%u,\"time_ok\":%d,\"mc\":%d,\"ml\":%d,"
-            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"wcond\":\"%s\",\"wloc\":\"%s\",\"wlmk\":\"%s\",\"wlsrc\":\"%s\",\"icdr\":%d,\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"nst\":%d%s}",
+            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"wcond\":\"%s\",\"wloc\":\"%s\",\"wlmk\":\"%s\",\"wlsrc\":\"%s\",\"icdr\":%d,\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"m3d\":%d,\"ai_open\":%d,\"nst\":%d%s}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
             (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
@@ -5520,7 +6079,7 @@ static void process_request(int fd, const char* req, int req_len) {
             xs, (unsigned)esp_get_free_heap_size(), (int)time_ok,
             (int)g_music_has_cover, (int)strlen(g_music_lyric),
             (unsigned long)g_ui_hb, ac, mqtt_cfg, ws_cfg, (unsigned long)nav_lcd_flush_timeouts(), ou,
-            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, wcs, wlocs, wlms, wls, icdr, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_nav_init_stage, tf_f);
+            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, wcs, wlocs, wlms, wls, icdr, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_map_3d, (int)g_ai_open, (int)g_nav_init_stage, tf_f);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;
@@ -5564,6 +6123,35 @@ static void process_request(int fd, const char* req, int req_len) {
         g_req_w_cmd.store(c);
         char r[512];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"cmd\":%d}", CORS_HDR, c);
+        if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
+        send_all_blocking(fd, r, n);
+        return;
+    }
+    if (strncmp(req, "GET /nav3d", 10) == 0) {
+        int on = query_int(req, "on", -1);
+        if (on == 0 || on == 1) { g_map_3d = (on != 0); g_map_3d_dirty = true; }
+        int pt = query_int(req, "pitch", -1);
+        if (pt >= 20 && pt <= 80) g_map_3d_pitch = (float)pt;
+        g_map_dirty = true;
+        if (g_map_obj) lv_obj_invalidate(g_map_obj);
+        char r[512];
+        int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"m3d\":%d,\"pitch\":%d}",
+                         CORS_HDR, (int)g_map_3d, (int)g_map_3d_pitch);
+        if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
+        send_all_blocking(fd, r, n);
+        return;
+    }
+    if (strncmp(req, "GET /aiconfig", 13) == 0) {
+        char u[160];
+        if (query_param(req, "url", u, sizeof(u)) && u[0]) {
+            if (strncmp(u, "http://", 7) == 0) snprintf(g_ai_url, sizeof(g_ai_url), "%.159s", u);
+        }
+        int opn = query_int(req, "open", 0);
+        if (opn == 1) g_req_lch_app.store(5);
+        ai_request_fetch(true);
+        char r[512];
+        int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"open\":%d}",
+                         CORS_HDR, opn);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;
@@ -6698,6 +7286,13 @@ static void rebuild_all_layers_for_theme(int W, int H) {
     if (g_pass_layer) { lv_obj_delete(g_pass_layer); g_pass_layer = nullptr; }
     if (g_wifi_list_layer) { lv_obj_delete(g_wifi_list_layer); g_wifi_list_layer = nullptr; }
     if (g_info_layer) { lv_obj_delete(g_info_layer); g_info_layer = nullptr; }
+    close_ai_page();
+    if (g_ai_layer) { lv_obj_delete(g_ai_layer); g_ai_layer = nullptr; }
+    g_ai_dot = g_ai_upd_lbl = g_ai_hm_obj = nullptr;
+    g_ai_back_btn = g_ai_refresh_btn = g_ai_test_btn = nullptr;
+    g_lch_loc_pill = nullptr;
+    for (int i = 0; i < 3; i++) { g_ai_card[i] = g_ai_name[i] = g_ai_sub[i] = nullptr; g_ai_l1[i] = g_ai_v1[i] = g_ai_l2[i] = g_ai_v2[i] = g_ai_b1[i] = g_ai_b2[i] = g_ai_tnum[i] = nullptr; }
+    for (int i = 0; i < 5; i++) { g_ai_mname[i] = g_ai_mtok[i] = nullptr; }
     if (g_set_layer) { lv_obj_delete(g_set_layer); g_set_layer = nullptr; }
     g_set_built = false;
     g_set_close_btn = nullptr;
@@ -6726,6 +7321,7 @@ static void rebuild_all_layers_for_theme(int W, int H) {
     s_lch_w_icon_cur = -1;
     s_pending_push_target = 0;
     g_alt_val_c = g_temp_val_c = g_map_theme_btn = g_map_theme_lab = nullptr;
+    g_map_3d_btn = g_map_3d_lab = nullptr;
     g_speed_bar_fill = g_lch_date_lbl = g_lch_dot = g_lch_imu_btn = nullptr;
     g_lch_clk = g_lch_stat_c = nullptr;
     g_set_imu_btn = g_music_like_btn = nullptr;
@@ -6832,10 +7428,10 @@ static void settings_poll(lv_timer_t* /*timer*/) {
 // 480x320 横屏：顶部深色状态卡（时钟 + TF/WiFi 状态），4x2 共 8 个独立功能卡片单元
 // ---------------------------------------------------------------------------
 static const char* LCH_LABELS[8] = {
-    "小智AI", "音乐", "相册", "导航", "设置", "传图传歌", "重扫TF", "设备信息"
+    "小智AI", "音乐", "相册", "导航", "设置", "AI监控", "重扫TF", "设备信息"
 };
 static const char* LCH_EN[8] = {
-    "XIAOZHI", "MUSIC", "PHOTOS", "NAV", "SETTING", "UPLOAD", "RESCAN", "SYSTEM"
+    "XIAOZHI", "MUSIC", "PHOTOS", "NAV", "SETTING", "AI MON", "RESCAN", "SYSTEM"
 };
 
 static void ensure_xz_back_btn(lv_obj_t* scr) {
@@ -6855,9 +7451,14 @@ static void build_launcher_layer(lv_obj_t* scr) {
     lv_obj_add_event_cb(g_lch_layer, on_glow_bg_draw, LV_EVENT_DRAW_MAIN, nullptr);
     lv_obj_add_flag(g_lch_layer, LV_OBJ_FLAG_CLICKABLE);
 
-    // 顶部大时钟毛玻璃卡 (14,10,452,92) r=24：SF76 大时钟 + 日期 + 状态圆点/连接信息
+    // 顶部大时钟毛玻璃卡 (14,10,452,92) r=24：底部 3D 挤出底座 + 顶面倒角高光
+    lv_obj_t* sb_slab = make_rect_simple(g_lch_layer, 14, 15, 452, 92, 0x05080Eu, 24);
+    moto_style_obj(sb_slab, 0x05080Eu, 0x1A3044u, 1, 24);
+    lv_obj_remove_flag(sb_slab, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_t* sb = make_rect_simple(g_lch_layer, 14, 10, 452, 92, 0x0B111Au, 24);
     glass_style(sb, 0x0B111Au, 0x2A384Eu, 24, LV_OPA_80);
+    lv_obj_t* sb_hl = make_rect_simple(sb, 20, 2, 412, 2, 0x26364Cu, 1);
+    lv_obj_remove_flag(sb_hl, LV_OBJ_FLAG_CLICKABLE);
     g_lch_clk = moto_make_cjk(sb, 18, 7, 228, 78, "--:--", MC_WHITE, 0x0B111Au, false, false,
                               &g_lch_clk_buf, &g_lch_clk_stride);
     set_label_font(g_lch_clk, &nav_smooth_76, 78);
@@ -6883,10 +7484,21 @@ static void build_launcher_layer(lv_obj_t* scr) {
         int col = i % 4, row = i / 4;
         int x = grid_x + col * (tile_w + tile_gap);
         int y = row == 0 ? 110 : 196;
+        uint32_t accent = (i == 5) ? MC_GREEN : ((i == 0 || i == 1 || i == 2 || i == 3) ? MC_ICE : 0x8FA6C4u);
+        // 3D 键帽挤出底座（曜石黑微光风格，带主题色暗边）
+        uint32_t slab_bg = (i == 5) ? 0x072016u : ((accent == MC_ICE) ? 0x0A1724u : 0x0B111Bu);
+        uint32_t slab_bd = (i == 5) ? 0x135C3Au : ((accent == MC_ICE) ? 0x1C3A52u : 0x1B2636u);
+        lv_obj_t* t_slab = make_rect_simple(g_lch_layer, x, y + 4, tile_w, 80, slab_bg, 20);
+        moto_style_obj(t_slab, slab_bg, slab_bd, 1, 20);
+        lv_obj_remove_flag(t_slab, LV_OBJ_FLAG_CLICKABLE);
+
         g_lch_tiles[i] = make_rect_simple(g_lch_layer, x, y, 109, 80, 0x0E1520u, 20);
         glass_style(g_lch_tiles[i], 0x0E1520u, MC_GRAF, 20, LV_OPA_80);
+        lv_obj_t* t_hl = make_rect_simple(g_lch_tiles[i], 18, 3, tile_w - 36, 2, 0x28384Eu, 1);
+        lv_obj_remove_flag(t_hl, LV_OBJ_FLAG_CLICKABLE);
 
-        uint32_t accent = (i == 0 || i == 1 || i == 2 || i == 3 || i == 5) ? MC_ICE : 0x8FA6C4u;
+        lv_obj_t* ring_sh = make_rect_simple(g_lch_tiles[i], 34, 9, 40, 40, 0x090E16u, LV_RADIUS_CIRCLE);
+        lv_obj_remove_flag(ring_sh, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_t* ring = make_rect_simple(g_lch_tiles[i], 34, 7, 40, 40, 0x162232u, LV_RADIUS_CIRCLE);
         moto_style_obj(ring, 0x162232u, accent, 1, LV_RADIUS_CIRCLE);
         lv_obj_remove_flag(ring, LV_OBJ_FLAG_CLICKABLE);
@@ -6899,21 +7511,29 @@ static void build_launcher_layer(lv_obj_t* scr) {
                       true, true, nullptr, nullptr);
     }
 
-    // 底部整排天气毛玻璃条：左软件绘制天气图标，中温湿度状况，右地标塔图标+纯中文当前地点
+    // 底部整排天气毛玻璃条 + 右侧独立 3D 定位/著名地标胶囊（消除右侧空白）
     g_lch_imu_btn = nullptr;
-    g_lch_w_btn = make_rect_simple(g_lch_layer, 14, 282, 452, 34, 0x0E1520u, 17);
+    lv_obj_t* w_slab = make_rect_simple(g_lch_layer, 14, 288, 452, 34, 0x05080Eu, 17);
+    moto_style_obj(w_slab, 0x05080Eu, 0x183044u, 1, 17);
+    lv_obj_remove_flag(w_slab, LV_OBJ_FLAG_CLICKABLE);
+    g_lch_w_btn = make_rect_simple(g_lch_layer, 14, 284, 452, 34, 0x0E1520u, 17);
     glass_style(g_lch_w_btn, 0x0E1520u, MC_ICE, 17, LV_OPA_80);
     lv_obj_set_style_border_width(g_lch_w_btn, 1, 0);
 
     g_lch_w_ic = moto_make_canvas(g_lch_w_btn, &g_lch_w_ic_buf, &g_lch_w_ic_stride, 7, 3, 28, 28);
-    g_lch_w_lbl = moto_make_cjk(g_lch_w_btn, 41, 3, 172, 28, "天气 --°", MC_ICE, 0x0E1520u,
+    g_lch_w_lbl = moto_make_cjk(g_lch_w_btn, 39, 3, 162, 28, "天气 --°", MC_ICE, 0x0E1520u,
                                 false, true, nullptr, nullptr);
     set_label_font(g_lch_w_lbl, &nav_smooth_16, 28);
 
-    g_lch_w_lmk_ic = moto_make_canvas(g_lch_w_btn, &g_lch_w_lmk_buf, &g_lch_w_lmk_stride, 218, 3, 22, 28);
-    g_lch_w_loc = moto_make_cjk(g_lch_w_btn, 246, 5, 198, 24, "位置反查中…", MC_SOFT, 0x0E1520u,
-                                false, false, nullptr, nullptr);
-    set_label_font(g_lch_w_loc, &nav_smooth_16, 28);
+    make_rect_simple(g_lch_w_btn, 205, 6, 1, 22, 0x263244u, 0);
+    g_lch_loc_pill = make_rect_simple(g_lch_w_btn, 211, 3, 235, 28, 0x141E2Du, 14);
+    moto_style_obj(g_lch_loc_pill, 0x141E2Du, 0x2E405Au, 1, 14);
+    lv_obj_remove_flag(g_lch_loc_pill, LV_OBJ_FLAG_CLICKABLE);
+
+    g_lch_w_lmk_ic = moto_make_canvas(g_lch_loc_pill, &g_lch_w_lmk_buf, &g_lch_w_lmk_stride, 6, 0, 22, 28);
+    g_lch_w_loc = moto_make_cjk(g_lch_loc_pill, 33, 2, 196, 24, "位置反查中…", MC_WHITE, 0x141E2Du,
+                                false, true, nullptr, nullptr);
+    set_label_font(g_lch_w_loc, &nav_smooth_16, 24);
     lv_obj_set_style_text_align(g_lch_w_loc, LV_TEXT_ALIGN_LEFT, 0);
     lv_label_set_long_mode(g_lch_w_loc, LV_LABEL_LONG_DOT);
     s_lch_w_icon_cur = -1;
@@ -6973,6 +7593,7 @@ static void launcher_refresh_status(void) {
         bool wok = g_w.valid;
         char cond[24]; memcpy(cond, g_w.cond, sizeof(cond)); cond[23] = '\0';
         char wloc[28]; memcpy(wloc, g_w.loc, sizeof(wloc)); wloc[27] = '\0';
+        char wlmk[32]; memcpy(wlmk, g_w.lmk, sizeof(wlmk)); wlmk[31] = '\0';
         int t10 = g_w.temp_c10, hum = g_w.humidity, wic = g_w.icon;
         portEXIT_CRITICAL(&g_w_lock);
         char wb[64];
@@ -6991,7 +7612,8 @@ static void launcher_refresh_status(void) {
 
         if (g_lch_w_loc) {
             char lb[64];
-            if (wloc[0]) snprintf(lb, sizeof(lb), "%.27s", wloc);
+            if (wlmk[0]) snprintf(lb, sizeof(lb), "%.36s", wlmk);
+            else if (wloc[0]) snprintf(lb, sizeof(lb), "%.36s", wloc);
             else snprintf(lb, sizeof(lb), "位置反查中…");
             utf8_trim_partial(lb);
             set_label_if_changed(g_lch_w_loc, lb);
@@ -7096,7 +7718,483 @@ static void reset_manual_nav_for_home(void) {
     nav_set(z);
 }
 
+// ---------------------------------------------------------------------------
+// AI / Agent 用量监控页（横屏 480x320 曜石黑微光，局域网拉取 fast_server.cjs）
+// ---------------------------------------------------------------------------
+struct AiCardData {
+    char name[24], sub[22], l1[20], v1[20], l2[20], v2[20];
+    int p1, p2; bool alert;
+};
+struct AiModelData { char name[24], tok[16]; int pct; };
+struct AiMonData {
+    bool valid, alert_all, wb_conn;
+    char stamp[12], status[44];
+    AiCardData cards[3];
+    AiModelData models[5];
+    int model_n;
+    char t_num[14], t_unit[8], d7_num[14], d7_unit[8], d30_num[14], d30_unit[8];
+    int days[140];
+    uint32_t rev;
+};
+static AiMonData s_ai;
+static SemaphoreHandle_t g_ai_mux = nullptr;
+static std::atomic<bool> s_ai_force_fetch{false};
+static std::atomic<bool> s_ai_task_started{false};
+static volatile bool s_ai_fetching = false;
+static const uint32_t kAiAcc[3] = {0x38BDF8u, 0xFFB300u, 0xA78BFAu};
+
+static void ensure_ai_mutex(void) {
+    if (!g_ai_mux) g_ai_mux = xSemaphoreCreateMutex();
+}
+
+static void slice_object(const char* start, const char* end_limit, char* out, size_t cap) {
+    out[0] = '\0';
+    if (!start || start >= end_limit || *start != '{') return;
+    const char* end = strchr(start, '}');
+    if (!end || end > end_limit) return;
+    size_t len = (size_t)(end - start + 1);
+    if (len >= cap) len = cap - 1;
+    memcpy(out, start, len);
+    out[len] = '\0';
+}
+
+static bool ai_parse_summary(char* buf) {
+    if (!buf || !strstr(buf, "\"cards\"") || json_get_bool(buf, "warming_up")) return false;
+    static AiMonData tmp; // static 避免大结构体占栈触发 -Werror=frame-larger-than
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.valid = true;
+    tmp.alert_all = json_get_bool(buf, "alert_all");
+    json_get_str(buf, "stamp", tmp.stamp, sizeof(tmp.stamp));
+    tmp.stamp[11] = '\0';
+
+    const char* wb = strstr(buf, "\"wb\"");
+    if (wb) {
+        const char* ws = strchr(wb, '{');
+        static char wseg[256];
+        slice_object(ws, buf + strlen(buf), wseg, sizeof(wseg));
+        tmp.wb_conn = json_get_bool(wseg, "connected");
+    }
+
+    const char* cp = strstr(buf, "\"cards\":[");
+    if (!cp) cp = strstr(buf, "\"cards\": [");
+    if (!cp) cp = strchr(buf, '[');
+    for (int i = 0; i < 3; i++) {
+        if (cp) cp = strchr(cp, '{');
+        if (!cp) break;
+        static char cseg[512];
+        slice_object(cp, buf + strlen(buf), cseg, sizeof(cseg));
+        if (!cseg[0]) break;
+        json_get_str(cseg, "name", tmp.cards[i].name, sizeof(tmp.cards[i].name));
+        json_get_str(cseg, "sub", tmp.cards[i].sub, sizeof(tmp.cards[i].sub));
+        json_get_str(cseg, "label1", tmp.cards[i].l1, sizeof(tmp.cards[i].l1));
+        json_get_str(cseg, "val1", tmp.cards[i].v1, sizeof(tmp.cards[i].v1));
+        json_get_str(cseg, "label2", tmp.cards[i].l2, sizeof(tmp.cards[i].l2));
+        json_get_str(cseg, "val2", tmp.cards[i].v2, sizeof(tmp.cards[i].v2));
+        tmp.cards[i].p1 = json_get_int(cseg, "pct1", 0);
+        tmp.cards[i].p2 = json_get_int(cseg, "pct2", 0);
+        tmp.cards[i].alert = json_get_bool(cseg, "alert");
+        cp = strchr(cp, '}');
+        if (cp) cp++;
+    }
+
+    const char* up = strstr(buf, "\"usage\"");
+    if (up) {
+        const char* us = strchr(up, '{');
+        const char* ue = us ? strchr(us, '}') : nullptr;
+        if (us && ue) {
+            static char useg[2048];
+            size_t ulen = (size_t)(ue - us + 1);
+            if (ulen >= sizeof(useg)) ulen = sizeof(useg) - 1;
+            memcpy(useg, us, ulen); useg[ulen] = '\0';
+            json_get_str(useg, "today_num", tmp.t_num, sizeof(tmp.t_num));
+            json_get_str(useg, "today_unit", tmp.t_unit, sizeof(tmp.t_unit));
+            json_get_str(useg, "d7_num", tmp.d7_num, sizeof(tmp.d7_num));
+            json_get_str(useg, "d7_unit", tmp.d7_unit, sizeof(tmp.d7_unit));
+            json_get_str(useg, "d30_num", tmp.d30_num, sizeof(tmp.d30_num));
+            json_get_str(useg, "d30_unit", tmp.d30_unit, sizeof(tmp.d30_unit));
+            const char* dp = strstr(us, "\"days\"");
+            if (dp) {
+                dp = strchr(dp, '[');
+                if (dp) {
+                    dp++;
+                    for (int k = 0; k < 140 && *dp && *dp != ']'; k++) {
+                        while (*dp == ' ' || *dp == ',') dp++;
+                        if (*dp == ']' || !*dp) break;
+                        char* endp = nullptr;
+                        long dv = strtol(dp, &endp, 10);
+                        if (!endp || endp == dp) break;
+                        tmp.days[k] = (int)dv;
+                        dp = endp;
+                    }
+                }
+            }
+        }
+    }
+
+    const char* mp = strstr(buf, "\"models\"");
+    if (mp) mp = strchr(mp, '[');
+    for (int i = 0; i < 5; i++) {
+        if (!mp) break;
+        mp = strchr(mp, '{');
+        if (!mp) break;
+        static char mseg[320];
+        slice_object(mp, buf + strlen(buf), mseg, sizeof(mseg));
+        if (!mseg[0]) break;
+        json_get_str(mseg, "name", tmp.models[i].name, sizeof(tmp.models[i].name));
+        json_get_str(mseg, "tok", tmp.models[i].tok, sizeof(tmp.models[i].tok));
+        tmp.models[i].pct = json_get_int(mseg, "pct", 0);
+        tmp.model_n = i + 1;
+        mp = strchr(mp, '}');
+        if (mp) mp++;
+    }
+    if (tmp.cards[0].name[0] == '\0') return false;
+    snprintf(tmp.status, sizeof(tmp.status), "已连接 %s", tmp.stamp[0] ? tmp.stamp : "--:--");
+    ensure_ai_mutex();
+    if (g_ai_mux && xSemaphoreTake(g_ai_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+        uint32_t r = s_ai.rev + 1;
+        s_ai = tmp;
+        s_ai.rev = r;
+        xSemaphoreGive(g_ai_mux);
+    }
+    return true;
+}
+
+static bool ai_has_wifi_ip(void) {
+    esp_netif_t* sn = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!sn) return false;
+    esp_netif_ip_info_t info;
+    memset(&info, 0, sizeof(info));
+    if (esp_netif_get_ip_info(sn, &info) != ESP_OK) return false;
+    return info.ip.addr != 0;
+}
+
+static bool ai_http_fetch_once(void) {
+    size_t total = 0;
+    bool ok = false;
+    char* buf = (char*)heap_caps_malloc(24576, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) return false;
+    auto net = Board::GetInstance().GetNetwork();
+    if (net) {
+        auto http = net->CreateHttp(0);
+        if (http) {
+            http->SetTimeout(5000);
+            http->SetKeepAlive(false);
+            http->SetHeader("Connection", "close");
+            http->SetHeader("Accept-Encoding", "identity");
+            if (http->Open("GET", g_ai_url)) {
+                auto sc = http->GetStatusCode();
+                if (sc && *sc == 200) {
+                    while (total + 1 < 24576) {
+                        auto r = http->Read(buf + total, 24576 - 1 - total);
+                        if (!r || *r <= 0) break;
+                        total += (size_t)(*r);
+                    }
+                    ok = (total > 20);
+                }
+            }
+            http->Close();
+        }
+    }
+    if (ok) {
+        buf[total] = '\0';
+        ok = ai_parse_summary(buf);
+    }
+    heap_caps_free(buf);
+    if (!ok) {
+        ensure_ai_mutex();
+        if (g_ai_mux && xSemaphoreTake(g_ai_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+            snprintf(s_ai.status, sizeof(s_ai.status), "桥接未响应·查电脑脚本");
+            s_ai.rev++;
+            xSemaphoreGive(g_ai_mux);
+        }
+    }
+    return ok;
+}
+
+static void ai_fetch_task(void* /*arg*/) {
+    uint32_t last_try = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(450));
+        uint32_t now = now_ms();
+        bool want_open = (g_ai_open && !g_portrait_on);
+        bool force = s_ai_force_fetch.load();
+        if (!want_open && !force) { vTaskDelay(pdMS_TO_TICKS(600)); continue; }
+        if (now < 25000u) continue; // 启动前 25 秒留给配网/MQTT/OTA 稳定
+        if (!ai_has_wifi_ip()) continue;
+        if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) continue; // 铁律：ds!=3 绝不拉取
+        if (last_try != 0 && now - last_try < 4000u) continue;
+        if (!force && want_open && now - last_try < 25000u) continue;
+        force = s_ai_force_fetch.exchange(false);
+        last_try = now;
+        s_ai_fetching = true;
+        ai_http_fetch_once();
+        s_ai_fetching = false;
+    }
+}
+
+static void ai_request_fetch(bool force) {
+    if (force) s_ai_force_fetch.store(true);
+    if (!s_ai_task_started.load()) {
+        BaseType_t ok = xTaskCreateWithCaps(ai_fetch_task, "ai_mon", 16384, nullptr, 3, nullptr, MALLOC_CAP_SPIRAM);
+        if (ok == pdPASS) s_ai_task_started.store(true);
+        else ESP_LOGW(TAG, "ai_mon task create failed");
+    }
+}
+
+static const int kAiHmPal[5] = {0x243244, 0x134E3C, 0x187A56, 0x21B67A, 0x5EEA8D};
+
+static void on_ai_heatmap_draw(lv_event_t* e) {
+    if (lv_event_get_code(e) != LV_EVENT_DRAW_MAIN) return;
+    lv_obj_t* obj = lv_event_get_target_obj(e);
+    lv_layer_t* layer = lv_event_get_layer(e);
+    if (!obj || !layer) return;
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    for (int col = 0; col < 20; col++) {
+        for (int row = 0; row < 7; row++) {
+            int idx = col * 7 + row;
+            int v = s_ai.days[idx];
+            if (v < 0) v = 0;
+            if (v > 4) v = 4;
+            map_fill_rect(layer, a.x1 + col * 11, a.y1 + row * 8, 9, 6, 2, (uint32_t)kAiHmPal[v], LV_OPA_COVER);
+        }
+    }
+}
+
+static lv_obj_t* ai_make_btn(lv_obj_t* parent, int x, int y, int w, int h,
+                             uint32_t border, const char* txt, uint32_t fg) {
+    lv_obj_t* b = make_rect_simple(parent, x, y, w, h, MC_PANEL, 10);
+    glass_style(b, MC_PANEL, border, 10, LV_OPA_COVER);
+    lv_obj_t* l = moto_make_cjk(b, 1, 1, w - 2, h - 2, txt, fg, MC_PANEL, true, true, nullptr, nullptr);
+    set_label_font(l, &nav_smooth_16, h - 2);
+    return b;
+}
+
+static void build_ai_layer(lv_obj_t* scr) {
+    if (g_ai_layer || !scr) return;
+    g_ai_layer = make_rect_simple(scr, 0, 0, 480, 320, 0x06090Fu, 0);
+    lv_obj_add_event_cb(g_ai_layer, on_glow_bg_draw, LV_EVENT_DRAW_MAIN, nullptr);
+    lv_obj_add_flag(g_ai_layer, LV_OBJ_FLAG_CLICKABLE);
+
+    g_ai_dot = make_rect_simple(g_ai_layer, 14, 19, 10, 10, MC_AMBER, LV_RADIUS_CIRCLE);
+    lv_obj_t* title = moto_make_cjk(g_ai_layer, 32, 9, 216, 30, "AI 用量监控 · Token", MC_WHITE, 0x06090Fu,
+                                    false, true, nullptr, nullptr);
+    set_label_font(title, &nav_smooth_16, 30);
+    lv_label_set_long_mode(title, LV_LABEL_LONG_CLIP);
+
+    g_ai_test_btn = ai_make_btn(g_ai_layer, 256, 10, 80, 30, MC_AMBER, "测试告警", MC_AMBER);
+    g_ai_refresh_btn = ai_make_btn(g_ai_layer, 342, 10, 60, 30, MC_ICE, "刷新", MC_ICE);
+    g_ai_back_btn = ai_make_btn(g_ai_layer, 408, 10, 62, 30, MC_GRAF, "返回", MC_WHITE);
+
+    for (int i = 0; i < 3; i++) {
+        int x = 10 + i * 156, y = 44;
+        g_ai_card[i] = make_rect_simple(g_ai_layer, x, y, 148, 114, 0x0F1520u, 14);
+        glass_style(g_ai_card[i], 0x0F1520u, kAiAcc[i], 14, LV_OPA_COVER);
+        lv_obj_set_style_border_opa(g_ai_card[i], LV_OPA_80, 0);
+        lv_obj_t* ab = make_rect_simple(g_ai_card[i], 10, 6, 28, 3, kAiAcc[i], 2);
+        lv_obj_remove_flag(ab, LV_OBJ_FLAG_CLICKABLE);
+
+        g_ai_name[i] = moto_make_cjk(g_ai_card[i], 10, 11, 130, 22, "--", MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
+        set_label_font(g_ai_name[i], &nav_smooth_16, 22);
+        lv_label_set_long_mode(g_ai_name[i], LV_LABEL_LONG_CLIP);
+        g_ai_sub[i] = moto_make_cjk(g_ai_card[i], 10, 31, 130, 20, "", MC_QUIET, 0x0F1520u, false, false, nullptr, nullptr);
+        set_label_font(g_ai_sub[i], &nav_smooth_16, 20);
+        lv_label_set_long_mode(g_ai_sub[i], LV_LABEL_LONG_CLIP);
+
+        g_ai_l1[i] = moto_make_cjk(g_ai_card[i], 10, 50, 80, 20, "", MC_SOFT, 0x0F1520u, false, false, nullptr, nullptr);
+        set_label_font(g_ai_l1[i], &nav_smooth_16, 20);
+        lv_label_set_long_mode(g_ai_l1[i], LV_LABEL_LONG_CLIP);
+        g_ai_v1[i] = moto_make_cjk(g_ai_card[i], 84, 49, 56, 22, "--", MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
+        set_label_font(g_ai_v1[i], &nav_smooth_16, 22);
+        lv_obj_set_style_text_align(g_ai_v1[i], LV_TEXT_ALIGN_RIGHT, 0);
+        lv_label_set_long_mode(g_ai_v1[i], LV_LABEL_LONG_CLIP);
+
+        lv_obj_t* tr1 = make_rect_simple(g_ai_card[i], 10, 70, 128, 5, 0x202B3Bu, 2);
+        lv_obj_remove_flag(tr1, LV_OBJ_FLAG_CLICKABLE);
+        g_ai_b1[i] = make_rect_simple(g_ai_card[i], 10, 70, 1, 5, kAiAcc[i], 2);
+        lv_obj_remove_flag(g_ai_b1[i], LV_OBJ_FLAG_CLICKABLE);
+
+        g_ai_l2[i] = moto_make_cjk(g_ai_card[i], 10, 79, 80, 20, "", MC_SOFT, 0x0F1520u, false, false, nullptr, nullptr);
+        set_label_font(g_ai_l2[i], &nav_smooth_16, 20);
+        lv_label_set_long_mode(g_ai_l2[i], LV_LABEL_LONG_CLIP);
+        g_ai_v2[i] = moto_make_cjk(g_ai_card[i], 84, 78, 56, 22, "--", MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
+        set_label_font(g_ai_v2[i], &nav_smooth_16, 22);
+        lv_obj_set_style_text_align(g_ai_v2[i], LV_TEXT_ALIGN_RIGHT, 0);
+        lv_label_set_long_mode(g_ai_v2[i], LV_LABEL_LONG_CLIP);
+
+        lv_obj_t* tr2 = make_rect_simple(g_ai_card[i], 10, 102, 128, 5, 0x202B3Bu, 2);
+        lv_obj_remove_flag(tr2, LV_OBJ_FLAG_CLICKABLE);
+        g_ai_b2[i] = make_rect_simple(g_ai_card[i], 10, 102, 1, 5, kAiAcc[i], 2);
+        lv_obj_remove_flag(g_ai_b2[i], LV_OBJ_FLAG_CLICKABLE);
+    }
+
+    // 左下：今日/近7天/近30天汇总 + 20x7 热力图
+    lv_obj_t* hmc = make_rect_simple(g_ai_layer, 10, 164, 238, 146, 0x0F1520u, 16);
+    glass_style(hmc, 0x0F1520u, MC_GRAF, 16, LV_OPA_COVER);
+    lv_obj_t* ht = moto_make_cjk(hmc, 12, 6, 112, 22, "Token 趋势", MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
+    set_label_font(ht, &nav_smooth_16, 22);
+    g_ai_upd_lbl = moto_make_cjk(hmc, 122, 7, 104, 20, "加载中…", MC_QUIET, 0x0F1520u, false, false, nullptr, nullptr);
+    set_label_font(g_ai_upd_lbl, &nav_smooth_16, 20);
+    lv_obj_set_style_text_align(g_ai_upd_lbl, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_long_mode(g_ai_upd_lbl, LV_LABEL_LONG_CLIP);
+
+    static const char* kCaps[3] = {"今日", "近7天", "近30天"};
+    for (int j = 0; j < 3; j++) {
+        lv_obj_t* cl = moto_make_cjk(hmc, 12 + j * 74, 30, 70, 20, kCaps[j], MC_QUIET, 0x0F1520u, false, false, nullptr, nullptr);
+        set_label_font(cl, &nav_smooth_16, 20);
+        g_ai_tnum[j] = moto_make_cjk(hmc, 12 + j * 74, 49, 72, 24, "--", j == 0 ? MC_ICE : MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
+        set_label_font(g_ai_tnum[j], &nav_smooth_16, 24);
+        lv_label_set_long_mode(g_ai_tnum[j], LV_LABEL_LONG_CLIP);
+    }
+    g_ai_hm_obj = make_rect_simple(hmc, 12, 80, 218, 54, 0x0F1520u, 0);
+    lv_obj_set_style_bg_opa(g_ai_hm_obj, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(g_ai_hm_obj, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(g_ai_hm_obj, on_ai_heatmap_draw, LV_EVENT_DRAW_MAIN, nullptr);
+
+    // 右下：近7天 Top5 模型
+    lv_obj_t* mc = make_rect_simple(g_ai_layer, 256, 164, 214, 146, 0x0F1520u, 16);
+    glass_style(mc, 0x0F1520u, MC_GRAF, 16, LV_OPA_COVER);
+    lv_obj_t* mt = moto_make_cjk(mc, 12, 6, 190, 22, "模型排行 · 近7天", MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
+    set_label_font(mt, &nav_smooth_16, 22);
+    for (int j = 0; j < 5; j++) {
+        int y = 32 + j * 22;
+        lv_obj_t* rb = make_rect_simple(mc, 12, y + 5, 3, 12, kAiAcc[j % 3], 1);
+        lv_obj_remove_flag(rb, LV_OBJ_FLAG_CLICKABLE);
+        g_ai_mname[j] = moto_make_cjk(mc, 20, y, 124, 22, "", MC_SOFT, 0x0F1520u, false, false, nullptr, nullptr);
+        set_label_font(g_ai_mname[j], &nav_smooth_16, 22);
+        lv_label_set_long_mode(g_ai_mname[j], LV_LABEL_LONG_CLIP);
+        g_ai_mtok[j] = moto_make_cjk(mc, 144, y, 58, 22, "", MC_WHITE, 0x0F1520u, false, true, nullptr, nullptr);
+        set_label_font(g_ai_mtok[j], &nav_smooth_16, 22);
+        lv_obj_set_style_text_align(g_ai_mtok[j], LV_TEXT_ALIGN_RIGHT, 0);
+        lv_label_set_long_mode(g_ai_mtok[j], LV_LABEL_LONG_CLIP);
+    }
+    lv_obj_add_flag(g_ai_layer, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void open_ai_page(void) {
+    nav_settings_set(false);
+    close_info_panel();
+    close_dash_page();
+    close_music_now();
+    nav_tf_close_gallery();
+    if (g_weather_open) close_weather_page();
+    if (g_portrait_on) leave_portrait();
+    g_home_lch_mode = true;
+    lv_obj_t* scr = lv_screen_active();
+    apply_home_wallpaper(scr);
+    build_ai_layer(scr);
+    if (!g_ai_layer) return;
+    if (lv_obj_get_parent(g_ai_layer) != scr) lv_obj_set_parent(g_ai_layer, scr);
+    lv_obj_set_size(g_ai_layer, 480, 320);
+    lv_obj_set_pos(g_ai_layer, 0, 0);
+    g_ai_open = true;
+    lv_obj_remove_flag(g_ai_layer, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_to_index(g_ai_layer, -1);
+    lv_obj_invalidate(g_ai_layer);
+    ai_request_fetch(!s_ai.valid);
+}
+
+static void close_ai_page(void) {
+    g_ai_open = false;
+    if (g_ai_layer) lv_obj_add_flag(g_ai_layer, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void ai_ui_tick(void) {
+    if (!g_ai_open || !g_ai_layer) return;
+    if (g_portrait_on || g_set_open || g_music_open || g_weather_open) {
+        close_ai_page();
+        return;
+    }
+    uint32_t now = now_ms();
+    static uint32_t s_last_top_ms = 0, s_last_lbl_ms = 0;
+    static int s_last_blink_key = -1;
+
+    // 告警红闪（550ms 非阻塞闪烁，告警消失立即恢复曜石黑卡片）
+    bool test_alert = (now < g_ai_test_until_ms);
+    int bkey = 0;
+    for (int i = 0; i < 3; i++) {
+        bool al = test_alert || s_ai.cards[i].alert || s_ai.alert_all;
+        if (al && ((now / 550u) % 2u == 0u)) bkey |= (1 << i);
+    }
+    if (bkey != s_last_blink_key) {
+        s_last_blink_key = bkey;
+        for (int i = 0; i < 3; i++) {
+            if (!g_ai_card[i]) continue;
+            if ((bkey >> i) & 1) {
+                lv_obj_set_style_bg_color(g_ai_card[i], lv_color_hex(0x5B1622u), 0);
+                lv_obj_set_style_border_color(g_ai_card[i], lv_color_hex(0xEF4444u), 0);
+                lv_obj_set_style_border_width(g_ai_card[i], 2, 0);
+                lv_obj_set_style_border_opa(g_ai_card[i], LV_OPA_COVER, 0);
+            } else {
+                lv_obj_set_style_bg_color(g_ai_card[i], lv_color_hex(0x0F1520u), 0);
+                lv_obj_set_style_border_color(g_ai_card[i], lv_color_hex(kAiAcc[i]), 0);
+                lv_obj_set_style_border_width(g_ai_card[i], 1, 0);
+                lv_obj_set_style_border_opa(g_ai_card[i], LV_OPA_80, 0);
+            }
+        }
+    }
+    if (g_ai_dot) {
+        uint32_t dc = (test_alert || s_ai.alert_all) ? 0xEF4444u : (s_ai.valid ? MC_GREEN : MC_AMBER);
+        lv_obj_set_style_bg_color(g_ai_dot, lv_color_hex(dc), 0);
+    }
+
+    if (now - s_last_top_ms > 450u) {
+        s_last_top_ms = now;
+        if (lv_obj_get_parent(g_ai_layer) == lv_screen_active()) {
+            lv_obj_move_to_index(g_ai_layer, -1);
+        }
+    }
+    if (now - s_last_lbl_ms < 420u) return;
+    s_last_lbl_ms = now;
+
+    static AiMonData snap;
+    bool got_snap = false;
+    ensure_ai_mutex();
+    if (g_ai_mux && xSemaphoreTake(g_ai_mux, 0) == pdTRUE) {
+        memcpy(&snap, &s_ai, sizeof(snap));
+        got_snap = true;
+        xSemaphoreGive(g_ai_mux);
+    }
+    if (!got_snap) return;
+
+    for (int i = 0; i < 3; i++) {
+        const AiCardData& c = snap.cards[i];
+        if (c.name[0]) {
+            set_label_if_changed(g_ai_name[i], c.name);
+            set_label_if_changed(g_ai_sub[i], c.sub);
+            set_label_if_changed(g_ai_l1[i], c.l1);
+            set_label_if_changed(g_ai_v1[i], c.v1);
+            set_label_if_changed(g_ai_l2[i], c.l2);
+            set_label_if_changed(g_ai_v2[i], c.v2);
+            int w1 = c.p1 < 0 ? 0 : (c.p1 > 100 ? 100 : c.p1) * 128 / 100;
+            int w2 = c.p2 < 0 ? 0 : (c.p2 > 100 ? 100 : c.p2) * 128 / 100;
+            if (g_ai_b1[i]) {
+                lv_obj_set_width(g_ai_b1[i], w1 > 0 ? w1 : 1);
+                lv_obj_set_style_bg_opa(g_ai_b1[i], w1 > 0 ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+            }
+            if (g_ai_b2[i]) {
+                lv_obj_set_width(g_ai_b2[i], w2 > 0 ? w2 : 1);
+                lv_obj_set_style_bg_opa(g_ai_b2[i], w2 > 0 ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+            }
+        }
+    }
+    if (snap.valid) {
+        char b[32];
+        snprintf(b, sizeof(b), "%.10s%.4s", snap.t_num, snap.t_unit); set_label_if_changed(g_ai_tnum[0], b);
+        snprintf(b, sizeof(b), "%.10s%.4s", snap.d7_num, snap.d7_unit); set_label_if_changed(g_ai_tnum[1], b);
+        snprintf(b, sizeof(b), "%.10s%.4s", snap.d30_num, snap.d30_unit); set_label_if_changed(g_ai_tnum[2], b);
+        for (int j = 0; j < 5; j++) {
+            set_label_if_changed(g_ai_mname[j], j < snap.model_n ? snap.models[j].name : "");
+            set_label_if_changed(g_ai_mtok[j], j < snap.model_n ? snap.models[j].tok : "");
+        }
+        if (g_ai_hm_obj) lv_obj_invalidate(g_ai_hm_obj);
+    }
+    if (s_ai_fetching && !snap.valid) set_label_if_changed(g_ai_upd_lbl, "刷新中…");
+    else set_label_if_changed(g_ai_upd_lbl, snap.status[0] ? snap.status : "加载中…");
+}
+
 static void go_xiaozhi_chat_now(void) {
+    close_ai_page();
     if (g_weather_open) close_weather_page();
     reset_manual_nav_for_home();
     nav_settings_set(false);
@@ -7110,6 +8208,7 @@ static void go_xiaozhi_chat_now(void) {
 }
 
 static void go_launcher_home(void) {
+    close_ai_page();
     if (g_weather_open) close_weather_page();
     reset_manual_nav_for_home();
     nav_settings_set(false);
@@ -7126,6 +8225,7 @@ static void go_launcher_home(void) {
 static void launch_app_by_index(int id) {
     if (id < 0 || id > 7) return;
     close_info_panel();
+    if (id != 5) close_ai_page();
     if (id != 4) nav_settings_set(false);
     switch (id) {
     case 0: // 小智 AI
@@ -7164,9 +8264,8 @@ static void launch_app_by_index(int id) {
         if (g_portrait_on) { g_home_lch_mode = true; leave_portrait(); }
         nav_settings_set(true);
         break;
-    case 5: // 传图传歌说明卡
-        go_launcher_home();
-        show_info_panel(0);
+    case 5: // AI / Agent 用量监控（替代传图传歌，上传网页仍保留在 :8080/upload）
+        open_ai_page();
         break;
     case 6: // 重扫 TF
         go_launcher_home();
@@ -7186,6 +8285,7 @@ static void lch_poll_body(void) {
 
     int app = g_req_lch_app.exchange(-1);
     if (app >= 0) launch_app_by_index(app);
+    ai_ui_tick();
 
     bool ev = g_req_chat_ev.exchange(false);
     if (ev && !g_portrait_on && !g_set_open && !g_music_open && !g_music_manual && !nav_tf_gallery_open() &&
