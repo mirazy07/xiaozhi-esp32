@@ -172,6 +172,18 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
         else if (turn_code == 2) turn = "right";
         else if (turn_code == 3) turn = "uturn";
         else if (turn_code == 4) turn = "arrive";
+        else if (turn_code == 5) turn = "slight_left";
+        else if (turn_code == 6) turn = "slight_right";
+        else if (turn_code == 7) turn = "hard_left";
+        else if (turn_code == 8) turn = "hard_right";
+        else if (turn_code == 9) turn = "uturn_right";
+        else if (turn_code == 10) turn = "roundabout";
+        else if (turn_code == 11) turn = "merge_left";
+        else if (turn_code == 12) turn = "merge_right";
+        else if (turn_code == 13) turn = "waypoint";
+        else if (turn_code == 14) turn = "tollgate";
+        else if (turn_code == 15) turn = "sapa";
+        else if (turn_code == 16) turn = "tunnel";
 
         int dist = rd_u16(p + 3);
         int speed = rd_u16(p + 5);
@@ -317,6 +329,11 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
     if (type == 0x24) {
         // 选路线页状态文本（BLE 直达回执）
         nav_panel_ble_rp_status(p, (int)len);
+        return;
+    }
+    if (type == 0x25) {
+        // 车道级引导（count + lane codes，0 count 清空）
+        nav_panel_ble_lanes(p, (int)len);
         return;
     }
 }

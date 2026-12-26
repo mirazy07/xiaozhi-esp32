@@ -51,6 +51,8 @@ void nav_panel_ble_route_opts(const uint8_t* p, int len);
 void nav_panel_ble_poi_list(const uint8_t* p, int len);
 // 手机下发选路线页底部状态文本（BLE type=0x24，UTF-8 字符串），由 nav_panel.cc 实现
 void nav_panel_ble_rp_status(const uint8_t* p, int len);
+// 手机下发车道级引导（BLE type=0x25：[count, laneCode...]，bit7 为推荐车道标志），由 nav_panel.cc 实现
+void nav_panel_ble_lanes(const uint8_t* p, int len);
 // 手机下发来电横幅（BLE type=0x22，UTF-8 字符串；空字符串清除横幅）
 void nav_panel_set_call_banner(const char* txt, int len);
 
