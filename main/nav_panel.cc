@@ -8862,16 +8862,16 @@ static int s_ai_last_seq = -1;
 
 static bool ai_http_fetch_task_state(void) {
     // 由 g_ai_url（如 http://192.168.88.51:8765/api/summary）推导电脑 host，向 8766 拉任务状态（不碰 8765）
-    char host[64] = "192.168.88.51";
+    char host[48] = "192.168.88.51";
     const char* h0 = g_ai_url;
     if (strncmp(h0, "http://", 7) == 0) h0 += 7;
     const char* he = h0;
     while (*he && *he != ':' && *he != '/' && he - h0 < (int)sizeof(host) - 1) he++;
     if (he > h0) { size_t n = (size_t)(he - h0); memcpy(host, h0, n); host[n] = '\0'; }
-    char url[96];
+    char url[80];
     snprintf(url, sizeof(url), "http://%s:8766/task", host);
 
-    char buf[2048];
+    static EXT_RAM_BSS_ATTR char buf[8192];
     size_t total = 0;
     bool ok = false;
     auto net = Board::GetInstance().GetNetwork();
