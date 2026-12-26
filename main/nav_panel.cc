@@ -1664,10 +1664,7 @@ static void draw_route_3d_ribbon(lv_layer_t* layer, const Cam3DPersp& cam, const
                                  const MapPreset& P, bool travelled) {
     if (n < 2) return;
     float top_lim = (float)cam.ay + MAP_3D_TOP_Y;
-    // 路线宽度与道路宽度(kRoadW 5..13.5)保持一致比例，并随缩放 mpp*g_zoom 同步增减
-    float zk = ((g_map && g_map->mpp > 0.01f) ? g_map->mpp : 2.0f) * g_zoom / 2.0f;
-    if (zk < 0.65f) zk = 0.65f;
-    if (zk > 1.45f) zk = 1.45f;
+    // 路线宽度改用与 3D 道路相同的「物理米宽 * 透视比例 s_avg」模型，任意缩放/远近均与道路同步增减
     if (travelled) {
         for (int i = 0; i < n - 1; i++) {
             float x0 = (float)rx[i], y0 = (float)ry[i], x1 = (float)rx[i + 1], y1 = (float)ry[i + 1];
@@ -1681,9 +1678,9 @@ static void draw_route_3d_ribbon(lv_layer_t* layer, const Cam3DPersp& cam, const
                 if (!cam.seg(x0 + (x1 - x0) * t0, y0 + (y1 - y0) * t0, x0 + (x1 - x0) * t1, y0 + (y1 - y0) * t1,
                              ax0, ay0, as0, ax1, ay1, as1)) continue;
                 if (ay0 < top_lim && ay1 < top_lim) continue;
-                float w = 6.0f * zk * (as0 + as1) * 0.5f;
-                if (w < 2.0f) w = 2.0f;
-                if (w > 18.0f) w = 18.0f;
+                float w = 6.0f * (as0 + as1) * 0.5f;
+                if (w < 1.2f) w = 1.2f;
+                if (w > 36.0f) w = 36.0f;
                 map_line_seg(layer, map_dim_hex(P.road, 125), LV_OPA_COVER, (int)(w + 0.5f), ax0, ay0, ax1, ay1);
             }
         }
@@ -1704,14 +1701,14 @@ static void draw_route_3d_ribbon(lv_layer_t* layer, const Cam3DPersp& cam, const
                 if (ay0 < top_lim && ay1 < top_lim) continue;
                 float s_avg = (as0 + as1) * 0.5f;
                 if (pass == 0) {
-                    float w = 7.5f * zk * s_avg;
-                    if (w < 2.5f) w = 2.5f;
-                    if (w > 22.0f) w = 22.0f;
-                    map_line_seg(layer, P.route2, LV_OPA_COVER, (int)(w * 1.30f + 0.5f), ax0, ay0, ax1, ay1);
-                } else {
-                    float w = 7.5f * zk * s_avg;
+                    float w = 9.8f * s_avg;
                     if (w < 2.0f) w = 2.0f;
-                    if (w > 18.0f) w = 18.0f;
+                    if (w > 44.0f) w = 44.0f;
+                    map_line_seg(layer, P.route2, LV_OPA_COVER, (int)(w + 0.5f), ax0, ay0, ax1, ay1);
+                } else {
+                    float w = 7.0f * s_avg;
+                    if (w < 1.4f) w = 1.4f;
+                    if (w > 36.0f) w = 36.0f;
                     map_line_seg(layer, P.route, LV_OPA_COVER, (int)(w + 0.5f), ax0, ay0, ax1, ay1);
                 }
             }
@@ -2441,13 +2438,19 @@ static void on_map_draw(lv_event_t* e) {
         }
     }
 
+    // 统一缩放联动系数（标准比例尺 ppm=0.75 时为 1.0，道路与路线同步增减）
+    float zrw = ppm / 0.75f;
+    if (zrw < 0.55f) zrw = 0.55f;
+    if (zrw > 1.80f) zrw = 1.80f;
     // 1) 真实道路（路肩外圈 + 主题色路芯分级）
     if (g_map->road_cnt > 0) {
         for (int pass_cls = 1; pass_cls <= 4; pass_cls++) {
-            int32_t wsh = 7;
-            if (pass_cls == 2) wsh = 8;
-            else if (pass_cls == 3) wsh = 10;
-            else if (pass_cls == 4) wsh = 12;
+            int32_t wsh_base = 7;
+            if (pass_cls == 2) wsh_base = 8;
+            else if (pass_cls == 3) wsh_base = 10;
+            else if (pass_cls == 4) wsh_base = 12;
+            int32_t wsh = (int32_t)(wsh_base * zrw + 0.5f);
+            if (wsh < 3) wsh = 3;
             for (int i = 0; i < g_map->road_cnt && i < MAP_MAX_ROADS; i++) {
                 const RoadLine& r = g_map->roads[i];
                 if (r.n < 2) continue;
@@ -2461,10 +2464,12 @@ static void on_map_draw(lv_event_t* e) {
         }
         for (int pass_cls = 1; pass_cls <= 4; pass_cls++) {
             lv_color_t col = lv_color_hex(map_dim_hex(P.road, ratio + 20));
-            int32_t wpx = 3;
-            if (pass_cls == 2)      { col = lv_color_hex(map_dim_hex(P.road, ratio + 30)); wpx = 4; }
-            else if (pass_cls == 3) { col = lv_color_hex(P.road); wpx = 5; }
-            else if (pass_cls == 4) { col = lv_color_hex(map_dim_hex(P.major, ratio + 36)); wpx = 6; }
+            float wpx_base = 3.0f;
+            if (pass_cls == 2)      { col = lv_color_hex(map_dim_hex(P.road, ratio + 30)); wpx_base = 4.0f; }
+            else if (pass_cls == 3) { col = lv_color_hex(P.road); wpx_base = 5.0f; }
+            else if (pass_cls == 4) { col = lv_color_hex(map_dim_hex(P.major, ratio + 36)); wpx_base = 6.0f; }
+            int32_t wpx = (int32_t)(wpx_base * zrw + 0.5f);
+            if (wpx < (pass_cls <= 2 ? 2 : 3)) wpx = (pass_cls <= 2 ? 2 : 3);
             for (int i = 0; i < g_map->road_cnt && i < MAP_MAX_ROADS; i++) {
                 const RoadLine& r = g_map->roads[i];
                 if (r.n < 2) continue;
@@ -2479,12 +2484,10 @@ static void on_map_draw(lv_event_t* e) {
 
     // 2) 导航路线：宽度与主路一致并随缩放同步增减（参考 esp32_Navigation 缩放联动）
     if (g_map->route_n >= 2) {
-        float zk2 = ppm / 0.75f;
-        if (zk2 < 0.60f) zk2 = 0.60f;
-        if (zk2 > 1.55f) zk2 = 1.55f;
-        int rw = (int)(6.5f * zk2 + 0.5f);
-        if (rw < 4) rw = 4;
-        if (rw > 10) rw = 10;
+        float zk2 = zrw;
+        int rw = (int)(4.8f * zk2 + 0.5f);
+        if (rw < 3) rw = 3;
+        if (rw > 7) rw = 7;
         // BikeHud 借鉴：已走过的路线变灰，剩余路线保持主题高亮
         int cut = (int)((int64_t)g_map->route_n * (int)g_nav.progress / 100);
         if (cut < 0) cut = 0;
@@ -2496,7 +2499,7 @@ static void on_map_draw(lv_event_t* e) {
                              ax, ay, lw, lh, lv_color_hex(map_dim_hex(P.road, 135)), rw - 1);
         }
         draw_poly_native(layer, g_map->rx + cut, g_map->ry + cut, g_map->route_n - cut, ox, oy, ch, sh, ppm,
-                         ax, ay, lw, lh, lv_color_hex(P.route2), rw + 3);
+                         ax, ay, lw, lh, lv_color_hex(P.route2), rw + 2);
         draw_poly_native(layer, g_map->rx + cut, g_map->ry + cut, g_map->route_n - cut, ox, oy, ch, sh, ppm,
                          ax, ay, lw, lh, lv_color_hex(P.route), rw);
         // 细亮芯（极轻发光，不再喧宾夺主）
@@ -3973,16 +3976,21 @@ static void build_music_layer(lv_obj_t* scr) {
     (void)vinyl;
     g_music_cover_ring = make_rect(g_music_layer, 74, 46, 172, 172, 0x0F1520u, 24);
     moto_style_obj(g_music_cover_ring, 0x0F1520u, MC_GRAF, 2, 24);
+    // ring 为 172x172、bw=2，子坐标相对内容原点（内框左上角在外框 +2,+2 处）；
+    // 子坐标 (4,4) 使画布落在外框内 (6,6)..(166,166)，四边各留 6px，中心精确等于环中心 (86,86)
     g_music_cover = moto_make_canvas(g_music_cover_ring, &g_music_cover_buf, &g_music_cover_stride,
-                                     6, 6, MUSIC_CW, MUSIC_CH);
-    lv_obj_set_style_radius(g_music_cover, 20, 0);
+                                     4, 4, MUSIC_CW, MUSIC_CH);
+    lv_obj_set_style_pad_all(g_music_cover, 0, 0);
+    lv_obj_set_style_border_width(g_music_cover, 0, 0);
+    lv_obj_set_style_radius(g_music_cover, 18, 0);
+    lv_obj_set_style_clip_corner(g_music_cover, true, 0);
     g_music_note_ph = nullptr;
 
     // 暂停时封面中央半透明圆底播放三角（播放时自动隐藏）
-    g_mu_cover_play_wrap = mu_circle_btn(g_music_cover_ring, 60, 60, 52, 0x05080Eu, 0xFFFFFFu, 1);
+    g_mu_cover_play_wrap = mu_circle_btn(g_music_cover_ring, 58, 58, 52, 0x05080Eu, 0xFFFFFFu, 1);
     lv_obj_set_style_bg_opa(g_mu_cover_play_wrap, LV_OPA_COVER, 0);
     lv_obj_set_style_border_opa(g_mu_cover_play_wrap, LV_OPA_40, 0);
-    make_vec_icon(g_mu_cover_play_wrap, 13, 11, 28, 28, 6, 0xFFFFFFu);
+    make_vec_icon(g_mu_cover_play_wrap, 11, 11, 28, 28, 6, 0xFFFFFFu);
     lv_obj_add_flag(g_mu_cover_play_wrap, LV_OBJ_FLAG_HIDDEN);
 
     // 封面右下角红宝石心形
@@ -6859,7 +6867,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.40\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -7160,9 +7168,8 @@ static void process_request(int fd, const char* req, int req_len) {
         if (query_param(req, "msg", mb, sizeof(mb)) && mb[0]) rp_set_status_remote(mb);
         int poi_test = query_int(req, "poi", -1);
         if (poi_test >= 0) rp_trigger_poi_choice(poi_test);
-        int opn = query_int(req, "open", -1);
-        if (opn == 1) g_req_lch_app.store(7);
-        else if (opn == 0) g_req_lch_cmd.store(1);
+        // 副屏不做任何选路选择，也不因手机同步候选/查询状态而切换或退出当前页面
+        (void)query_int(req, "open", -1);
         static EXT_RAM_BSS_ATTR char ro[2048];
         int cnt = 0, lsel = 0, lmode = 0; char req_s[64] = {0}; uint32_t rseq = 0;
         http_routeopts_status(&cnt, &lsel, &lmode, req_s, sizeof(req_s), &rseq);
@@ -8677,20 +8684,24 @@ static void build_launcher_layer(lv_obj_t* scr) {
     set_label_font(g_lch_date_lbl, &nav_smooth_40, 52);
     lv_label_set_long_mode(g_lch_date_lbl, LV_LABEL_LONG_CLIP);
 
-    // 右上角电量：电池图标 + 百分比，与蓝牙信号灯同排，位于日期行上方
-    g_lch_bat_body = make_rect_simple(sb, 354, 11, 24, 12, 0x14202Eu, 3);
+    // 右上角电量：电池图标 + 百分比紧凑组合，垂直中心与蓝牙圆心统一在 y=17，位于日期墨水(y=40)上方
+    // 严格几何（nav_smooth_16 实测）：'%' adv=17px，'100%' 总 adv=51px，'94%'=40px，故宽 39px 必吃 '%'；
+    // 图标右帽 x=360+3=363，标签左 x=366（间距 3px 紧凑不脱节）；标签左对齐 LV_TEXT_ALIGN_LEFT，不再右对齐漂移出 18px 空洞；
+    // 标签 y=7, h=24 → pad_top=1，墨水中心 = 7 + pad_top(1) + (lh-bl)/2(8) = 7+1+8? 精确为 top=2..16 中心 9 → 7+1+9=17，与电池图标中心 17 完全对齐。
+    g_lch_bat_body = make_rect_simple(sb, 336, 11, 24, 12, 0x14202Eu, 3);
     lv_obj_set_style_bg_opa(g_lch_bat_body, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(g_lch_bat_body, 2, 0);
     lv_obj_set_style_border_color(g_lch_bat_body, lv_color_hex(0xB8CBE0u), 0);
     lv_obj_remove_flag(g_lch_bat_body, LV_OBJ_FLAG_CLICKABLE);
-    g_lch_bat_cap = make_rect_simple(sb, 378, 15, 3, 4, 0x24374Bu, 1);
+    g_lch_bat_cap = make_rect_simple(sb, 360, 15, 3, 4, 0x24374Bu, 1);
     lv_obj_remove_flag(g_lch_bat_cap, LV_OBJ_FLAG_CLICKABLE);
-    g_lch_bat_fill = make_rect_simple(sb, 356, 13, 20, 8, MC_GREEN, 2);
+    g_lch_bat_fill = make_rect_simple(sb, 338, 13, 20, 8, MC_GREEN, 2);
     lv_obj_remove_flag(g_lch_bat_fill, LV_OBJ_FLAG_CLICKABLE);
-    g_lch_bat_lbl = moto_make_cjk(sb, 383, 4, 39, 24, "--%", MC_WHITE, 0x0B111Au,
+    g_lch_bat_lbl = moto_make_cjk(sb, 366, 7, 54, 24, "--%", MC_WHITE, 0x0B111Au,
                                   false, true, nullptr, nullptr);
     set_label_font(g_lch_bat_lbl, &nav_smooth_16, 24);
-    lv_obj_set_style_text_align(g_lch_bat_lbl, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_long_mode(g_lch_bat_lbl, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_align(g_lch_bat_lbl, LV_TEXT_ALIGN_LEFT, 0);
 
     // 蓝牙信号灯：提到右上角独立区域，与日期行垂直错开，不再被日期压住
     g_lch_dot_glow = make_rect_simple(sb, 426, 6, 22, 22, MC_GREEN, LV_RADIUS_CIRCLE);
@@ -8728,7 +8739,7 @@ static void build_launcher_layer(lv_obj_t* scr) {
         make_vec_icon(ring, 6, 6, 28, 28, icon_id, (accent == MC_ICE) ? MC_ICE : 0xE8F0FFu);
         s_vec_cfg[s_vec_cfg_cnt - 1].bg_hex = 0x162232u;
 
-        moto_make_cjk(g_lch_tiles[i], 0, 48, tile_w, 24, LCH_LABELS[i], MC_WHITE, 0x0E1520u,
+        moto_make_cjk(g_lch_tiles[i], 0, 50, tile_w, 24, LCH_LABELS[i], MC_WHITE, 0x0E1520u,
                       true, true, nullptr, nullptr);
     }
 
@@ -8743,7 +8754,7 @@ static void build_launcher_layer(lv_obj_t* scr) {
 
     g_lch_bt_ic = nullptr; g_lch_bt_ic_buf = nullptr;  // 去掉左下角鱼骨蓝牙图标（右上已有蓝牙信号灯）
     g_lch_w_ic = moto_make_canvas(g_lch_w_btn, &g_lch_w_ic_buf, &g_lch_w_ic_stride, 12, 3, 28, 28);
-    g_lch_w_lbl = moto_make_cjk(g_lch_w_btn, 44, 3, 157, 28, "天气 --°", MC_ICE, 0x0E1520u,
+    g_lch_w_lbl = moto_make_cjk(g_lch_w_btn, 44, 4, 157, 28, "天气 --°", MC_ICE, 0x0E1520u,
                                 false, true, nullptr, nullptr);
     set_label_font(g_lch_w_lbl, &nav_smooth_16, 28);
 
@@ -9778,21 +9789,23 @@ static void build_radio_layer(lv_obj_t* scr) {
     lv_obj_set_style_bg_opa(g_rad_main_box, LV_OPA_TRANSP, 0);
     lv_obj_remove_flag(g_rad_main_box, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
 
-    g_rad_back_btn = make_rect_simple(g_rad_main_box, 12, 12, 38, 26, 0x162230u, 13);
-    moto_style_obj(g_rad_back_btn, 0x162230u, 0x28364Au, 1, 13);
-    moto_make_cjk(g_rad_back_btn, 0, 0, 38, 26, "<", 0xE8F0FFu, 0x162230u, true, true, nullptr, nullptr);
+    g_rad_back_btn = make_rect_simple(g_rad_main_box, 12, 18, 40, 30, 0x162230u, 15);
+    moto_style_obj(g_rad_back_btn, 0x162230u, 0x28364Au, 1, 15);
+    moto_make_cjk(g_rad_back_btn, 0, 0, 40, 30, "<", 0xE8F0FFu, 0x162230u, true, true, nullptr, nullptr);
 
-    g_rad_date_lbl = moto_make_cjk(g_rad_main_box, 60, 10, 272, 30, "--月--日", 0xE8F0FFu, 0x0B1018u, false, true, nullptr, nullptr);
-    set_label_font(g_rad_date_lbl, &nav_smooth_16, 30);
+    // 顶部只留中文日期（22 号平滑数字，接近时钟视觉量级）与右上蓝牙信号灯圆点，不放任何英文状态字母
+    g_rad_date_lbl = moto_make_cjk(g_rad_main_box, 64, 18, 340, 34, "--.--", 0xE8F0FFu, 0x0B1018u, false, true, nullptr, nullptr);
+    set_label_font(g_rad_date_lbl, &nav_smooth_22, 34);
     lv_label_set_long_mode(g_rad_date_lbl, LV_LABEL_LONG_CLIP);
 
-    g_rad_dot = make_rect_simple(g_rad_main_box, 346, 21, 9, 9, MC_QUIET, LV_RADIUS_CIRCLE);
+    g_rad_dot = make_rect_simple(g_rad_main_box, 436, 25, 14, 14, MC_QUIET, LV_RADIUS_CIRCLE);
     moto_style_obj(g_rad_dot, MC_QUIET, MC_QUIET, 0, LV_RADIUS_CIRCLE);
-    g_rad_state_lbl = moto_make_cjk(g_rad_main_box, 360, 10, 74, 30, "待机", MC_SOFT, 0x0B1018u, false, true, nullptr, nullptr);
+    g_rad_state_lbl = moto_make_cjk(g_rad_main_box, 360, 10, 74, 30, "", MC_SOFT, 0x0B1018u, false, true, nullptr, nullptr);
     set_label_font(g_rad_state_lbl, &nav_smooth_16, 30);
-    make_vec_icon(g_rad_main_box, 438, 11, 28, 28, 1, MC_ICE);
+    lv_obj_add_flag(g_rad_state_lbl, LV_OBJ_FLAG_HIDDEN);
+    make_vec_icon(g_rad_main_box, 444, 157, 22, 22, 1, MC_ICE);
 
-    g_rad_clk_lbl = moto_make_cjk(g_rad_main_box, 20, 42, 440, 96, "--:--", MC_ICE, 0x0B1018u, true, true, nullptr, nullptr);
+    g_rad_clk_lbl = moto_make_cjk(g_rad_main_box, 20, 48, 440, 96, "--:--", MC_ICE, 0x0B1018u, true, true, nullptr, nullptr);
     set_label_font(g_rad_clk_lbl, &nav_smooth_54, 96);
     lv_label_set_long_mode(g_rad_clk_lbl, LV_LABEL_LONG_CLIP);
 
@@ -9810,10 +9823,10 @@ static void build_radio_layer(lv_obj_t* scr) {
     set_label_font(g_rad_sub_lbl, &nav_smooth_16, 28);
     lv_label_set_long_mode(g_rad_sub_lbl, LV_LABEL_LONG_DOT);
 
-    g_rad_hint_lbl = moto_make_cjk(g_rad_main_box, 20, 226, 440, 24, "轻触时钟或台名：播放 / 暂停", MC_QUIET, 0x0B1018u, true, false, nullptr, nullptr);
+    g_rad_hint_lbl = moto_make_cjk(g_rad_main_box, 20, 226, 440, 24, "蓝牙连接状态", MC_QUIET, 0x0B1018u, true, false, nullptr, nullptr);
     set_label_font(g_rad_hint_lbl, &nav_smooth_16, 24);
 
-    const char* btn_txt[5] = {"|<", "-", "Menu", "+", ">|"};
+    const char* btn_txt[5] = {"上一台", "-", "菜单", "+", "下一台"};
     for (int i = 0; i < 5; i++) {
         int x = 12 + i * 93;
         lv_obj_t* slab = make_rect_simple(g_rad_main_box, x, 262, 84, 50, 0x0B2C4Eu, 16);
@@ -9822,8 +9835,9 @@ static void build_radio_layer(lv_obj_t* scr) {
         g_rad_btn[i] = make_rect_simple(g_rad_main_box, x, 257, 84, 50, RAD_BLUE, 16);
         moto_style_obj(g_rad_btn[i], RAD_BLUE, 0x38BDF8u, 1, 16);
         lv_obj_remove_flag(g_rad_btn[i], (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
-        lv_obj_t* l = moto_make_cjk(g_rad_btn[i], 0, 4, 84, 42, btn_txt[i], 0xFFFFFFu, RAD_BLUE, true, true, nullptr, nullptr);
+        lv_obj_t* l = moto_make_cjk(g_rad_btn[i], 0, 5, 84, 42, btn_txt[i], 0xFFFFFFu, RAD_BLUE, true, true, nullptr, nullptr);
         if (i == 1 || i == 3) set_label_font(l, &nav_smooth_22, 42);
+        lv_obj_set_y(l, 5);  // 统一墨水中心落在 50px 高按钮的 y=25 中心（CJK 24.5~25.0、加减号 25.5）
     }
 
     // ===== Menu 台单/播客列表页 =====
@@ -10026,23 +10040,28 @@ static void radio_ui_tick(void) {
     struct tm ti;
     if (localtime_r(&t, &ti) && ti.tm_year + 1900 >= 2024) {
         char db[40], cb[16];
-        static const char* wk[7] = {"日", "一", "二", "三", "四", "五", "六"};
         int w = ti.tm_wday % 7;
-        snprintf(db, sizeof(db), "%d月%d日 周%s", ti.tm_mon + 1, ti.tm_mday, wk[w]);
+        snprintf(db, sizeof(db), "%02d.%02d 周%d", ti.tm_mon + 1, ti.tm_mday, w == 0 ? 7 : w);
         snprintf(cb, sizeof(cb), "%02d:%02d", ti.tm_hour, ti.tm_min);
         set_label_if_changed(g_rad_date_lbl, db);
         set_label_if_changed(g_rad_clk_lbl, cb);
     } else {
-        set_label_if_changed(g_rad_date_lbl, "网络电台 · Wi-Fi");
+        set_label_if_changed(g_rad_date_lbl, "--.--");
         set_label_if_changed(g_rad_clk_lbl, "--:--");
     }
 
     bool playing = nav_radio_is_playing();
-    bool busy = nav_radio_is_busy();
     bool want = nav_radio_wants_play();
-    uint32_t dc = playing ? MC_GREEN : (busy ? MC_AMBER : MC_QUIET);
-    if (g_rad_dot) lv_obj_set_style_bg_color(g_rad_dot, lv_color_hex(dc), 0);
-    set_label_if_changed(g_rad_state_lbl, playing ? "播放中" : (busy ? "连接中" : "已暂停"));
+    // 顶部圆点作为蓝牙信号灯（绿=蓝牙已连，琥珀=未连），下方文字同步显示中文蓝牙连接状态
+    int rad_bc = 0;
+    nav_ble_get_info(&rad_bc, nullptr, nullptr, nullptr, nullptr);
+    if (g_rad_dot) lv_obj_set_style_bg_color(g_rad_dot, lv_color_hex(rad_bc ? MC_GREEN : MC_AMBER), 0);
+    static int s_last_rad_bc = -1;
+    if (rad_bc != s_last_rad_bc) {
+        s_last_rad_bc = rad_bc;
+        set_label_if_changed(g_rad_hint_lbl, rad_bc ? "蓝牙已连接" : "蓝牙未连接");
+        if (g_rad_hint_lbl) lv_obj_set_style_text_color(g_rad_hint_lbl, lv_color_hex(rad_bc ? MC_GREEN : MC_QUIET), 0);
+    }
 
     const char* nm = nav_radio_cur_name();
     set_label_if_changed(g_rad_name_lbl, (nm && nm[0]) ? nm : "未选择电台");
