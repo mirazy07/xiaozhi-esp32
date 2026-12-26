@@ -8256,7 +8256,7 @@ static void build_launcher_layer(lv_obj_t* scr) {
     lv_obj_add_event_cb(g_lch_layer, on_glow_bg_draw, LV_EVENT_DRAW_MAIN, nullptr);
     lv_obj_add_flag(g_lch_layer, LV_OBJ_FLAG_CLICKABLE);
 
-    // 顶部主时钟卡 (12,16,456,102) r=24：整体下移，时间/日期接近等高，右上角仅保留蓝牙信号灯
+    // 顶部主时钟卡 (12,16,456,102) r=24：时间与日期完整不裁切，右上角状态行独立
     lv_obj_t* sb_slab = make_rect_simple(g_lch_layer, 12, 21, 456, 102, 0x05080Eu, 24);
     moto_style_obj(sb_slab, 0x05080Eu, 0x1A3044u, 1, 24);
     lv_obj_remove_flag(sb_slab, LV_OBJ_FLAG_CLICKABLE);
@@ -8264,15 +8264,17 @@ static void build_launcher_layer(lv_obj_t* scr) {
     glass_style(sb, 0x0B111Au, 0x2A384Eu, 24, LV_OPA_80);
     lv_obj_t* sb_hl = make_rect_simple(sb, 20, 2, 416, 2, 0x26364Cu, 1);
     lv_obj_remove_flag(sb_hl, LV_OBJ_FLAG_CLICKABLE);
-    g_lch_clk = moto_make_cjk(sb, 16, 20, 198, 78, "--:--", MC_WHITE, 0x0B111Au, false, false,
+    // 时间 54：最宽 "23:59" 实测 164px，给 172px；下移到卡片垂直中心
+    g_lch_clk = moto_make_cjk(sb, 12, 42, 172, 58, "--:--", MC_WHITE, 0x0B111Au, false, false,
                               &g_lch_clk_buf, &g_lch_clk_stride);
-    set_label_font(g_lch_clk, &nav_smooth_76, 78);
+    set_label_font(g_lch_clk, &nav_smooth_54, 58);
     lv_label_set_long_mode(g_lch_clk, LV_LABEL_LONG_CLIP);
 
-    make_rect_simple(sb, 217, 24, 2, 56, 0x263244u, 1);
-    g_lch_date_lbl = moto_make_cjk(sb, 225, 33, 218, 48, "----/--/--", MC_WHITE, 0x0B111Au,
+    make_rect_simple(sb, 186, 44, 2, 44, 0x263244u, 1);
+    // 日期 40：实测 "2026-12-26" 宽 256px，给 262px，与时间字形中心对齐
+    g_lch_date_lbl = moto_make_cjk(sb, 190, 44, 262, 46, "----/--/--", MC_WHITE, 0x0B111Au,
                                    false, false, nullptr, nullptr);
-    set_label_font(g_lch_date_lbl, &nav_smooth_40, 48);
+    set_label_font(g_lch_date_lbl, &nav_smooth_40, 46);
     lv_label_set_long_mode(g_lch_date_lbl, LV_LABEL_LONG_CLIP);
 
     // 右上角电量：电池图标 + 百分比，与蓝牙信号灯同排，位于日期行上方
