@@ -8635,9 +8635,10 @@ static const char* LCH_EN[8] = {
 static void ensure_xz_back_btn(lv_obj_t* scr) {
     if (!scr || g_xz_back_btn) return;
     // 置于横屏逻辑左下角：竖持（USB 朝上）时正好是物理左上角，避开左上角的 WiFi 状态图标
-    g_xz_back_btn = make_rect_simple(scr, 12, HOME_H - 44, 98, 32, MC_CARD, 16);
-    moto_style_obj(g_xz_back_btn, MC_CARD, MC_GRAF, 1, 16);
-    moto_make_cjk(g_xz_back_btn, 4, 2, 90, 28, "< 桌面", MC_WHITE, MC_CARD, true, true, nullptr, nullptr);
+    // 小智界面「返回桌面」固定放在横屏逻辑右上角 (HOME_W-112, 10)，醒目且不挡左上角状态
+    g_xz_back_btn = make_rect_simple(scr, HOME_W - 112, 10, 100, 34, 0x14233Au, 17);
+    moto_style_obj(g_xz_back_btn, 0x14233Au, MC_ICE, 1, 17);
+    moto_make_cjk(g_xz_back_btn, 4, 3, 92, 28, "返回桌面", MC_WHITE, 0x14233Au, true, true, nullptr, nullptr);
     lv_obj_add_flag(g_xz_back_btn, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -8671,8 +8672,10 @@ static void build_launcher_layer(lv_obj_t* scr) {
     lv_label_set_long_mode(g_lch_date_lbl, LV_LABEL_LONG_CLIP);
 
     // 右上角电量：电池图标 + 百分比，与蓝牙信号灯同排，位于日期行上方
-    g_lch_bat_body = make_rect_simple(sb, 354, 11, 24, 12, 0x24374Bu, 3);
+    g_lch_bat_body = make_rect_simple(sb, 354, 11, 24, 12, 0x14202Eu, 3);
     lv_obj_set_style_bg_opa(g_lch_bat_body, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(g_lch_bat_body, 2, 0);
+    lv_obj_set_style_border_color(g_lch_bat_body, lv_color_hex(0xB8CBE0u), 0);
     lv_obj_remove_flag(g_lch_bat_body, LV_OBJ_FLAG_CLICKABLE);
     g_lch_bat_cap = make_rect_simple(sb, 378, 15, 3, 4, 0x24374Bu, 1);
     lv_obj_remove_flag(g_lch_bat_cap, LV_OBJ_FLAG_CLICKABLE);

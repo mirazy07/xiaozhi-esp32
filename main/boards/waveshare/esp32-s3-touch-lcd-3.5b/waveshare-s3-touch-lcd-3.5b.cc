@@ -430,7 +430,7 @@ public:
         return camera_;
     }
 
-#if PMIC_ENABLE      
+#if PMIC_ENABLE
     virtual bool GetBatteryLevel(int &level, bool& charging, bool& discharging) override {
         static bool last_discharging = false;
         charging = pmic_->IsCharging();
@@ -439,6 +439,59 @@ public:
             power_save_timer_->SetEnabled(discharging);
             last_discharging = discharging;
         }
+#else
+    i2c_master_dev_handle_t axpSafeDev() {
+        static i2c_master_dev_handle_t s_axp_dev = nullptr;
+        if (s_axp_dev == nullptr && i2c_bus_ != nullptr) {
+            i2c_device_config_t cfg = {};
+            cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+            cfg.device_address = 0x34;
+            cfg.scl_speed_hz = 100000;
+            if (i2c_master_bus_add_device(i2c_bus_, &cfg, &s_axp_dev) != ESP_OK) {
+                s_axp_dev = nullptr;
+            }
+        }
+        return s_axp_dev;
+    }
+
+    bool readAxpRegSafe(uint8_t reg, uint8_t& val) {
+        i2c_master_dev_handle_t h = axpSafeDev();
+        if (h == nullptr) return false;
+        if (i2c_master_transmit_receive(h, &reg, 1, &val, 1, 50) != ESP_OK) return false;
+        return true;
+    }
+
+    bool writeAxpRegSafe(uint8_t reg, uint8_t val) {
+        i2c_master_dev_handle_t h = axpSafeDev();
+        if (h == nullptr) return false;
+        uint8_t b[2] = {reg, val};
+        return (i2c_master_transmit(h, b, 2, 50) == ESP_OK);
+    }
+
+    virtual bool GetBatteryLevel(int &level, bool& charging, bool& discharging) override {
+        uint8_t st = 0, pct = 0, vh = 0, vl = 0, adc = 0;
+        if (!readAxpRegSafe(0x01, st)) return false;
+        charging = ((st & 0x60) >> 5) == 1;
+        discharging = ((st & 0x60) >> 5) == 2;
+        if (readAxpRegSafe(0x30, adc) && (adc & 0x01) == 0) {
+            writeAxpRegSafe(0x30, adc | 0x01);
+        }
+        int lvl = -1;
+        if (readAxpRegSafe(0xA4, pct) && pct <= 100) lvl = (int)pct;
+        if ((lvl <= 0 || lvl > 100) && readAxpRegSafe(0x34, vh) && readAxpRegSafe(0x35, vl)) {
+            int mv = (((int)vh & 0x3F) << 8) | (int)vl;
+            if (mv > 1500 && mv < 5000) {
+                int est = (mv - 3300) * 100 / (4200 - 3300);
+                if (est < 0) est = 0;
+                if (est > 100) est = 100;
+                lvl = est;
+            }
+        }
+        if (lvl < 0) return false;
+        level = lvl;
+        return true;
+    }
+#endif
 
         level = pmic_->GetBatteryLevel();
         return true;
