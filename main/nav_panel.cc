@@ -211,7 +211,7 @@ static volatile int s_ai_task_pct = 0;     // 0..100
 static char s_ai_task_name[64] = "暂无进行中的任务";
 static char s_ai_task_model[48] = "WorkBuddy";
 static uint32_t s_ai_task_stamp_ms = 0;
-static volatile uint32_t s_ai_task_seq = 1;
+static std::atomic<uint32_t> s_ai_task_seq{1};
 static volatile bool s_ai_task_popup_pending = false;
 static void open_ai_page(void);
 static void close_ai_page(void);
@@ -6880,7 +6880,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int an = snprintf(asb, sizeof(asb),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
             "{\"ok\":true,\"seq\":%lu,\"state\":%d,\"pct\":%d,\"name\":\"%s\",\"model\":\"%s\"}",
-            CORS_HDR, (unsigned long)s_ai_task_seq, (int)s_ai_task_state, (int)s_ai_task_pct, en, em);
+            CORS_HDR, (unsigned long)s_ai_task_seq.load(), (int)s_ai_task_state, (int)s_ai_task_pct, en, em);
         if (an < 0 || an >= (int)sizeof(asb)) an = (int)sizeof(asb) - 1;
         send_all_blocking(fd, asb, an);
         return;
@@ -9497,7 +9497,7 @@ static void ai_task_apply_http(int state, int pct, const char* name, const char*
     bool changed = (s_ai_task_state != state) || (s_ai_task_pct != pct) ||
                    (name && name[0] && strncmp(name, s_ai_task_name, 60) != 0);
     if (popup && (state == 1 || state == 3)) changed = true;
-    if (changed) s_ai_task_seq++;
+    if (changed) s_ai_task_seq.fetch_add(1);
     s_ai_task_state = state;
     s_ai_task_pct = pct;
     if (name && name[0]) { snprintf(s_ai_task_name, sizeof(s_ai_task_name), "%.60s", name); utf8_trim_partial(s_ai_task_name); }
