@@ -276,6 +276,12 @@ struct WeatherState {
     uint32_t upd_ms;
 };
 static WeatherState g_w = {};
+static volatile uint32_t s_app_loc_ms = 0;   // 最近一次手机 APP/BLE 推送中文 loc 的时间（热点下信手机 GPS）
+static volatile uint32_t s_ext_wx_ms = 0;    // 最近一次外部（手机 APP）推送天气的时间
+static volatile bool     s_force_self_wx = false;
+static char      s_wloc_src[8]   = "-";      // 位置来源：app / ip / -
+static float     s_self_lat      = 0.0f;
+static float     s_self_lon      = 0.0f;
 static bool      g_weather_open  = false;
 static int       g_weather_page  = 0;
 static bool      g_w_dirty       = false;
@@ -327,7 +333,13 @@ static lv_obj_t* g_sp_card_obj   = nullptr;
 static lv_obj_t* g_lch_w_btn     = nullptr;
 static lv_obj_t* g_lch_w_lbl     = nullptr;
 static lv_obj_t* g_lch_w_ic      = nullptr;
+static lv_obj_t* g_lch_w_lmk_ic  = nullptr;
 static lv_obj_t* g_lch_w_loc     = nullptr;
+static uint8_t*  g_lch_w_ic_buf  = nullptr;
+static uint8_t*  g_lch_w_lmk_buf = nullptr;
+static int       g_lch_w_ic_stride = 28;
+static int       g_lch_w_lmk_stride = 22;
+static bool      s_lch_w_lmk_drawn = false;
 static int       s_lch_w_icon_cur = -1;
 static lv_obj_t* s_w_dots[3]     = {nullptr, nullptr, nullptr};
 static portMUX_TYPE g_w_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -3302,52 +3314,165 @@ static void draw_sun_shape(lv_layer_t* layer, float cx, float cy, float r, uint3
     map_disc(layer, hex, LV_OPA_COVER, cx, cy, r * 2.0f);
 }
 
-static void on_lch_w_icon_draw(lv_event_t* e) {
-    if (lv_event_get_code(e) != LV_EVENT_DRAW_MAIN) return;
-    lv_obj_t* obj = lv_event_get_target_obj(e);
-    lv_layer_t* layer = lv_event_get_layer(e);
-    if (!obj || !layer) return;
-    lv_area_t a;
-    lv_obj_get_coords(obj, &a);
-    float cx = (float)(a.x1 + a.x2) * 0.5f, cy = (float)(a.y1 + a.y2) * 0.5f;
-    int ic = s_lch_w_icon_cur;
+// 纯软件像素光栅化到 RGB565 canvas（不依赖 DRAW_MAIN 回调，保证底栏图标必显示）
+static void sw_px(uint16_t* d, int st, int w, int h, int x, int y, uint16_t c) {
+    if (!d || x < 0 || y < 0 || x >= w || y >= h) return;
+    d[(size_t)y * st + x] = c;
+}
+
+static void sw_disc(uint16_t* d, int st, int w, int h, float cx, float cy, float r, uint16_t c) {
+    if (!d || r <= 0) return;
+    int x0 = (int)floorf(cx - r - 1), x1 = (int)ceilf(cx + r + 1);
+    int y0 = (int)floorf(cy - r - 1), y1 = (int)ceilf(cy + r + 1);
+    float rr = r * r;
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            float dx = (x + 0.5f) - cx, dy = (y + 0.5f) - cy;
+            if (dx * dx + dy * dy <= rr) sw_px(d, st, w, h, x, y, c);
+        }
+    }
+}
+
+static void sw_seg(uint16_t* d, int st, int w, int h, float x0, float y0, float x1, float y1, float t, uint16_t c) {
+    if (!d) return;
+    float r = t * 0.5f, r2 = r * r;
+    float minx = fminf(x0, x1) - r - 1, maxx = fmaxf(x0, x1) + r + 1;
+    float miny = fminf(y0, y1) - r - 1, maxy = fmaxf(y0, y1) + r + 1;
+    float vx = x1 - x0, vy = y1 - y0, len2 = vx * vx + vy * vy;
+    for (int y = (int)floorf(miny); y <= (int)ceilf(maxy); ++y) {
+        for (int x = (int)floorf(minx); x <= (int)ceilf(maxx); ++x) {
+            float px = (x + 0.5f) - x0, py = (y + 0.5f) - y0;
+            float u = len2 > 0.0001f ? (px * vx + py * vy) / len2 : 0.0f;
+            if (u < 0) u = 0; else if (u > 1) u = 1;
+            float dx = px - u * vx, dy = py - u * vy;
+            if (dx * dx + dy * dy <= r2) sw_px(d, st, w, h, x, y, c);
+        }
+    }
+}
+
+static void sw_tri(uint16_t* d, int st, int w, int h, float x0, float y0, float x1, float y1, float x2, float y2, uint16_t c) {
+    if (!d) return;
+    int bx0 = (int)floorf(fminf(x0, fminf(x1, x2))), bx1 = (int)ceilf(fmaxf(x0, fmaxf(x1, x2)));
+    int by0 = (int)floorf(fminf(y0, fminf(y1, y2))), by1 = (int)ceilf(fmaxf(y0, fmaxf(y1, y2)));
+    auto edge = [](float ax, float ay, float bx, float by, float px, float py) {
+        return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    };
+    for (int y = by0; y <= by1; ++y) {
+        for (int x = bx0; x <= bx1; ++x) {
+            float px = x + 0.5f, py = y + 0.5f;
+            float e1 = edge(x0, y0, x1, y1, px, py);
+            float e2 = edge(x1, y1, x2, y2, px, py);
+            float e3 = edge(x2, y2, x0, y0, px, py);
+            if ((e1 >= 0 && e2 >= 0 && e3 >= 0) || (e1 <= 0 && e2 <= 0 && e3 <= 0))
+                sw_px(d, st, w, h, x, y, c);
+        }
+    }
+}
+
+static void sw_rect(uint16_t* d, int st, int w, int h, float x0, float y0, float x1, float y1, uint16_t c) {
+    for (int y = (int)floorf(y0); y < (int)ceilf(y1); ++y) {
+        for (int x = (int)floorf(x0); x < (int)ceilf(x1); ++x) {
+            float px = x + 0.5f, py = y + 0.5f;
+            if (px >= x0 && px <= x1 && py >= y0 && py <= y1) sw_px(d, st, w, h, x, y, c);
+        }
+    }
+}
+
+static void sw_cloud(uint16_t* d, int st, int w, int h, float cx, float cy, float sc, uint16_t c) {
+    sw_rect(d, st, w, h, cx - 10 * sc, cy - 1 * sc, cx + 10 * sc, cy + 5.5f * sc, c);
+    sw_disc(d, st, w, h, cx - 5.5f * sc, cy - 0.5f * sc, 5.2f * sc, c);
+    sw_disc(d, st, w, h, cx + 1.0f * sc, cy - 3.8f * sc, 6.8f * sc, c);
+    sw_disc(d, st, w, h, cx + 6.8f * sc, cy - 0.5f * sc, 4.6f * sc, c);
+}
+
+static void sw_fill_bg(uint16_t* d, int st, int w, int h, uint16_t bg) {
+    if (!d) return;
+    for (int y = 0; y < h; ++y) {
+        uint16_t* row = d + (size_t)y * st;
+        for (int x = 0; x < w; ++x) row[x] = bg;
+    }
+}
+
+static void sw_draw_weather_icon(uint16_t* d, int st, int w, int h, int ic) {
+    uint16_t bg = mc565(0x0E1520u), gold = mc565(0xFFC53Du), moon = mc565(0xFFE58Fu);
+    uint16_t ice = mc565(0x38BDF8u), wht = mc565(0xE2E8F0u), gry = mc565(0xCBD5E1u);
+    uint16_t gry2 = mc565(0x94A3B8u), bolt = mc565(0xFACC15u), snow = mc565(0xBAE6FDu);
+    sw_fill_bg(d, st, w, h, bg);
     if (ic < 0 || ic > 7) ic = 3;
     if (ic == 0) {
-        for (int i = 0; i < 8; i++) {
-            float ang = (float)i * 0.7853982f;
-            float ca = cosf(ang), sa = sinf(ang);
-            map_line_seg(layer, 0xFFC53Du, LV_OPA_COVER, 2, cx + ca * 7.0f, cy + sa * 7.0f, cx + ca * 10.5f, cy + sa * 10.5f);
+        for (int k = 0; k < 8; k++) {
+            float a = (float)k * 0.7853982f, ca = cosf(a), sa = sinf(a);
+            sw_seg(d, st, w, h, 14 + ca * 7.5f, 14 + sa * 7.5f, 14 + ca * 11.5f, 14 + sa * 11.5f, 1.8f, gold);
         }
-        map_disc(layer, 0xFFC53Du, LV_OPA_COVER, cx, cy, 11.0f);
+        sw_disc(d, st, w, h, 14, 14, 6.2f, gold);
     } else if (ic == 1) {
-        map_disc(layer, 0xFFE58Fu, LV_OPA_COVER, cx, cy, 18.0f);
-        map_disc(layer, 0x0E1520u, LV_OPA_COVER, cx + 6.0f, cy - 3.5f, 16.0f);
-        map_disc(layer, 0xFFE58Fu, LV_OPA_COVER, cx - 8.0f, cy - 8.0f, 2.5f);
-        map_disc(layer, 0xFFE58Fu, LV_OPA_COVER, cx + 7.0f, cy + 8.0f, 2.0f);
+        sw_disc(d, st, w, h, 13, 14, 8.8f, moon);
+        sw_disc(d, st, w, h, 17.2f, 10.8f, 7.6f, bg);
+        sw_disc(d, st, w, h, 6, 6, 1.4f, moon);
+        sw_disc(d, st, w, h, 21.5f, 5.5f, 1.3f, moon);
     } else if (ic == 2) {
-        map_disc(layer, 0xFFC53Du, LV_OPA_COVER, cx + 5.0f, cy - 5.0f, 9.0f);
-        map_line_seg(layer, 0xFFC53Du, LV_OPA_COVER, 2, cx + 5.0f, cy - 11.0f, cx + 5.0f, cy - 9.5f);
-        map_line_seg(layer, 0xFFC53Du, LV_OPA_COVER, 2, cx + 11.0f, cy - 5.0f, cx + 12.0f, cy - 5.0f);
-        draw_cloud_shape(layer, cx - 2.5f, cy + 2.0f, 0.40f, 0xE2E8F0u);
-    } else if (ic == 3) {
-        draw_cloud_shape(layer, cx, cy + 0.5f, 0.47f, 0xCBD5E1u);
-    } else if (ic == 4) {
-        draw_cloud_shape(layer, cx, cy - 2.5f, 0.40f, 0x94A3B8u);
-        map_line_seg(layer, 0xCBD5E1u, LV_OPA_COVER, 2, cx - 9.5f, cy + 5.0f, cx + 9.5f, cy + 5.0f);
-        map_line_seg(layer, 0xCBD5E1u, LV_OPA_COVER, 2, cx - 7.5f, cy + 9.5f, cx + 7.5f, cy + 9.5f);
-    } else if (ic == 5) {
-        draw_cloud_shape(layer, cx, cy - 1.5f, 0.46f, 0xCBD5E1u);
-        for (int k = -1; k <= 1; k++)
-            map_line_seg(layer, 0x38BDF8u, LV_OPA_COVER, 2, cx + k * 7.0f + 1.5f, cy + 6.0f, cx + k * 7.0f - 1.5f, cy + 11.0f);
-    } else if (ic == 6) {
-        draw_cloud_shape(layer, cx, cy - 2.5f, 0.46f, 0x94A3B8u);
-        map_tri(layer, 0xFACC15u, LV_OPA_COVER, cx + 1, cy + 2, cx - 5, cy + 8, cx + 2, cy + 8);
-        map_tri(layer, 0xFACC15u, LV_OPA_COVER, cx + 1, cy + 7, cx + 5, cy + 7, cx - 2, cy + 12);
-    } else {
-        draw_cloud_shape(layer, cx, cy - 1.5f, 0.46f, 0xE2E8F0u);
-        for (int k = -1; k <= 1; k++) {
-            map_disc(layer, 0xBAE6FDu, LV_OPA_COVER, cx + k * 7.0f, cy + 7.5f + (k == 0 ? 2.5f : 0.0f), 3.5f);
+        for (int k = 0; k < 8; k++) {
+            float a = (float)k * 0.7853982f, ca = cosf(a), sa = sinf(a);
+            sw_seg(d, st, w, h, 19 + ca * 5.2f, 7.5f + sa * 5.2f, 19 + ca * 6.8f, 7.5f + sa * 6.8f, 1.4f, gold);
         }
+        sw_disc(d, st, w, h, 19, 7.5f, 4.5f, gold);
+        sw_cloud(d, st, w, h, 12.5f, 16.5f, 0.95f, wht);
+    } else if (ic == 3) {
+        sw_cloud(d, st, w, h, 14, 14.5f, 1.1f, gry);
+    } else if (ic == 4) {
+        sw_cloud(d, st, w, h, 14, 10.5f, 0.88f, gry2);
+        sw_seg(d, st, w, h, 5, 18.5f, 23, 18.5f, 1.8f, gry);
+        sw_seg(d, st, w, h, 7, 23, 21, 23, 1.8f, gry);
+    } else if (ic == 5) {
+        sw_cloud(d, st, w, h, 14, 11.5f, 0.95f, gry);
+        for (int k = 0; k < 3; k++)
+            sw_seg(d, st, w, h, 8 + k * 6.0f, 19, 6 + k * 6.0f, 25, 2.0f, ice);
+    } else if (ic == 6) {
+        sw_cloud(d, st, w, h, 14, 10, 0.95f, gry2);
+        sw_tri(d, st, w, h, 15, 15.5f, 9.5f, 21.5f, 14, 21.5f, bolt);
+        sw_tri(d, st, w, h, 13.5f, 20, 18.5f, 20, 10.5f, 26.5f, bolt);
+    } else {
+        sw_cloud(d, st, w, h, 14, 10.5f, 0.95f, wht);
+        sw_disc(d, st, w, h, 7.5f, 20, 2.0f, snow);
+        sw_disc(d, st, w, h, 14, 23, 2.0f, snow);
+        sw_disc(d, st, w, h, 20.5f, 20, 2.0f, snow);
+    }
+}
+
+static void sw_draw_landmark_icon(uint16_t* d, int st, int w, int h) {
+    uint16_t bg = mc565(0x0E1520u), gold = mc565(0xFFC53Du), ice = mc565(0x38BDF8u);
+    sw_fill_bg(d, st, w, h, bg);
+    // 小蛮腰式地标塔剪影（竖屏 22x28）：塔尖 + 顶环 + 双曲腰线 + 交叉桁架 + 底盘
+    sw_seg(d, st, w, h, 11, 1.5f, 11, 5.5f, 2.0f, gold);
+    sw_rect(d, st, w, h, 7.5f, 5.5f, 14.5f, 7.0f, gold);
+    const float lx[5] = {5.5f, 7.2f, 8.6f, 7.4f, 4.2f};
+    const float ly[5] = {8, 12, 16, 20.5f, 25.5f};
+    const float rx[5] = {16.5f, 14.8f, 13.4f, 14.6f, 17.8f};
+    for (int i = 0; i < 4; i++) {
+        sw_seg(d, st, w, h, lx[i], ly[i], lx[i + 1], ly[i + 1], 2.1f, gold);
+        sw_seg(d, st, w, h, rx[i], ly[i], rx[i + 1], ly[i + 1], 2.1f, gold);
+    }
+    sw_seg(d, st, w, h, 5.8f, 10, 14.3f, 14, 1.2f, ice);
+    sw_seg(d, st, w, h, 16.2f, 10, 7.7f, 14, 1.2f, ice);
+    sw_seg(d, st, w, h, 7.8f, 14.5f, 14.2f, 20.5f, 1.2f, ice);
+    sw_seg(d, st, w, h, 14.2f, 14.5f, 7.8f, 20.5f, 1.2f, ice);
+    sw_seg(d, st, w, h, 7.8f, 21.5f, 12.0f, 24.5f, 1.2f, ice);
+    sw_seg(d, st, w, h, 14.2f, 21.5f, 10.0f, 24.5f, 1.2f, ice);
+    sw_rect(d, st, w, h, 7.6f, 15.2f, 14.4f, 16.6f, gold);
+    sw_rect(d, st, w, h, 2.5f, 25.0f, 19.5f, 26.8f, gold);
+}
+
+static void draw_lch_w_icons(int wic, bool force) {
+    if (wic < 0 || wic > 7) wic = 3;
+    if (g_lch_w_ic && g_lch_w_ic_buf && (force || wic != s_lch_w_icon_cur)) {
+        s_lch_w_icon_cur = wic;
+        sw_draw_weather_icon((uint16_t*)g_lch_w_ic_buf, g_lch_w_ic_stride > 0 ? g_lch_w_ic_stride : 28, 28, 28, wic);
+        lv_obj_invalidate(g_lch_w_ic);
+    }
+    if (g_lch_w_lmk_ic && g_lch_w_lmk_buf && (force || !s_lch_w_lmk_drawn)) {
+        s_lch_w_lmk_drawn = true;
+        sw_draw_landmark_icon((uint16_t*)g_lch_w_lmk_buf, g_lch_w_lmk_stride > 0 ? g_lch_w_lmk_stride : 22, 22, 28);
+        lv_obj_invalidate(g_lch_w_lmk_ic);
     }
 }
 
@@ -4612,10 +4737,48 @@ static void parse_map_json(const char* body) {
     g_map_dirty = true;
 }
 
+static bool str_has_cjk(const char* s) {
+    if (!s) return false;
+    for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {
+        if (*p >= 0xE4 && *p <= 0xE9 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) return true;
+    }
+    return false;
+}
+
+static bool lmk_is_junk(const char* s) {
+    if (!s || !s[0]) return false; // 空串不算脏数据
+    if (strchr(s, '/') || strstr(s, "Asia") || strstr(s, "时区")) return true;
+    if (!strcmp(s, "亚洲") || !strcmp(s, "中国") || !strcmp(s, "亚洲中国")) return true;
+    if (!str_has_cjk(s)) return true; // 纯英文/拼音地标不显示
+    return false;
+}
+
+static void note_app_loc_if_valid(const char* loc, char* lmk) {
+    s_ext_wx_ms = now_ms();
+    if (lmk && lmk_is_junk(lmk)) lmk[0] = '\0';
+    if (loc && loc[0] && str_has_cjk(loc)) {
+        s_app_loc_ms = now_ms();
+        portENTER_CRITICAL(&g_w_lock);
+        memcpy(s_wloc_src, "app", 4);
+        portEXIT_CRITICAL(&g_w_lock);
+    }
+}
+
 static void preserve_w_loc_lmk(WeatherState& nw) {
+    if (lmk_is_junk(nw.lmk)) nw.lmk[0] = '\0';
+    // 非中文地名（如 Chengdu 拼音）绝不直接落屏：优先保留已有中文地名，等 IP/GPS 中文反查补齐
+    if (nw.loc[0] && !str_has_cjk(nw.loc)) nw.loc[0] = '\0';
     portENTER_CRITICAL(&g_w_lock);
-    if (!nw.loc[0] && g_w.loc[0]) { memcpy(nw.loc, g_w.loc, sizeof(nw.loc)); nw.loc[sizeof(nw.loc) - 1] = '\0'; }
-    if (!nw.lmk[0] && g_w.lmk[0]) { memcpy(nw.lmk, g_w.lmk, sizeof(nw.lmk)); nw.lmk[sizeof(nw.lmk) - 1] = '\0'; }
+    if (!nw.loc[0] && g_w.loc[0]) {
+        if (str_has_cjk(g_w.loc)) { memcpy(nw.loc, g_w.loc, sizeof(nw.loc)); nw.loc[sizeof(nw.loc) - 1] = '\0'; }
+    }
+    if (!nw.lmk[0] && g_w.lmk[0] && !lmk_is_junk(g_w.lmk)) {
+        memcpy(nw.lmk, g_w.lmk, sizeof(nw.lmk)); nw.lmk[sizeof(nw.lmk) - 1] = '\0';
+    }
+    if (nw.loc[0]) {
+        // 若来自手机则前面已刷新 s_app_loc_ms；若沿用旧 loc 则保持原 s_wloc_src
+        if (s_app_loc_ms && now_ms() - s_app_loc_ms < 10 * 60 * 1000) memcpy(s_wloc_src, "app", 4);
+    }
     portEXIT_CRITICAL(&g_w_lock);
 }
 
@@ -4676,6 +4839,7 @@ static void weather_store_from_ble(const uint8_t* b, int len) {
         memcpy(nw.lmk, b + 354, 31); nw.lmk[31] = '\0';
         utf8_trim_partial(nw.lmk);
     }
+    note_app_loc_if_valid(nw.loc, nw.lmk);
     preserve_w_loc_lmk(nw);
     commit_weather_state(nw);
 }
@@ -4728,6 +4892,7 @@ static void parse_weather_json(const char* body) {
     utf8_trim_partial(nw.alert_text);
     utf8_trim_partial(nw.loc);
     utf8_trim_partial(nw.lmk);
+    note_app_loc_if_valid(nw.loc, nw.lmk);
     preserve_w_loc_lmk(nw);
     commit_weather_state(nw);
 }
@@ -5320,6 +5485,13 @@ static void process_request(int fd, const char* req, int req_len) {
             wlms[lj] = '\0';
             portEXIT_CRITICAL(&g_w_lock);
         }
+        char wls[8];
+        {
+            portENTER_CRITICAL(&g_w_lock);
+            memcpy(wls, s_wloc_src, sizeof(wls)); wls[7] = '\0';
+            portEXIT_CRITICAL(&g_w_lock);
+        }
+        int icdr = (g_lch_w_ic && g_lch_w_ic_buf && s_lch_w_lmk_drawn) ? 1 : 0;
         int xi = 0;
         for (const char* p = xraw; p && *p && xi < (int)sizeof(xs) - 1; ++p) {
             char ch = *p;
@@ -5339,7 +5511,7 @@ static void process_request(int fd, const char* req, int req_len) {
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
             "\"dev_state\":%d,\"map_th\":%d,\"ui_light\":%d,\"xiao_status\":\"%s\",\"heap\":%u,\"time_ok\":%d,\"mc\":%d,\"ml\":%d,"
-            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"wcond\":\"%s\",\"wloc\":\"%s\",\"wlmk\":\"%s\",\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"nst\":%d%s}",
+            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"wcond\":\"%s\",\"wloc\":\"%s\",\"wlmk\":\"%s\",\"wlsrc\":\"%s\",\"icdr\":%d,\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"nst\":%d%s}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
             (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
@@ -5348,7 +5520,17 @@ static void process_request(int fd, const char* req, int req_len) {
             xs, (unsigned)esp_get_free_heap_size(), (int)time_ok,
             (int)g_music_has_cover, (int)strlen(g_music_lyric),
             (unsigned long)g_ui_hb, ac, mqtt_cfg, ws_cfg, (unsigned long)nav_lcd_flush_timeouts(), ou,
-            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, wcs, wlocs, wlms, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_nav_init_stage, tf_f);
+            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, wcs, wlocs, wlms, wls, icdr, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_nav_init_stage, tf_f);
+        if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
+        send_all_blocking(fd, r, n);
+        return;
+    }
+
+    if (strncmp(req, "GET /wfix", 9) == 0) {
+        s_force_self_wx = true;
+        char r[192];
+        int n = snprintf(r, sizeof(r),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"queued\":1}", CORS_HDR);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;
@@ -6538,7 +6720,9 @@ static void rebuild_all_layers_for_theme(int W, int H) {
     d_clk_lbl = d_w_lbl = d_hum_lbl = d_spd_lbl = d_kmh_lbl = d_turn_lbl = nullptr;
     d_rem_val = d_eta_val = d_alt_val = d_ring_obj = nullptr;
     g_sp_card_obj = g_lch_w_btn = g_lch_w_lbl = nullptr;
-    g_lch_w_ic = g_lch_w_loc = nullptr;
+    g_lch_w_ic = g_lch_w_lmk_ic = g_lch_w_loc = nullptr;
+    g_lch_w_ic_buf = g_lch_w_lmk_buf = nullptr;
+    s_lch_w_lmk_drawn = false;
     s_lch_w_icon_cur = -1;
     s_pending_push_target = 0;
     g_alt_val_c = g_temp_val_c = g_map_theme_btn = g_map_theme_lab = nullptr;
@@ -6715,28 +6899,26 @@ static void build_launcher_layer(lv_obj_t* scr) {
                       true, true, nullptr, nullptr);
     }
 
-    // 底部整排天气毛玻璃条：左矢量天气图标，中温湿度状况，右地点·著名地标
+    // 底部整排天气毛玻璃条：左软件绘制天气图标，中温湿度状况，右地标塔图标+纯中文当前地点
     g_lch_imu_btn = nullptr;
     g_lch_w_btn = make_rect_simple(g_lch_layer, 14, 282, 452, 34, 0x0E1520u, 17);
     glass_style(g_lch_w_btn, 0x0E1520u, MC_ICE, 17, LV_OPA_80);
     lv_obj_set_style_border_width(g_lch_w_btn, 1, 0);
 
-    g_lch_w_ic = make_rect(g_lch_w_btn, 7, 3, 28, 28, 0x0E1520u, 14);
-    lv_obj_set_style_bg_opa(g_lch_w_ic, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(g_lch_w_ic, 0, 0);
-    lv_obj_remove_flag(g_lch_w_ic, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(g_lch_w_ic, on_lch_w_icon_draw, LV_EVENT_DRAW_MAIN, nullptr);
-
-    g_lch_w_lbl = moto_make_cjk(g_lch_w_btn, 41, 3, 178, 28, "天气 --°", MC_ICE, 0x0E1520u,
+    g_lch_w_ic = moto_make_canvas(g_lch_w_btn, &g_lch_w_ic_buf, &g_lch_w_ic_stride, 7, 3, 28, 28);
+    g_lch_w_lbl = moto_make_cjk(g_lch_w_btn, 41, 3, 172, 28, "天气 --°", MC_ICE, 0x0E1520u,
                                 false, true, nullptr, nullptr);
     set_label_font(g_lch_w_lbl, &nav_smooth_16, 28);
 
-    g_lch_w_loc = moto_make_cjk(g_lch_w_btn, 222, 5, 220, 24, "", MC_SOFT, 0x0E1520u,
+    g_lch_w_lmk_ic = moto_make_canvas(g_lch_w_btn, &g_lch_w_lmk_buf, &g_lch_w_lmk_stride, 218, 3, 22, 28);
+    g_lch_w_loc = moto_make_cjk(g_lch_w_btn, 246, 5, 198, 24, "位置反查中…", MC_SOFT, 0x0E1520u,
                                 false, false, nullptr, nullptr);
     set_label_font(g_lch_w_loc, &nav_smooth_16, 28);
-    lv_obj_set_style_text_align(g_lch_w_loc, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_text_align(g_lch_w_loc, LV_TEXT_ALIGN_LEFT, 0);
     lv_label_set_long_mode(g_lch_w_loc, LV_LABEL_LONG_DOT);
     s_lch_w_icon_cur = -1;
+    s_lch_w_lmk_drawn = false;
+    draw_lch_w_icons(3, true);
 
     lv_obj_add_flag(g_lch_layer, LV_OBJ_FLAG_HIDDEN);
     launcher_refresh_status();
@@ -6791,8 +6973,7 @@ static void launcher_refresh_status(void) {
         bool wok = g_w.valid;
         char cond[24]; memcpy(cond, g_w.cond, sizeof(cond)); cond[23] = '\0';
         char wloc[28]; memcpy(wloc, g_w.loc, sizeof(wloc)); wloc[27] = '\0';
-        char wlmk[32]; memcpy(wlmk, g_w.lmk, sizeof(wlmk)); wlmk[31] = '\0';
-        int t10 = g_w.temp_c10, hum = g_w.humidity, aqi = g_w.aqi, wic = g_w.icon;
+        int t10 = g_w.temp_c10, hum = g_w.humidity, wic = g_w.icon;
         portEXIT_CRITICAL(&g_w_lock);
         char wb[64];
         if (wok) {
@@ -6806,18 +6987,12 @@ static void launcher_refresh_status(void) {
 
         int show_ic = wok ? wic : 3;
         if (show_ic < 0 || show_ic > 7) show_ic = 3;
-        if (show_ic != s_lch_w_icon_cur) {
-            s_lch_w_icon_cur = show_ic;
-            if (g_lch_w_ic) lv_obj_invalidate(g_lch_w_ic);
-        }
+        draw_lch_w_icons(show_ic, false);
 
         if (g_lch_w_loc) {
-            char lb[100];
-            if (wloc[0] && wlmk[0]) snprintf(lb, sizeof(lb), "%.24s · %.28s", wloc, wlmk);
-            else if (wloc[0]) snprintf(lb, sizeof(lb), "%s", wloc);
-            else if (wlmk[0]) snprintf(lb, sizeof(lb), "%s", wlmk);
-            else if (wok && aqi >= 0) snprintf(lb, sizeof(lb), "AQI %d · 左滑设置·右滑音乐", aqi);
-            else snprintf(lb, sizeof(lb), "左滑设置 · 右滑音乐");
+            char lb[64];
+            if (wloc[0]) snprintf(lb, sizeof(lb), "%.27s", wloc);
+            else snprintf(lb, sizeof(lb), "位置反查中…");
             utf8_trim_partial(lb);
             set_label_if_changed(g_lch_w_loc, lb);
         }
@@ -7105,7 +7280,237 @@ static void start_nav_tcp_once(void) {
 static wifi_ap_record_t s_rescue_aps[32];
 static wifi_config_t s_rescue_cfg;
 
+// ---------------------------------------------------------------------------
+// 一劳永逸定位与天气自更新守护：
+//  - 普通 WiFi：板子自己通过 ipwho.is(lang=zh-CN) 拿中文城市+经纬度，Open-Meteo 拉天气，不依赖手机。
+//  - 手机热点：优先信手机 APP 用 GPS/北斗反查后通过 BLE/WiFi 推来的中文 loc（10 分钟保护窗口）；
+//    若切了热点且手机 10 分钟未推位置，板子用热点公网 IP 反查中文城市兜底。
+//  - SSID 变化（家 WiFi <-> 热点）立即触发重新定位；外部天气 10 分钟内未推则板子自动拉 Open-Meteo。
+//  - 严格简体中文（拒绝纯拼音/英文 loc），全在 PSRAM 栈上跑，只在待命(idle)态发 HTTPS，不写 NVS。
+// ---------------------------------------------------------------------------
+static char* https_get_psram(const char* url, int timeout_ms, size_t* out_len) {
+    if (out_len) *out_len = 0;
+    const size_t cap = 16384;
+    char* buf = (char*)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) return nullptr;
+    auto net = Board::GetInstance().GetNetwork();
+    if (!net) { heap_caps_free(buf); return nullptr; }
+    auto http = net->CreateHttp(0);
+    if (!http) { heap_caps_free(buf); return nullptr; }
+    http->SetTimeout(timeout_ms);
+    http->SetKeepAlive(false);
+    http->SetHeader("User-Agent", "Nav35B-FW/1.0");
+    http->SetHeader("Accept-Encoding", "identity");
+    http->SetHeader("Connection", "close");
+    bool ok = false;
+    size_t total = 0;
+    if (http->Open("GET", url)) {
+        auto sc = http->GetStatusCode();
+        if (sc && *sc == 200) {
+            while (total + 1 < cap) {
+                auto r = http->Read(buf + total, cap - 1 - total);
+                if (!r || *r <= 0) break;
+                total += (size_t)(*r);
+            }
+            ok = total > 0;
+        } else {
+            ESP_LOGW(TAG, "loc/wx http status fail: %s", url);
+        }
+    } else {
+        ESP_LOGW(TAG, "loc/wx http open fail: %s", url);
+    }
+    http->Close();
+    if (!ok) { heap_caps_free(buf); return nullptr; }
+    buf[total] = '\0';
+    if (out_len) *out_len = total;
+    return buf;
+}
+
+static bool board_ip_geolocate(bool apply_loc, char* city_out, size_t city_cap) {
+    size_t blen = 0;
+    char* body = https_get_psram("https://ipwho.is/?lang=zh-CN", 10000, &blen);
+    if (!body) return false;
+    float lat = json_get_float(body, "latitude", 0.0f);
+    float lon = json_get_float(body, "longitude", 0.0f);
+    char city[32] = {0};
+    json_get_str(body, "city", city, sizeof(city));
+    utf8_trim_partial(city);
+    heap_caps_free(body);
+    if (!str_has_cjk(city) || (lat == 0.0f && lon == 0.0f)) {
+        ESP_LOGW(TAG, "ip geo non-cjk or zero coord: %s", city);
+        return false;
+    }
+    size_t L = strlen(city);
+    if (L > 6 && L >= 3 && strcmp(city + L - 3, "市") == 0) city[L - 3] = '\0'; // 成都市->成都
+    s_self_lat = lat;
+    s_self_lon = lon;
+    if (city_out && city_cap > 0) { snprintf(city_out, city_cap, "%s", city); }
+    if (apply_loc) {
+        portENTER_CRITICAL(&g_w_lock);
+        snprintf(g_w.loc, sizeof(g_w.loc), "%s", city);
+        g_w.lmk[0] = '\0';
+        memcpy(s_wloc_src, "ip", 3);
+        portEXIT_CRITICAL(&g_w_lock);
+    }
+    ESP_LOGI(TAG, "ip geo ok: %s (%.4f,%.4f) apply=%d", city, lat, lon, (int)apply_loc);
+    return true;
+}
+
+static void wmo_to_cond_icon(int code, bool is_day, const char** cond_out, int* icon_out) {
+    const char* c = "多云"; int ic = is_day ? 2 : 3;
+    switch (code) {
+        case 0: c = "晴"; ic = is_day ? 0 : 1; break;
+        case 1: c = "少云"; ic = is_day ? 2 : 1; break;
+        case 2: c = "多云"; ic = 2; break;
+        case 3: c = "阴"; ic = 3; break;
+        case 45: case 48: c = "雾"; ic = 4; break;
+        case 51: case 53: case 55: c = "毛毛雨"; ic = 5; break;
+        case 56: case 57: case 66: case 67: c = "冻雨"; ic = 5; break;
+        case 61: case 80: c = "小雨"; ic = 5; break;
+        case 63: c = "中雨"; ic = 5; break;
+        case 65: case 81: case 82: c = "大雨"; ic = 5; break;
+        case 71: case 85: c = "小雪"; ic = 7; break;
+        case 73: c = "中雪"; ic = 7; break;
+        case 75: case 86: c = "大雪"; ic = 7; break;
+        case 77: c = "雪粒"; ic = 7; break;
+        case 95: c = "雷暴"; ic = 6; break;
+        case 96: case 99: c = "雷雨冰雹"; ic = 6; break;
+        default: if (code >= 50 && code < 70) { c = "降雨"; ic = 5; } break;
+    }
+    *cond_out = c; *icon_out = ic;
+}
+
+static bool board_self_weather_fetch(float lat, float lon) {
+    if (lat == 0.0f && lon == 0.0f) return false;
+    char url[512];
+    snprintf(url, sizeof(url),
+             "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+             "&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure"
+             "&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=auto", lat, lon);
+    char* body = https_get_psram(url, 12000, nullptr);
+    if (!body) return false;
+    const char* cp = find_val(body, "current");
+    if (!cp || *cp != '{') { heap_caps_free(body); return false; }
+    float t = json_get_float(cp, "temperature_2m", 20.0f);
+    float feels = json_get_float(cp, "apparent_temperature", t);
+    int hum = json_get_int(cp, "relative_humidity_2m", 50);
+    int is_day = json_get_int(cp, "is_day", 1);
+    float prec = json_get_float(cp, "precipitation", 0.0f);
+    int wcode = json_get_int(cp, "weather_code", 2);
+    float wkmh = json_get_float(cp, "wind_speed_10m", 0.0f);
+    int wdeg = json_get_int(cp, "wind_direction_10m", 0);
+    int pres = (int)(json_get_float(cp, "surface_pressure", 1013.0f) + 0.5f);
+    float tmax = t, tmin = t;
+    const char* dp = find_val(body, "daily");
+    if (dp && *dp == '{') {
+        const char* p1 = find_val(dp, "temperature_2m_max");
+        const char* p2 = find_val(dp, "temperature_2m_min");
+        if (p1 && *p1 == '[') tmax = strtof(p1 + 1, nullptr);
+        if (p2 && *p2 == '[') tmin = strtof(p2 + 1, nullptr);
+    }
+    heap_caps_free(body);
+
+    const char* cnd = "多云"; int wic = 2;
+    wmo_to_cond_icon(wcode, is_day == 1, &cnd, &wic);
+
+    WeatherState nw;
+    portENTER_CRITICAL(&g_w_lock);
+    nw = g_w;
+    portEXIT_CRITICAL(&g_w_lock);
+    nw.valid = true;
+    nw.upd_ms = now_ms();
+    nw.temp_c10 = (int16_t)lroundf(t * 10.0f);
+    nw.feels_c10 = (int16_t)lroundf(feels * 10.0f);
+    nw.high_c10 = (int16_t)lroundf(tmax * 10.0f);
+    nw.low_c10 = (int16_t)lroundf(tmin * 10.0f);
+    nw.humidity = hum < 0 ? 0 : (hum > 100 ? 100 : hum);
+    nw.wind_ms10 = (int16_t)lroundf(wkmh * 10.0f / 3.6f);
+    nw.wind_deg = (uint16_t)((wdeg % 360 + 360) % 360);
+    nw.pressure_hpa = (uint16_t)pres;
+    nw.precip_mm10 = (uint16_t)lroundf(prec * 10.0f);
+    nw.icon = wic;
+    snprintf(nw.cond, sizeof(nw.cond), "%s", cnd);
+    if (!str_has_cjk(nw.loc)) {
+        // 尚无中文地名时先用坐标对应的城市兜底（下一次 geo 循环也会补）
+        snprintf(nw.loc, sizeof(nw.loc), "当前位置");
+    }
+    nw.lmk[0] = '\0';
+    commit_weather_state(nw);
+
+    // AQI 单独拉（独立容错，失败不影响主天气）
+    snprintf(url, sizeof(url),
+             "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=%.4f&longitude=%.4f"
+             "&current=us_aqi,pm2_5,pm10&timezone=auto", lat, lon);
+    char* ab = https_get_psram(url, 8000, nullptr);
+    if (ab) {
+        const char* ac = find_val(ab, "current");
+        if (ac && *ac == '{') {
+            int aqi = (int)(json_get_float(ac, "us_aqi", -1.0f) + 0.5f);
+            portENTER_CRITICAL(&g_w_lock);
+            if (aqi >= 0) g_w.aqi = aqi;
+            g_w.pm25 = (uint16_t)(json_get_float(ac, "pm2_5", 0.0f) + 0.5f);
+            g_w.pm10 = (uint16_t)(json_get_float(ac, "pm10", 0.0f) + 0.5f);
+            portEXIT_CRITICAL(&g_w_lock);
+            if (g_map) g_map_dirty = true;
+        }
+        heap_caps_free(ab);
+    }
+    ESP_LOGI(TAG, "self weather ok: %s %d.%dC hum=%d", cnd, nw.temp_c10 / 10, abs(nw.temp_c10 % 10), hum);
+    return true;
+}
+
+static void nav_loc_weather_task(void* /*arg*/) {
+    uint32_t last_geo_try = 0, last_wx_try = 0;
+    char last_ssid[33] = {0};
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(4000));
+        uint32_t now = now_ms();
+        if (now < 25000) continue; // 前 25 秒留给配网/MQTT/OTA 稳定
+        if (!board_has_wifi_ip()) continue;
+        bool force = s_force_self_wx;
+        if (force) s_force_self_wx = false;
+        if (!force && Application::GetInstance().GetDeviceState() != kDeviceStateIdle) continue;
+
+        wifi_config_t wc; memset(&wc, 0, sizeof(wc));
+        char cur_ssid[33] = {0};
+        if (esp_wifi_get_config(WIFI_IF_STA, &wc) == ESP_OK) {
+            memcpy(cur_ssid, wc.sta.ssid, 32); cur_ssid[32] = '\0';
+        }
+        bool ssid_changed = (cur_ssid[0] != '\0' && strcmp(cur_ssid, last_ssid) != 0);
+        if (ssid_changed) {
+            memcpy(last_ssid, cur_ssid, 33);
+            if (!force) last_geo_try = 0;
+        }
+
+        bool app_fresh = (s_app_loc_ms != 0 && (now - s_app_loc_ms) < 10 * 60 * 1000u);
+        if (force) s_app_loc_ms = 0; // 手动 /wfix 强制以 IP 反查结果覆盖一次
+        app_fresh = (s_app_loc_ms != 0 && (now - s_app_loc_ms) < 10 * 60 * 1000u);
+        bool geo_due = force || ssid_changed || s_self_lat == 0.0f || (now - last_geo_try > 10 * 60 * 1000u);
+        if (geo_due && (now - last_geo_try > 45000u || force)) {
+            last_geo_try = now;
+            bool apply = force || !app_fresh;
+            board_ip_geolocate(apply, nullptr, 0);
+        }
+
+        now = now_ms();
+        bool ext_wx_fresh = (s_ext_wx_ms != 0 && (now - s_ext_wx_ms) < 10 * 60 * 1000u);
+        bool wx_due = (!g_w.valid || now - last_wx_try > 15 * 60 * 1000u) || (force && !ext_wx_fresh);
+        if (wx_due && (last_wx_try == 0 || now - last_wx_try > 60000u || force)) {
+            if (s_self_lat != 0.0f || s_self_lon != 0.0f) {
+                last_wx_try = now;
+                board_self_weather_fetch(s_self_lat, s_self_lon);
+            }
+        }
+    }
+}
+
 static void nav_net_bootstrap_task(void* /*arg*/) {
+    static bool s_lw_started = false;
+    if (!s_lw_started) {
+        s_lw_started = true;
+        BaseType_t lw_ok = xTaskCreateWithCaps(nav_loc_weather_task, "loc_wx", 16384, nullptr, 3, nullptr, MALLOC_CAP_SPIRAM);
+        if (lw_ok != pdPASS) ESP_LOGW(TAG, "loc_wx task create failed");
+    }
     uint32_t down_ms = 0;
     uint32_t last_ms = now_ms();
     while (true) {
