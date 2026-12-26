@@ -2149,7 +2149,7 @@ static int rad_stream_once(const NavRadioStation* st, uint32_t my_gen, long star
     esp_http_client_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.url = st->url;
-    cfg.timeout_ms = 2500;
+    cfg.timeout_ms = 4000;
     cfg.buffer_size = 4096;
     cfg.buffer_size_tx = 1024;
     cfg.disable_auto_redirect = false;
@@ -2241,13 +2241,15 @@ static int rad_stream_once(const NavRadioStation* st, uint32_t my_gen, long star
             break;
         }
 
-        if (!eof && in_avail < 8192) {
+        // 低水位 1024B（约 5 帧）才补流，一次拉最多 4KB，随后连续解码缓冲帧：
+        // 避免每解 1 帧就阻塞一次 socket read 导致 15 倍慢动作欠流
+        if (!eof && in_avail < 1024) {
             if (in_off > 0) {
                 if (in_avail > 0) memmove(j->inbuf, j->inbuf + in_off, (size_t)in_avail);
                 in_off = 0;
             }
             int room = RAD_IN_CAP - in_avail;
-            int want = room > 2048 ? 2048 : room; // 每次 2KB 小块拉流（64kbps 约 0.25s），快速响应暂停/语音让路
+            int want = room > 4096 ? 4096 : room;
             int got = esp_http_client_read(h, (char*)(j->inbuf + in_avail), want);
             if (!g_rad_want.load() || g_rad_gen.load() != my_gen ||
                 Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
