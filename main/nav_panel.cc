@@ -5957,7 +5957,7 @@ static void process_request(int fd, const char* req, int req_len) {
         if (strstr(req, "open=1")) nav_settings_set(true);
         else if (strstr(req, "open=0")) nav_settings_set(false);
         else nav_settings_toggle();
-        const char* ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true}";
+        const char ok[] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true}";
         send_all_blocking(fd, ok, (int)strlen(ok));
         return;
     }
@@ -6228,7 +6228,7 @@ static void process_request(int fd, const char* req, int req_len) {
             nav_radio_play_custom(u, nm[0] ? nm : "自定义 MP3", dur, pod != 0);
             g_req_lch_app.store(6);
         }
-        static EXT_RAM_BSS_ATTR char rr[1024];
+        static EXT_RAM_BSS_ATTR char rr[2048];
         char en[160], et[24], es[200];
         strncpy(en, nav_radio_cur_name(), sizeof(en) - 1); en[sizeof(en) - 1] = '\0';
         for (char* p = en; *p; ++p) if (*p == '"' || *p == '\\') *p = '\'';
@@ -6334,7 +6334,7 @@ static void process_request(int fd, const char* req, int req_len) {
                 if (!has_cmd || strcmp(cmd, "play") == 0 || strcmp(cmd, "pod") == 0) g_req_lch_app.store(6);
             }
         }
-        static EXT_RAM_BSS_ATTR char pr[256];
+        static EXT_RAM_BSS_ATTR char pr[1024];
         int n = snprintf(pr, sizeof(pr),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"pods\":%d}",
             CORS_HDR, pods_set);
@@ -6347,13 +6347,13 @@ static void process_request(int fd, const char* req, int req_len) {
         int opn = query_int(req, "open", -1);
         if (opn == 1) g_req_lch_app.store(7);
         else if (opn == 0) g_req_lch_cmd.store(1);
-        static EXT_RAM_BSS_ATTR char ro[768];
+        static EXT_RAM_BSS_ATTR char ro[2048];
         int cnt = 0, lsel = 0, lmode = 0; char req_s[64] = {0}; uint32_t rseq = 0;
         http_routeopts_status(&cnt, &lsel, &lmode, req_s, sizeof(req_s), &rseq);
         for (char* p = req_s; *p; ++p) if (*p == '"' || *p == '\\') *p = ' ';
         int n = snprintf(ro, sizeof(ro),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"open\":%d,\"count\":%d,\"sel\":%d,\"mode\":%d,\"req_seq\":%lu,\"req\":\"%s\"}",
+            "{\"ok\":true,\"open\":%d,\"count\":%d,\"sel\":%d,\"mode\":%d,\"req_seq\":%lu,\"req\":\"%.60s\"}",
             CORS_HDR, (int)g_rp_open, cnt, g_rp_sel, g_rp_mode, (unsigned long)rseq, req_s);
         if (n < 0 || n >= (int)sizeof(ro)) n = (int)sizeof(ro) - 1;
         send_all_blocking(fd, ro, n);
@@ -6374,7 +6374,7 @@ static void process_request(int fd, const char* req, int req_len) {
             }
         }
         if (query_int(req, "open", 0) == 1) g_req_lch_app.store(7);
-        static EXT_RAM_BSS_ATTR char rpo[192];
+        static EXT_RAM_BSS_ATTR char rpo[1024];
         int n = snprintf(rpo, sizeof(rpo),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"count\":%d}",
             CORS_HDR, rc_cnt);
@@ -6388,8 +6388,8 @@ static void process_request(int fd, const char* req, int req_len) {
         if (query_int(req, "clear", 0) == 1) nav_panel_set_call_banner("", 0);
         else if (query_param(req, "text", tb, sizeof(tb))) nav_panel_set_call_banner(tb, (int)strlen(tb));
         for (char* p = tb; *p; ++p) if (*p == '"' || *p == '\\') *p = ' ';
-        char cr[384];
-        int n = snprintf(cr, sizeof(cr), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"call\":\"%s\"}", CORS_HDR, tb);
+        static EXT_RAM_BSS_ATTR char cr[1024];
+        int n = snprintf(cr, sizeof(cr), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"call\":\"%.100s\"}", CORS_HDR, tb);
         if (n < 0 || n >= (int)sizeof(cr)) n = (int)sizeof(cr) - 1;
         send_all_blocking(fd, cr, n);
         return;
@@ -8562,7 +8562,7 @@ static void radio_refresh_menu_cards(void) {
             if (dm > 0) snprintf(sub, sizeof(sub), "播客 · 约%d分钟", dm);
             else strncpy(sub, "播客 · MP3", sizeof(sub) - 1);
         } else {
-            snprintf(sub, sizeof(sub), "%s · 直播", st->tag[0] ? st->tag : "电台");
+            snprintf(sub, sizeof(sub), "%.10s · 直播", st->tag[0] ? st->tag : "电台");
         }
         sub[sizeof(sub) - 1] = '\0';
         set_label_if_changed(g_rad_st_sub[s], sub);
