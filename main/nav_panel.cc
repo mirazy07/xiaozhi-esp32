@@ -834,28 +834,37 @@ static void nav_set(const NavData& d) {
     } else {
         g_nav = d;
     }
-    if (!d.stop && (d.phone_data || d.alt != 0)) {
+    // 只缓存真实手机导航/GPS 推送（排除 manual 模拟测试数据与 stop 清零帧），避免脏值长期压过真实海拔
+    if (!d.stop && !d.manual && d.phone_data && d.alt > -150 && d.alt < 9000) {
         s_alt_cache_val = d.alt;
         s_alt_cache_ms = now_ms();
         s_alt_cache_ok = true;
     }
 }
 
-// 统一海拔来源：当前手机推送(10分钟内) -> 最近手机缓存(30分钟内) -> Open-Meteo 地形海拔兜底
+// 统一海拔来源：手机实时定位(10分钟内且非manual测试) -> 当地天气地形海拔(Open-Meteo) -> 近期手机海拔缓存(5分钟内)
 static bool get_display_alt(int& out_alt, bool& approx) {
     NavData nd;
     memset(&nd, 0, sizeof(nd));
     if (g_nav_mux && xSemaphoreTake(g_nav_mux, 0) == pdTRUE) { nd = g_nav; xSemaphoreGive(g_nav_mux); }
     else nd = g_nav;
     uint32_t now = now_ms();
-    if (nd.phone_data && !nd.stop && nd.stamp_ms != 0 && (now - nd.stamp_ms) < 600000u) {
+    if (nd.phone_data && !nd.manual && !nd.stop && nd.stamp_ms != 0 && (now - nd.stamp_ms) < 600000u
+        && nd.alt > -150 && nd.alt < 9000) {
         out_alt = nd.alt; approx = false; return true;
     }
-    if (s_alt_cache_ok && (now - s_alt_cache_ms) < 1800000u) {
-        out_alt = s_alt_cache_val; approx = ((now - s_alt_cache_ms) > 60000u); return true;
+    if (s_wx_elev_ok && s_wx_elev_m > -150 && s_wx_elev_m < 9000) {
+        out_alt = (int)s_wx_elev_m; approx = true; return true;
     }
-    if (s_wx_elev_ok) { out_alt = (int)s_wx_elev_m; approx = true; return true; }
+    if (s_alt_cache_ok && (now - s_alt_cache_ms) < 300000u) {
+        out_alt = s_alt_cache_val; approx = false; return true;
+    }
     return false;
+}
+
+static int disp_alt_now(void) {
+    int a = 0; bool ap = false;
+    return get_display_alt(a, ap) ? a : -9999;
 }
 
 // ---------------------------------------------------------------------------
@@ -4887,8 +4896,12 @@ static void dash_poll(lv_timer_t* /*timer*/) {
         set_label_if_changed(d_eta_val, b);
     } else set_label_if_changed(d_eta_val, "--");
 
-    snprintf(b, sizeof(b), "%dm", d.alt);
-    set_label_if_changed(d_alt_val, b);
+    {
+        int da = 0; bool ap = false;
+        if (get_display_alt(da, ap)) snprintf(b, sizeof(b), "%dm", da);
+        else snprintf(b, sizeof(b), "--");
+        set_label_if_changed(d_alt_val, b);
+    }
     lv_obj_invalidate(d_ring_obj);
 }
 
@@ -6506,14 +6519,14 @@ static void process_request(int fd, const char* req, int req_len) {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
             "{\"ok\":true,\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
-            "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
+            "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
             "\"dev_state\":%d,\"map_th\":%d,\"ui_light\":%d,\"xiao_status\":\"%s\",\"heap\":%u,\"time_ok\":%d,\"mc\":%d,\"ml\":%d,"
             "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"wcond\":\"%s\",\"wloc\":\"%s\",\"wlmk\":\"%s\",\"wlsrc\":\"%s\",\"icdr\":%d,\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"m3d\":%d,\"ai_open\":%d,\"nst\":%d%s}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
             (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
-            (unsigned long)t_ok, (unsigned long)t_err, (unsigned long)t_fr, t_lx, t_ly, (int)g_slider_drag_act, (int)g_music_open, (int)g_music_manual, (int)g_music_snooze, (int)g_music_auto, (int)s_lane_cnt, (int)g_north_up, (unsigned long)g_music_rx_cnt, (int)strlen(g_music_title), (int)g_home_lch_mode, g_nav_ble_init_rc, g_nav_ble_adv_rc, g_nav_ble_sync_cnt, g_nav_ble_int_free, g_nav_ble_int_blk,
+            (unsigned long)t_ok, (unsigned long)t_err, (unsigned long)t_fr, t_lx, t_ly, (int)g_slider_drag_act, (int)g_music_open, (int)g_music_manual, (int)g_music_snooze, (int)g_music_auto, (int)s_lane_cnt, disp_alt_now(), (int)s_wx_elev_m, (int)g_north_up, (unsigned long)g_music_rx_cnt, (int)strlen(g_music_title), (int)g_home_lch_mode, g_nav_ble_init_rc, g_nav_ble_adv_rc, g_nav_ble_sync_cnt, g_nav_ble_int_free, g_nav_ble_int_blk,
             (int)Application::GetInstance().GetDeviceState(), g_map_preset_idx, (int)g_ui_light,
             xs, (unsigned)esp_get_free_heap_size(), (int)time_ok,
             (int)g_music_has_cover, (int)strlen(g_music_lyric),
