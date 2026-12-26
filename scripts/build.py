@@ -261,8 +261,8 @@ def _patch_mqtt_live_stage_and_retry() -> None:
             ok_c = "case MQTT_EVENT_CONNECTED:" in ms
             ok_d = "case MQTT_EVENT_DISCONNECTED:" in ms
             if ok_c and ok_d:
-                ms = ms.replace("case MQTT_EVENT_CONNECTED:", "case MQTT_EVENT_CONNECTED:/n        g_mqtt_diag_stage = 4; /* NAV_LIVE_MQTT_STAGE */", 1)
-                ms = ms.replace("case MQTT_EVENT_DISCONNECTED:", "case MQTT_EVENT_DISCONNECTED:/n        g_mqtt_diag_stage = 3;", 1)
+                ms = ms.replace("case MQTT_EVENT_CONNECTED:", "case MQTT_EVENT_CONNECTED:\n        g_mqtt_diag_stage = 4; /* NAV_LIVE_MQTT_STAGE */", 1)
+                ms = ms.replace("case MQTT_EVENT_DISCONNECTED:", "case MQTT_EVENT_DISCONNECTED:\n        g_mqtt_diag_stage = 3;", 1)
                 mp.write_text(ms, encoding="utf-8")
                 print("[MLIVE] live mqtt stage patch applied OK")
             else:
