@@ -1957,7 +1957,7 @@ static bool badge_handle_http(int fd, const char* req, int req_len) {
         int blen = hdr_end ? (req_len - (int)((hdr_end + 4) - req)) : 0;
         long cl = tf_content_length(req);
         if (cl >= 0 && (long)blen > cl) blen = (int)cl;
-        if (!hdr_end || blen < 128 || blen > 118000 ||
+        if (!hdr_end || blen < 128 || blen > 260000 ||
             (uint8_t)hdr_end[4] != 0xFF || (uint8_t)hdr_end[5] != 0xD8) {
             bd_json_reply(fd, false, "\"err\":\"bad_jpeg\"");
             return true;

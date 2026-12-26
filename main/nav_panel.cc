@@ -224,6 +224,10 @@ static lv_obj_t* g_speed_bar_fill = nullptr;
 static lv_obj_t* g_lch_date_lbl = nullptr;
 static lv_obj_t* g_lch_dot = nullptr;
 static lv_obj_t* g_lch_dot_glow = nullptr;
+static lv_obj_t* g_lch_bat_body = nullptr;
+static lv_obj_t* g_lch_bat_cap = nullptr;
+static lv_obj_t* g_lch_bat_fill = nullptr;
+static lv_obj_t* g_lch_bat_lbl = nullptr;
 static lv_obj_t* g_lch_bt_ic = nullptr;
 static uint8_t* g_lch_bt_ic_buf = nullptr;
 static int g_lch_bt_ic_stride = 20;
@@ -7147,7 +7151,7 @@ extern "C" void nav_panel_ble_mem_query(void) {
 
 static void nav_tcp_task(void* /*arg*/) {
     const int MAX_CONN = 3;
-    const int BUF_CAP  = 131072;
+    const int BUF_CAP  = 280000;  // 支持 480x480 高清徽章 JPEG（最高 260KB）
     int sfd = -1;
     for (int attempt = 0; ; ++attempt) {
         sfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -8124,6 +8128,7 @@ static void rebuild_all_layers_for_theme(int W, int H) {
     g_map_3d_btn = g_map_3d_lab = nullptr;
     g_speed_bar_fill = g_lch_date_lbl = g_lch_dot = g_lch_imu_btn = nullptr;
     g_lch_clk = g_lch_stat_c = nullptr;
+    g_lch_bat_body = g_lch_bat_cap = g_lch_bat_fill = g_lch_bat_lbl = nullptr;
     g_set_imu_btn = g_music_like_btn = nullptr;
     g_music_dur_lbl = g_music_vol_lbl = g_mu_vol_track = g_mu_vol_fill = nullptr;
     g_mu_vol_minus = g_mu_vol_plus = g_mu_cover_play_wrap = nullptr;
@@ -8270,6 +8275,19 @@ static void build_launcher_layer(lv_obj_t* scr) {
     set_label_font(g_lch_date_lbl, &nav_smooth_40, 48);
     lv_label_set_long_mode(g_lch_date_lbl, LV_LABEL_LONG_CLIP);
 
+    // 右上角电量：电池图标 + 百分比，与蓝牙信号灯同排，位于日期行上方
+    g_lch_bat_body = make_rect_simple(sb, 354, 11, 24, 12, 0x24374Bu, 3);
+    lv_obj_set_style_bg_opa(g_lch_bat_body, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(g_lch_bat_body, LV_OBJ_FLAG_CLICKABLE);
+    g_lch_bat_cap = make_rect_simple(sb, 378, 15, 3, 4, 0x24374Bu, 1);
+    lv_obj_remove_flag(g_lch_bat_cap, LV_OBJ_FLAG_CLICKABLE);
+    g_lch_bat_fill = make_rect_simple(sb, 356, 13, 20, 8, MC_GREEN, 2);
+    lv_obj_remove_flag(g_lch_bat_fill, LV_OBJ_FLAG_CLICKABLE);
+    g_lch_bat_lbl = moto_make_cjk(sb, 383, 4, 39, 24, "--%", MC_WHITE, 0x0B111Au,
+                                  false, true, nullptr, nullptr);
+    set_label_font(g_lch_bat_lbl, &nav_smooth_16, 24);
+    lv_obj_set_style_text_align(g_lch_bat_lbl, LV_TEXT_ALIGN_RIGHT, 0);
+
     // 蓝牙信号灯：提到右上角独立区域，与日期行垂直错开，不再被日期压住
     g_lch_dot_glow = make_rect_simple(sb, 426, 6, 22, 22, MC_GREEN, LV_RADIUS_CIRCLE);
     lv_obj_set_style_bg_opa(g_lch_dot_glow, LV_OPA_20, 0);
@@ -8384,6 +8402,31 @@ static void launcher_refresh_status(void) {
         lv_obj_set_style_bg_color(g_lch_dot, lv_color_hex(sig_col), LV_STATE_PRESSED);
     }
     if (g_lch_dot_glow) lv_obj_set_style_bg_color(g_lch_dot_glow, lv_color_hex(sig_col), 0);
+    // 板载 AXP2101 电量：5s 刷新一次，避免高频 I2C；充电/低电量用青/琥珀区分
+    {
+        static uint32_t last_bat_ms = 0;
+        if (g_lch_bat_lbl && (last_bat_ms == 0 || nowm - last_bat_ms >= 5000)) {
+            last_bat_ms = nowm;
+            int lvl = -1; bool chg = false, dis = false;
+            bool ok = Board::GetInstance().GetBatteryLevel(lvl, chg, dis);
+            if (ok && lvl >= 0) {
+                if (lvl > 100) lvl = 100;
+                char bb[12];
+                snprintf(bb, sizeof(bb), "%d%%", lvl);
+                set_label_if_changed(g_lch_bat_lbl, bb);
+                uint32_t bcol = chg ? 0x43E1F0u : (lvl <= 20 ? MC_AMBER : MC_GREEN);
+                if (g_lch_bat_fill) {
+                    int fw = 20 * lvl / 100;
+                    if (fw < 2) fw = 2;
+                    lv_obj_set_width(g_lch_bat_fill, fw);
+                    lv_obj_set_style_bg_color(g_lch_bat_fill, lv_color_hex(bcol), 0);
+                }
+            } else {
+                set_label_if_changed(g_lch_bat_lbl, "--%");
+                if (g_lch_bat_fill) lv_obj_set_width(g_lch_bat_fill, 0);
+            }
+        }
+    }
     if (g_lch_bt_ic && g_lch_bt_ic_buf) {
         uint16_t* d = (uint16_t*)g_lch_bt_ic_buf;
         int st = g_lch_bt_ic_stride > 0 ? g_lch_bt_ic_stride : 20;
