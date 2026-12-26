@@ -9269,6 +9269,31 @@ void nav_panel_ble_route_opts(const uint8_t* p, int len) {
     g_rp_rx_pending.store(true);
 }
 
+void nav_panel_ble_rp_status(const uint8_t* p, int len) {
+    if (!p || len <= 0) return;
+    char buf[96];
+    int n = len < (int)sizeof(buf) - 1 ? len : (int)sizeof(buf) - 1;
+    memcpy(buf, p, (size_t)n);
+    buf[n] = '\0';
+    // 去掉末尾可能截断的多字节 UTF-8 残字节，防止 LVGL 字体绘制乱码
+    while (n > 0) {
+        unsigned char c = (unsigned char)buf[n - 1];
+        if ((c & 0x80) == 0) break;
+        if ((c & 0xC0) == 0xC0) {
+            // 主字节：检查它的期望长度是否超出末尾
+            int need = (c & 0xE0) == 0xC0 ? 2 : ((c & 0xF0) == 0xE0 ? 3 : ((c & 0xF8) == 0xF0 ? 4 : 1));
+            int back = 1;
+            int k = n - 2;
+            while (k >= 0 && (buf[k] & 0xC0) == 0x80 && back < 4) { back++; k--; }
+            if (back != need || k != n - back - 1) { n = n - back; buf[n] = '\0'; }
+            break;
+        }
+        n--;
+        buf[n] = '\0';
+    }
+    if (buf[0]) rp_set_status_remote(buf);
+}
+
 void nav_panel_ble_poi_list(const uint8_t* p, int len) {
     if (!p || len < 3 || len > 230) return;
     portENTER_CRITICAL(&g_rp_mux);

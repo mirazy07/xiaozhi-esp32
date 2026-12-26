@@ -314,6 +314,11 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
         nav_panel_ble_poi_list(p, (int)len);
         return;
     }
+    if (type == 0x24) {
+        // 选路线页状态文本（BLE 直达回执）
+        nav_panel_ble_rp_status(p, (int)len);
+        return;
+    }
 }
 
 // 副屏 → 手机 分片 Notify（支持任意 MTU，保持同一 seq 与递增 off）
