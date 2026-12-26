@@ -4054,7 +4054,7 @@ static void update_nav_widgets(const NavData& d) {
         snprintf(ab, sizeof(ab), "%dm", d.alt);
     } else {
         int da = 0; bool ap = false;
-        if (get_display_alt(da, ap)) snprintf(ab, sizeof(ab), "%s%dm", ap ? "~" : "", da);
+        if (get_display_alt(da, ap)) snprintf(ab, sizeof(ab), "%dm", da);
         else strcpy(ab, "--");
     }
     (void)alt_approx;
@@ -8388,10 +8388,7 @@ static void launcher_refresh_status(void) {
             int a = 0; bool approx = false;
             bool ok = get_display_alt(a, approx);
             char ab[24] = "海拔--";
-            if (ok) {
-                if (approx) snprintf(ab, sizeof(ab), "海拔~%dm", a);
-                else snprintf(ab, sizeof(ab), "海拔%dm", a);
-            }
+            if (ok) snprintf(ab, sizeof(ab), "海拔%dm", a);
             set_label_if_changed(g_lch_w_alt, ab);
             lv_obj_set_style_text_color(g_lch_w_alt, lv_color_hex(ok ? MC_ICE : MC_QUIET), 0);
         }
