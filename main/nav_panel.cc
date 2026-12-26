@@ -143,16 +143,20 @@ static const MapPreset kMapPresets[] = {
     {"极简日", 0xF7FBFFu, 0xC6CFDEu, 0xE7EFF7u, 0xDEE7F7u, 0x0865FFu, 0x0045B5u, 0x0865FFu, 0x4A5166u, 5, false},
     {"蓝图", 0x001839u, 0xADC7EFu, 0x10305Au, 0x184984u, 0xFFD339u, 0x001429u, 0xFFD339u, 0xADC7EFu, 6, true},
     {"雷达夜", 0x001808u, 0x086931u, 0x003018u, 0x001021u, 0x52FF84u, 0x003810u, 0xCEFFCEu, 0x086931u, 8, true},
+    {"黑白极简", 0xE6E5E2u, 0x1B1C1Eu, 0xB8D4C8u, 0xA6C8EAu, 0xE65AB8u, 0x28202Eu, 0x1B1C1Eu, 0x101012u, 5, false},
+    {"洛圣都", 0x252628u, 0x9EA2A8u, 0x3F5149u, 0x42535Eu, 0xA45CFFu, 0x3A244Fu, 0xFFFFFFu, 0xD8DADDu, 2, true},
+    {"赛博脉冲", 0x0D101Au, 0x2D6E70u, 0x102D2Eu, 0x101D37u, 0xFF3D9Au, 0x4A1236u, 0x42CBD0u, 0x42CBD0u, 3, true},
+    {"高德经典", 0xDCE3EDu, 0xFFFFFFu, 0xBEE8B8u, 0xA8D8F0u, 0x1A66FFu, 0x0B3B8Fu, 0x1A66FFu, 0xFFC533u, 5, false},
 };
-#define MAP_PRESET_N 8
+#define MAP_PRESET_N 12
 static int g_map_preset_idx = 0;
 static int  g_cfg_trail_mode = 0;      // 0=走过路线变灰 1=擦除走过路线
 static bool g_cfg_clean_mode = false;  // 清爽模式：隐藏海拔/温度卡与主题切换胶囊
 static int  g_cfg_area_mask  = 15;     // bit0建筑(3) bit1水系(1) bit2绿地(2) bit3街区(4)
 static lv_obj_t* g_alt_card_obj = nullptr;
 static lv_obj_t* g_temp_card_obj = nullptr;
-struct BoardCfgPend { int th, br, nu, cl, tm, am; };
-static BoardCfgPend s_pend_cfg = {0, 0, 1, 0, 0, 15};
+struct BoardCfgPend { int th, br, nu, cl, tm, am; int m3d, pitch; };
+static BoardCfgPend s_pend_cfg = {0, 0, 1, 0, 0, 15, -1, -1};
 static std::atomic<uint32_t> g_cfg_seq{0};
 static lv_obj_t* g_alt_val_c = nullptr;
 static lv_obj_t* g_temp_val_c = nullptr;
@@ -207,6 +211,7 @@ static volatile int s_ai_task_pct = 0;     // 0..100
 static char s_ai_task_name[64] = "暂无进行中的任务";
 static char s_ai_task_model[48] = "WorkBuddy";
 static uint32_t s_ai_task_stamp_ms = 0;
+static volatile uint32_t s_ai_task_seq = 1;
 static volatile bool s_ai_task_popup_pending = false;
 static void open_ai_page(void);
 static void close_ai_page(void);
@@ -1403,16 +1408,31 @@ static void draw_perim_seg_range(lv_layer_t* layer, uint32_t hex, int width, flo
 static void draw_perimeter_ring(lv_layer_t* layer, const lv_area_t& area, const MapPreset& P, int prog) {
     if (prog < 0) prog = 0;
     if (prog > 100) prog = 100;
+    static float s_prog_sm = -1.0f;
+    if (s_prog_sm < 0.0f || fabsf((float)prog - s_prog_sm) > 35.0f) s_prog_sm = (float)prog;
+    else {
+        s_prog_sm += ((float)prog - s_prog_sm) * 0.28f;
+        if (fabsf((float)prog - s_prog_sm) < 0.15f) s_prog_sm = (float)prog;
+    }
     const float m = 3.0f;
     float x0 = (float)area.x1 + m, y0 = (float)area.y1 + m;
     float w = (float)lv_area_get_width(&area) - 2.0f * m;
     float h = (float)lv_area_get_height(&area) - 2.0f * m;
     if (w < 20.0f || h < 20.0f) return;
     float total = 2.0f * (w + h);
-    float done = total * (float)prog / 100.0f;
-    draw_perim_seg_range(layer, 0x1E293Bu, 4, x0, y0, w, h, 0.0f, total);
-    if (done > 0.5f) draw_perim_seg_range(layer, map_dim_hex(P.route, 110), 4, x0, y0, w, h, 0.0f, done);
-    if (done < total - 0.5f) draw_perim_seg_range(layer, P.route, 4, x0, y0, w, h, done, total);
+    float done = total * s_prog_sm / 100.0f;
+    draw_perim_seg_range(layer, 0x1E293Bu, 5, x0, y0, w, h, 0.0f, total);
+    if (done > 0.5f) draw_perim_seg_range(layer, map_dim_hex(P.route, 115), 5, x0, y0, w, h, 0.0f, done);
+    if (done < total - 0.5f) draw_perim_seg_range(layer, P.route, 5, x0, y0, w, h, done, total);
+    if (done > 8.0f && done < total - 8.0f) {
+        float px = x0, py = y0 + h;
+        if (done < h) { px = x0; py = y0 + h - done; }
+        else if (done < h + w) { px = x0 + (done - h); py = y0; }
+        else if (done < 2.0f * h + w) { px = x0 + w; py = y0 + (done - h - w); }
+        else { px = x0 + w - (done - 2.0f * h - w); py = y0 + h; }
+        map_disc(layer, 0x0B1018u, LV_OPA_COVER, px, py, 13.0f);
+        map_disc(layer, 0xFFFFFFu, LV_OPA_COVER, px, py, 8.0f);
+    }
 }
 
 // 微光路网背景（桌面 / 音乐页底层）：曜石黑微光底 + 程序化矢量道路网络
@@ -1878,9 +1898,210 @@ static bool clip_line_box(float& x0, float& y0, float& x1, float& y1, float xmin
     return true;
 }
 
+static float g_map_hdg_render = 0.0f;
+static float s_hdg_smooth_v = 0.0f;
+static uint32_t s_hdg_smooth_ms = 0;
+
+// 镜头朝向平滑：短时间连续更新时做最短角插值，刚打开页或跳变超 120° 立即对齐
+static float map_smooth_hdg_step(float target) {
+    uint32_t now = (uint32_t)now_ms();
+    float diff = target - s_hdg_smooth_v;
+    while (diff > 180.0f) diff -= 360.0f;
+    while (diff < -180.0f) diff += 360.0f;
+    if (s_hdg_smooth_ms == 0 || now - s_hdg_smooth_ms > 450u || fabsf(diff) > 120.0f) {
+        s_hdg_smooth_v = target;
+    } else {
+        s_hdg_smooth_v += diff * 0.34f;
+        if (fabsf(diff) < 0.12f) s_hdg_smooth_v = target;
+        while (s_hdg_smooth_v >= 360.0f) s_hdg_smooth_v -= 360.0f;
+        while (s_hdg_smooth_v < 0.0f) s_hdg_smooth_v += 360.0f;
+    }
+    s_hdg_smooth_ms = now;
+    return s_hdg_smooth_v;
+}
+
+// 弯道识别缓存（借鉴 New-MotoNav RouteRenderer routeCurv：前后 20m 方向差 >=44° 视为急弯）
+static uint8_t s_curv_flag[MAP_MAX_ROUTE];
+static uint32_t s_curv_rev = 0xFFFFFFFFu;
+
+static void refresh_curve_flags(const MapScene* m) {
+    if (!m || m->rev == s_curv_rev) return;
+    s_curv_rev = m->rev;
+    int n = m->route_n;
+    if (n > MAP_MAX_ROUTE) n = MAP_MAX_ROUTE;
+    for (int i = 0; i < MAP_MAX_ROUTE; i++) s_curv_flag[i] = 0;
+    for (int i = 1; i < n - 1; i++) {
+        int j0 = i, j1 = i;
+        float acc = 0.0f;
+        while (j0 > 0 && acc < 20.0f) {
+            acc += hypotf((float)(m->rx[j0] - m->rx[j0 - 1]), (float)(m->ry[j0] - m->ry[j0 - 1]));
+            j0--;
+        }
+        acc = 0.0f;
+        while (j1 < n - 1 && acc < 20.0f) {
+            acc += hypotf((float)(m->rx[j1 + 1] - m->rx[j1]), (float)(m->ry[j1 + 1] - m->ry[j1]));
+            j1++;
+        }
+        if (i <= j0 || i >= j1) continue;
+        float a0 = atan2f((float)(m->ry[i] - m->ry[j0]), (float)(m->rx[i] - m->rx[j0]));
+        float a1 = atan2f((float)(m->ry[j1] - m->ry[i]), (float)(m->rx[j1] - m->rx[i]));
+        float d = fabsf(a1 - a0);
+        while (d > 6.2831853f) d -= 6.2831853f;
+        if (d > 3.14159265f) d = 6.2831853f - d;
+        if (d * 57.29578f >= 44.0f) s_curv_flag[i] = 1;
+    }
+}
+
+// 多边形星形/菱形填充（星形相对圆心为星凸集，圆心扇形三角化精确且极快）
+static void draw_star_fan(lv_layer_t* layer, float cx, float cy, float scale, uint32_t col, lv_opa_t opa, bool gta, float rot_rad) {
+    static const float cross16[16][2] = {
+        {0,-14},{3,-10},{4,-4},{10,-3},{14,0},{10,3},{4,4},{3,10},
+        {0,14},{-3,10},{-4,4},{-10,3},{-14,0},{-10,-3},{-4,-4},{-3,-10}
+    };
+    float xs[16], ys[16];
+    int n = gta ? 16 : 4;
+    if (gta) {
+        for (int i = 0; i < 16; i++) { xs[i] = cross16[i][0]; ys[i] = cross16[i][1]; }
+    } else {
+        xs[0] = 0; ys[0] = -14; xs[1] = 10.5f; ys[1] = 0; xs[2] = 0; ys[2] = 14; xs[3] = -10.5f; ys[3] = 0;
+    }
+    float cr = cosf(rot_rad), sr = sinf(rot_rad);
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        float x0 = xs[i] * scale * 0.0714286f, y0 = ys[i] * scale * 0.0714286f;
+        float x1 = xs[j] * scale * 0.0714286f, y1 = ys[j] * scale * 0.0714286f;
+        map_tri(layer, col, opa, cx, cy, cx + x0 * cr - y0 * sr, cy + x0 * sr + y0 * cr,
+                cx + x1 * cr - y1 * sr, cy + x1 * sr + y1 * cr);
+    }
+}
+
+static void draw_dest_symbol_2d(lv_layer_t* layer, float cx, float cy, float r, const MapPreset& P) {
+    bool gta = (P.style == 1 || P.style == 2);
+    map_disc(layer, P.blip, LV_OPA_20, cx, cy, r * 3.4f);
+    draw_star_fan(layer, cx, cy, r * 1.45f, 0x090D14u, LV_OPA_COVER, gta, 0.0f);
+    draw_star_fan(layer, cx, cy, r * 1.06f, P.route, LV_OPA_COVER, gta, 0.0f);
+    if (!gta) map_disc(layer, 0xFFFFFFu, LV_OPA_COVER, cx, cy, r * 0.36f);
+    else map_disc(layer, 0xFFFFFFu, LV_OPA_COVER, cx, cy, r * 0.30f);
+}
+
+// 2D 流光能量点：沿路线每 14m 一颗并随时间前向流动，借鉴 New-MotoNav GameRouteDots
+static void draw_flow_dots_2d(lv_layer_t* layer, const MapScene* m, int cut,
+                              int32_t ax, int32_t ay, float lw, float lh,
+                              float ox, float oy, float ch, float sh, float ppm, const MapPreset& P) {
+    if (!m || m->route_n - cut < 2) return;
+    float dotD = fmodf((float)((uint32_t)now_ms() % 100000u) * 0.0075f, 14.0f) + 6.0f;
+    float segAcc = 0.0f;
+    int drawn = 0;
+    float zk = ppm / 0.65f;
+    if (zk < 0.75f) zk = 0.75f;
+    if (zk > 1.35f) zk = 1.35f;
+    for (int i = cut; i < m->route_n - 1 && drawn < 40; i++) {
+        float x0 = (float)m->rx[i], y0 = (float)m->ry[i];
+        float x1 = (float)m->rx[i + 1], y1 = (float)m->ry[i + 1];
+        float L = hypotf(x1 - x0, y1 - y0);
+        if (L < 0.05f) continue;
+        while (dotD <= segAcc + L && drawn < 40) {
+            float t = (dotD - segAcc) / L;
+            float px = x0 + (x1 - x0) * t, py = y0 + (y1 - y0) * t;
+            dotD += 14.0f;
+            float sx = (float)ax + ox + (px * ch - py * sh) * ppm;
+            float sy = (float)ay + oy - (px * sh + py * ch) * ppm;
+            if (sx < (float)ax + 8.0f || sx > (float)ax + lw - 8.0f || sy < (float)ay + 122.0f || sy > (float)ay + lh - 30.0f) continue;
+            map_disc(layer, P.blip, LV_OPA_20, sx, sy, 15.0f * zk);
+            map_disc(layer, 0xFFFFFFu, LV_OPA_90, sx, sy, 5.2f * zk);
+            drawn++;
+        }
+        segAcc += L;
+        if (dotD > segAcc + 900.0f) break;
+    }
+}
+
+// 3D 透视流光能量点：贴地按透视比例缩放
+static void draw_flow_dots_3d(lv_layer_t* layer, const MapScene* m, int cut, const Cam3DPersp& cam, const MapPreset& P) {
+    if (!m || m->route_n - cut < 2) return;
+    float dotD = fmodf((float)((uint32_t)now_ms() % 100000u) * 0.0075f, 14.0f) + 6.0f;
+    float segAcc = 0.0f;
+    int drawn = 0;
+    float top_lim = (float)cam.ay + MAP_3D_TOP_Y + 6.0f;
+    for (int i = cut; i < m->route_n - 1 && drawn < 38; i++) {
+        float x0 = (float)m->rx[i], y0 = (float)m->ry[i];
+        float x1 = (float)m->rx[i + 1], y1 = (float)m->ry[i + 1];
+        float L = hypotf(x1 - x0, y1 - y0);
+        if (L < 0.05f) continue;
+        while (dotD <= segAcc + L && drawn < 38) {
+            float t = (dotD - segAcc) / L;
+            float px = x0 + (x1 - x0) * t, py = y0 + (y1 - y0) * t;
+            dotD += 14.0f;
+            float crx, cry, sx, sy, ps;
+            cam.toCam(px, py, crx, cry);
+            if (!cam.projectRxRy(crx, cry, 0.6f, sx, sy, ps) || sy < top_lim || sy > (float)cam.ay + cam.lh - 10.0f ||
+                sx < (float)cam.ax + 8.0f || sx > (float)cam.ax + cam.lw - 8.0f) continue;
+            float r = 2.3f * ps;
+            if (r < 1.6f) r = 1.6f;
+            if (r > 4.6f) r = 4.6f;
+            map_disc(layer, P.blip, LV_OPA_20, sx, sy, r * 4.4f);
+            map_disc(layer, 0xFFFFFFu, LV_OPA_90, sx, sy, r * 2.0f);
+            drawn++;
+        }
+        segAcc += L;
+        if (dotD > segAcc + 950.0f) break;
+    }
+}
+
+static void draw_dest_beacon_2d(lv_layer_t* layer, float ex, float ey, const MapPreset& P, float ppm) {
+    float zk = ppm / 0.65f;
+    if (zk < 0.8f) zk = 0.8f;
+    if (zk > 1.3f) zk = 1.3f;
+    map_ring(layer, ex, ey, 20.0f * zk, 2, P.blip, LV_OPA_50);
+    draw_dest_symbol_2d(layer, ex, ey, 13.0f * zk, P);
+}
+
+// 3D 悬浮目的地信标：地面脉冲光环 + 白色立杆 + 悬浮星标（GTA 16 角星 / 菱形罗盘星）
+static void draw_dest_beacon_3d(lv_layer_t* layer, const Cam3DPersp& cam, float east, float north, const MapPreset& P, float top_lim) {
+    float crx, cry, gx, gy, gs, tx, ty, ts;
+    cam.toCam(east, north, crx, cry);
+    if (!cam.projectRxRy(crx, cry, 0.0f, gx, gy, gs) || gy < top_lim) return;
+    float r_ground = 11.0f;
+    for (int k = 0; k < 12; k++) {
+        float a0 = k * 0.5235988f, a1 = (k + 1) * 0.5235988f;
+        float ax0, ay0, s0, ax1, ay1, s1;
+        cam.toCam(east + cosf(a0) * r_ground, north + sinf(a0) * r_ground, crx, cry);
+        if (!cam.projectRxRy(crx, cry, 0.0f, ax0, ay0, s0)) continue;
+        cam.toCam(east + cosf(a1) * r_ground, north + sinf(a1) * r_ground, crx, cry);
+        if (!cam.projectRxRy(crx, cry, 0.0f, ax1, ay1, s1)) continue;
+        map_line_seg(layer, P.blip, LV_OPA_60, 2, ax0, ay0, ax1, ay1);
+    }
+    cam.toCam(east, north, crx, cry);
+    if (!cam.projectRxRy(crx, cry, 26.0f, tx, ty, ts)) return;
+    if (ty < top_lim - 12.0f) return;
+    map_line_seg(layer, 0x10161Eu, LV_OPA_80, 5, gx, gy, tx, ty);
+    map_line_seg(layer, 0xFFFFFFu, LV_OPA_COVER, 3, gx, gy, tx, ty);
+    float r = 15.0f * ts;
+    if (r < 11.0f) r = 11.0f;
+    if (r > 24.0f) r = 24.0f;
+    draw_dest_symbol_2d(layer, tx, ty, r, P);
+}
+
+// 雷达扫掠扇面（借鉴 DragonRadar / RadarEffects：4 秒一圈旋转波束 + 同心距离环）
+static void draw_radar_sweep_2d(lv_layer_t* layer, const lv_area_t& area, const MapPreset& P, float cx, float cy) {
+    float ang = fmodf((float)((uint32_t)now_ms() % 4000u) * 0.09f, 360.0f);
+    static const lv_opa_t opas[3] = {LV_OPA_30, LV_OPA_20, LV_OPA_10};
+    for (int k = 0; k < 15; k++) {
+        float a0 = (ang - (k + 1) * 2.6f) * 0.0174532925f;
+        float a1 = (ang - k * 2.6f) * 0.0174532925f;
+        float r = 215.0f;
+        map_tri(layer, P.route, opas[k % 3], cx, cy,
+                cx + sinf(a0) * r, cy - cosf(a0) * r,
+                cx + sinf(a1) * r, cy - cosf(a1) * r);
+    }
+    float ar = ang * 0.0174532925f;
+    map_line_seg(layer, P.blip, LV_OPA_90, 2, cx, cy, cx + sinf(ar) * 205.0f, cy - cosf(ar) * 205.0f);
+    map_ring(layer, cx, cy, 220.0f, 2, P.road, LV_OPA_80);
+}
+
 static void draw_map_3d_scene(lv_layer_t* layer, const lv_area_t& area, const MapPreset& P, float mpp) {
     Cam3DPersp cam;
-    cam.setup(mpp, g_zoom, g_map->hdg, g_north_up, g_map_3d_pitch, g_pan_x, g_pan_y,
+    cam.setup(mpp, g_zoom, g_map_hdg_render, g_north_up, g_map_3d_pitch, g_pan_x, g_pan_y,
               area.x1, area.y1, (float)lv_area_get_width(&area), (float)lv_area_get_height(&area));
     float lw = cam.lw, lh = cam.lh;
     int32_t ax = area.x1, ay = area.y1;
@@ -2068,14 +2289,31 @@ static void draw_map_3d_scene(lv_layer_t* layer, const lv_area_t& area, const Ma
             draw_route_3d_ribbon(layer, cam, g_map->rx, g_map->ry, cut + 1, P, true);
         }
         draw_route_3d_ribbon(layer, cam, g_map->rx + cut, g_map->ry + cut, g_map->route_n - cut, P, false);
-        float ex, ey, es;
-        cam.toCam((float)g_map->rx[g_map->route_n - 1], (float)g_map->ry[g_map->route_n - 1], ex, ey);
-        float sx, sy, ps;
-        if (cam.projectRxRy(ex, ey, 0.0f, sx, sy, ps) && sy > (float)ay + MAP_3D_TOP_Y + 8.0f) {
-            map_disc(layer, P.route2, LV_OPA_COVER, sx, sy, 22);
-            map_disc(layer, P.route, LV_OPA_COVER, sx, sy, 15);
-            map_disc(layer, 0xFFFFFFu, LV_OPA_COVER, sx, sy, 5);
+        // 弯道预警赛车线（借鉴 routeCurv 急弯高亮）
+        for (int j = cut; j < g_map->route_n - 1; j++) {
+            if (!s_curv_flag[j]) continue;
+            float x0 = (float)g_map->rx[j], y0 = (float)g_map->ry[j];
+            float x1 = (float)g_map->rx[j + 1], y1 = (float)g_map->ry[j + 1];
+            float L = hypotf(x1 - x0, y1 - y0);
+            if (L < 0.5f) continue;
+            int nch = (int)(L / 11.0f + 0.999f);
+            if (nch > 10) nch = 10;
+            for (int k = 0; k < nch; k++) {
+                float t0 = (float)k / nch, t1 = (float)(k + 1) / nch;
+                float ax0, ay0, as0, ax1, ay1, as1;
+                if (!cam.seg(x0 + (x1 - x0) * t0, y0 + (y1 - y0) * t0, x0 + (x1 - x0) * t1, y0 + (y1 - y0) * t1,
+                             ax0, ay0, as0, ax1, ay1, as1)) continue;
+                if (ay0 < (float)ay + MAP_3D_TOP_Y && ay1 < (float)ay + MAP_3D_TOP_Y) continue;
+                float ww = 3.2f * ((as0 + as1) * 0.5f);
+                if (ww < 2.0f) ww = 2.0f;
+                if (ww > 8.0f) ww = 8.0f;
+                map_line_seg(layer, 0xFFB020u, LV_OPA_90, (int)(ww + 0.5f), ax0, ay0, ax1, ay1);
+            }
         }
+        draw_flow_dots_3d(layer, g_map, cut, cam, P);
+        float sx, sy, ps;
+        draw_dest_beacon_3d(layer, cam, (float)g_map->rx[g_map->route_n - 1], (float)g_map->ry[g_map->route_n - 1], P,
+                            (float)ay + MAP_3D_TOP_Y + 8.0f);
         if (g_nav.phone_data && g_nav.dist > 8) {
             float me = 0.0f, mn = 0.0f;
             if (route_point_at_dist(g_map, cut, (float)g_nav.dist, me, mn)) {
@@ -2108,7 +2346,7 @@ static void draw_map_3d_scene(lv_layer_t* layer, const lv_area_t& area, const Ma
     }
 
     // 7) 自车定位：带前向光束与白描边的导航蓝箭头（位于 3D 透视锚点）
-    draw_nav_car_blip(layer, (float)ax + cam.cxS, (float)ay + cam.py3d, g_map->hdg * 0.0174532925f, g_north_up, P);
+    draw_nav_car_blip(layer, (float)ax + cam.cxS, (float)ay + cam.py3d, g_map_hdg_render * 0.0174532925f, g_north_up, P);
 }
 
 static void on_map_draw(lv_event_t* e) {
@@ -2130,7 +2368,9 @@ static void on_map_draw(lv_event_t* e) {
 
     float mpp = g_map->mpp;
     if (mpp < 0.3f || mpp > 50.0f) mpp = 2.2f;
-    float rad = g_map->hdg * 0.0174532925f;
+    refresh_curve_flags(g_map);
+    g_map_hdg_render = map_smooth_hdg_step(g_map->hdg);
+    float rad = g_map_hdg_render * 0.0174532925f;
     float ch = g_north_up ? 1.0f : cosf(rad);
     float sh = g_north_up ? 0.0f : sinf(rad);
     float ppm = (1.0f / mpp) * g_zoom;
@@ -2170,7 +2410,7 @@ static void on_map_draw(lv_event_t* e) {
     int32_t ax = area.x1, ay = area.y1;
     float bx = (float)ax + ox, by = (float)ay + oy;
 
-    if (g_map_3d && !g_overview) {
+    if (g_map_3d && !g_overview && P.style != 8) {
         draw_map_3d_scene(layer, area, P, mpp);
         draw_perimeter_ring(layer, area, P, (int)g_nav.progress);
         draw_lane_bar_overlay(layer, area, P);
@@ -2180,6 +2420,7 @@ static void on_map_draw(lv_event_t* e) {
 
     // 0) 全屏主题地图画布底纹
     draw_themed_backdrop(layer, area, P, ox, oy, ratio, g_map->area_cnt > 0);
+    if (P.style == 8) draw_radar_sweep_2d(layer, area, P, bx, by);
     // 0.5) 真实多边形地块：街区(4) -> 绿地(2) -> 水系(1) -> 建筑(3) 叠加在底图之上、道路之下
     if (g_map->area_cnt > 0) {
         static const int kOrder[4] = {4, 2, 1, 3};
@@ -2271,6 +2512,16 @@ static void on_map_draw(lv_event_t* e) {
                 px0 = lx; py0 = ly; hp = true;
             }
         }
+        // 弯道预警赛车线（急弯段叠琥珀细线）
+        for (int j = cut; j < g_map->route_n - 1; j++) {
+            if (!s_curv_flag[j]) continue;
+            float x0 = (float)g_map->rx[j], y0 = (float)g_map->ry[j];
+            float x1 = (float)g_map->rx[j + 1], y1 = (float)g_map->ry[j + 1];
+            float sx0 = (float)ax + ox + (x0 * ch - y0 * sh) * ppm, sy0 = (float)ay + oy - (x0 * sh + y0 * ch) * ppm;
+            float sx1 = (float)ax + ox + (x1 * ch - y1 * sh) * ppm, sy1 = (float)ay + oy - (x1 * sh + y1 * ch) * ppm;
+            map_line_seg(layer, 0xFFB020u, LV_OPA_90, (int)(rw * 0.34f) + 2, sx0, sy0, sx1, sy1);
+        }
+        draw_flow_dots_2d(layer, g_map, cut, ax, ay, lw, lh, ox, oy, ch, sh, ppm, P);
         // 真实转向点标记（沿剩余路线按手机回报的 dist 米数插值定位），替代旧的 1/4,2/4,3/4 等分圆点
         if (g_nav.phone_data && g_nav.dist > 8) {
             float me = 0.0f, mn = 0.0f;
@@ -2286,9 +2537,7 @@ static void on_map_draw(lv_event_t* e) {
         float east = (float)g_map->rx[g_map->route_n - 1], north = (float)g_map->ry[g_map->route_n - 1];
         float ex = bx + (east * ch - north * sh) * ppm;
         float ey = by - (east * sh + north * ch) * ppm;
-        map_disc(layer, P.route2, LV_OPA_COVER, ex, ey, 22);
-        map_disc(layer, P.route, LV_OPA_COVER, ex, ey, 15);
-        map_disc(layer, 0xFFFFFFu, LV_OPA_COVER, ex, ey, 5);
+        draw_dest_beacon_2d(layer, ex, ey, P, ppm);
     } else if (!g_nav.phone_data) {
         // 展示路线（未推送手机道路数据时呈现 esp32_Navigation 标志性发光路线画布）
         float y_turn = by - 54.0f;
@@ -3307,6 +3556,8 @@ static void apply_cfg_now(const BoardCfgPend& c) {
         if (g_set_theme_lbl) lv_label_set_text(g_set_theme_lbl, kMapPresets[c.th].name);
         s_theme_dirty = true;  // 由 settings_poll 在 LVGL 线程重建全套主题层
     }
+    if (c.m3d >= 0) g_map_3d = (c.m3d != 0);
+    if (c.pitch >= 20 && c.pitch <= 80) g_map_3d_pitch = (float)c.pitch;
     g_map_3d_dirty = true;
     g_map_dirty = true;
     if (g_map_obj) lv_obj_invalidate(g_map_obj);
@@ -3316,12 +3567,14 @@ static void apply_cfg_now(const BoardCfgPend& c) {
 
 void nav_panel_ble_cfg(const uint8_t* b) {
     if (!b) return;
-    s_pend_cfg.th = (b[0] <= 7) ? (int)b[0] : -1;
+    s_pend_cfg.th = (b[0] < MAP_PRESET_N) ? (int)b[0] : -1;
     s_pend_cfg.br = (b[1] >= 5 && b[1] <= 100) ? (int)b[1] : -1;
     s_pend_cfg.nu = (b[2] & 0x01) ? 1 : 0;
     s_pend_cfg.cl = (b[2] & 0x02) ? 1 : 0;
     s_pend_cfg.tm = (b[3] != 0) ? 1 : 0;
     s_pend_cfg.am = (int)(b[4] & 0x0F);
+    s_pend_cfg.m3d = -1;
+    s_pend_cfg.pitch = -1;
     g_cfg_seq.fetch_add(1);
 }
 
@@ -5651,16 +5904,23 @@ static void nav_poll(lv_timer_t* /*timer*/) {
             s_lane_seen_vis = lane_vis_now;
             g_map_dirty = true;
         }
+        int rn_now = 0;
+        bool need = false;
+        uint32_t rev_now = last_rev;
         if (xSemaphoreTake(g_map_mux, 0) == pdTRUE) {
-            bool need = g_map_dirty || (g_map->rev != last_rev);
-            uint32_t rev_now = g_map->rev;
+            need = g_map_dirty || (g_map->rev != last_rev);
+            rn_now = g_map->route_n;
+            rev_now = g_map->rev;
             xSemaphoreGive(g_map_mux);
-            if (need && (now - last_draw_ms >= 120 || g_map_dirty)) {
-                last_rev = rev_now;
-                last_draw_ms = now;
-                g_map_dirty = false;
-                lv_obj_invalidate(g_map_obj);
-            }
+        }
+        bool map_vis_now = (g_portrait_on && g_layer && !lv_obj_has_flag(g_layer, LV_OBJ_FLAG_HIDDEN) &&
+                            g_map_obj && !lv_obj_has_flag(g_map_obj, LV_OBJ_FLAG_HIDDEN));
+        bool anim_now = map_vis_now && (rn_now >= 2 || g_map_preset_idx == 7);
+        if (map_vis_now && (need || anim_now) && (now - last_draw_ms >= (g_map_dirty ? 55u : 140u))) {
+            last_rev = rev_now;
+            last_draw_ms = now;
+            g_map_dirty = false;
+            lv_obj_invalidate(g_map_obj);
         }
     }
 }
@@ -6009,6 +6269,20 @@ static void handle_nav_json(const char* body) {
 }
 
 // query 参数提取（URL decode 简单的 %XX）
+// 简单 JSON 字符串转义（用于手机拉取 AI 任务名/模型名）
+static void json_escape_str(const char* in, char* out, size_t out_sz) {
+    size_t o = 0;
+    if (!out_sz) return;
+    for (const char* p = in; p && *p && o + 8 < out_sz; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = (char)c; }
+        else if (c == '\n') { out[o++] = '\\'; out[o++] = 'n'; }
+        else if (c == '\r') { out[o++] = '\\'; out[o++] = 'r'; }
+        else if (c >= 0x20) { out[o++] = (char)c; }
+    }
+    out[o] = '\0';
+}
+
 static bool query_param(const char* req, const char* key, char* out, size_t out_sz) {
     const char* q = strchr(req, '?');
     if (!q) return false;
@@ -6598,6 +6872,20 @@ static void process_request(int fd, const char* req, int req_len) {
         return;
     }
 
+    if (strncmp(req, "GET /aistate", 12) == 0) {
+        static EXT_RAM_BSS_ATTR char asb[1024];
+        char en[200] = {0}, em[140] = {0};
+        json_escape_str(s_ai_task_name, en, sizeof(en));
+        json_escape_str(s_ai_task_model, em, sizeof(em));
+        int an = snprintf(asb, sizeof(asb),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
+            "{\"ok\":true,\"seq\":%lu,\"state\":%d,\"pct\":%d,\"name\":\"%s\",\"model\":\"%s\"}",
+            CORS_HDR, (unsigned long)s_ai_task_seq, (int)s_ai_task_state, (int)s_ai_task_pct, en, em);
+        if (an < 0 || an >= (int)sizeof(asb)) an = (int)sizeof(asb) - 1;
+        send_all_blocking(fd, asb, an);
+        return;
+    }
+
     if (strncmp(req, "GET /aitask", 11) == 0 || strncmp(req, "POST /aitask", 12) == 0) {
         char ev[64] = {0}, nm[96] = {0}, md[64] = {0}, stb[16] = {0}, pcb[16] = {0};
         query_param(req, "event", ev, sizeof(ev));
@@ -6640,7 +6928,7 @@ static void process_request(int fd, const char* req, int req_len) {
             tv.tv_usec = 0;
             settimeofday(&tv, nullptr);
         }
-        static EXT_RAM_BSS_ATTR char tsb[192];
+        static EXT_RAM_BSS_ATTR char tsb[512];
         int tn = snprintf(tsb, sizeof(tsb),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
             "{\"ok\":true,\"now\":%lld}", CORS_HDR, (long long)time(nullptr));
@@ -7043,6 +7331,8 @@ static void process_request(int fd, const char* req, int req_len) {
         if (pc.tm < 0) pc.tm = g_cfg_trail_mode;
         pc.am = query_int(req, "am", -1);
         if (pc.am < 0) pc.am = g_cfg_area_mask;
+        pc.m3d = query_int(req, "m3d", -1);
+        pc.pitch = query_int(req, "pitch", -1);
         s_pend_cfg = pc;
         g_cfg_seq.fetch_add(1);
         char r[512];
@@ -9204,11 +9494,15 @@ static void ai_task_apply_http(int state, int pct, const char* name, const char*
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
     if (state == 3 && pct < 100) pct = 100;
+    bool changed = (s_ai_task_state != state) || (s_ai_task_pct != pct) ||
+                   (name && name[0] && strncmp(name, s_ai_task_name, 60) != 0);
+    if (popup && (state == 1 || state == 3)) changed = true;
+    if (changed) s_ai_task_seq++;
     s_ai_task_state = state;
     s_ai_task_pct = pct;
     if (name && name[0]) { snprintf(s_ai_task_name, sizeof(s_ai_task_name), "%.60s", name); utf8_trim_partial(s_ai_task_name); }
     if (model && model[0]) { snprintf(s_ai_task_model, sizeof(s_ai_task_model), "%.44s", model); utf8_trim_partial(s_ai_task_model); }
-    s_ai_task_stamp_ms = now_ms();
+    if (changed || state == 1 || state == 2) s_ai_task_stamp_ms = now_ms();
     if (popup && (state == 1 || state == 3)) {
         g_ai_page_idx = 1;
         s_ai_task_popup_pending = true;
