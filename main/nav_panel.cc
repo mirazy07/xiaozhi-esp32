@@ -6632,6 +6632,23 @@ static void process_request(int fd, const char* req, int req_len) {
         return;
     }
 
+    if (strncmp(req, "GET /timesync", 13) == 0) {
+        long long ts = (long long)query_int(req, "t", 0);
+        if (ts > 1700000000LL && ts < 2147000000LL) {
+            struct timeval tv;
+            tv.tv_sec = (time_t)ts;
+            tv.tv_usec = 0;
+            settimeofday(&tv, nullptr);
+        }
+        static EXT_RAM_BSS_ATTR char tsb[192];
+        int tn = snprintf(tsb, sizeof(tsb),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
+            "{\"ok\":true,\"now\":%lld}", CORS_HDR, (long long)time(nullptr));
+        if (tn < 0 || tn >= (int)sizeof(tsb)) tn = (int)sizeof(tsb) - 1;
+        send_all_blocking(fd, tsb, tn);
+        return;
+    }
+
     if (strncmp(req, "GET /wfix", 9) == 0) {
         s_force_self_wx = true;
         char r[512];
@@ -8858,73 +8875,6 @@ static bool ai_http_fetch_once(void) {
     return ok;
 }
 
-static int s_ai_last_seq = -1;
-
-static bool ai_http_fetch_task_state(void) {
-    // 由 g_ai_url（如 http://192.168.88.51:8765/api/summary）推导电脑 host，向 8766 拉任务状态（不碰 8765）
-    char host[48] = "192.168.88.51";
-    const char* h0 = g_ai_url;
-    if (strncmp(h0, "http://", 7) == 0) h0 += 7;
-    const char* he = h0;
-    while (*he && *he != ':' && *he != '/' && he - h0 < (int)sizeof(host) - 1) he++;
-    if (he > h0) { size_t n = (size_t)(he - h0); memcpy(host, h0, n); host[n] = '\0'; }
-    char url[80];
-    snprintf(url, sizeof(url), "http://%s:8766/task", host);
-
-    static EXT_RAM_BSS_ATTR char buf[8192];
-    size_t total = 0;
-    bool ok = false;
-    auto net = Board::GetInstance().GetNetwork();
-    if (!net) return false;
-    auto http = net->CreateHttp(0);
-    if (!http) return false;
-    http->SetTimeout(2000);
-    http->SetKeepAlive(false);
-    http->SetHeader("Connection", "close");
-    if (http->Open("GET", url)) {
-        auto sc = http->GetStatusCode();
-        if (sc && *sc == 200) {
-            while (total + 1 < sizeof(buf)) {
-                auto r = http->Read(buf + total, sizeof(buf) - 1 - total);
-                if (!r || *r <= 0) break;
-                total += (size_t)(*r);
-            }
-            ok = (total > 10);
-        }
-    }
-    http->Close();
-    if (!ok) return false;
-    buf[total] = '\0';
-
-    // 时间校准：8766 返回电脑当前 UTC epoch（秒），修正 OTA timezone_offset 重复叠加导致的快 16 小时
-    int now_epoch = json_get_int(buf, "now", 0);
-    if (now_epoch > 1700000000) {
-        time_t cur = time(nullptr);
-        long diff = (long)now_epoch - (long)cur;
-        if (diff > 2 || diff < -2) {
-            struct timeval tv;
-            tv.tv_sec = (time_t)now_epoch;
-            tv.tv_usec = 0;
-            settimeofday(&tv, nullptr);
-        }
-    }
-
-    int seq = json_get_int(buf, "seq", 0);
-    if (seq == s_ai_last_seq) {
-        s_ai_task_stamp_ms = now_ms();
-        return true;
-    }
-    s_ai_last_seq = seq;
-    int st = json_get_int(buf, "state", 0);
-    int pct = json_get_int(buf, "pct", 0);
-    char nm[64] = {0}, md[48] = {0};
-    json_get_str(buf, "name", nm, sizeof(nm));
-    json_get_str(buf, "model", md, sizeof(md));
-    bool popup = (st == 1 || st == 3);
-    ai_task_apply_http(st, pct, nm, md, popup);
-    return true;
-}
-
 static void ai_fetch_task(void* /*arg*/) {
     uint32_t last_try = 0;
     for (;;) {
@@ -8934,13 +8884,6 @@ static void ai_fetch_task(void* /*arg*/) {
         bool ds_ok = (ds == kDeviceStateIdle || ds == kDeviceStateListening);
         bool want_open = (g_ai_open && !g_portrait_on);
         bool force = s_ai_force_fetch.load();
-        // 任务状态：即使 AI 页未打开也每 1.5 秒拉一次（待机/语音待命监听均可），用于自动弹出确认页
-        static uint32_t s_last_tsk_poll = 0;
-        if (now >= 15000u && ds_ok && ai_has_wifi_ip() &&
-            (s_last_tsk_poll == 0 || now - s_last_tsk_poll >= 1500u)) {
-            s_last_tsk_poll = now;
-            ai_http_fetch_task_state();
-        }
         if (!want_open && !force) { vTaskDelay(pdMS_TO_TICKS(400)); continue; }
         if (now < 25000u) continue; // 启动前 25 秒留给配网/MQTT/OTA 稳定
         if (!ai_has_wifi_ip()) continue;
@@ -9263,14 +9206,14 @@ static void ai_task_apply_http(int state, int pct, const char* name, const char*
     if (state == 3 && pct < 100) pct = 100;
     s_ai_task_state = state;
     s_ai_task_pct = pct;
-    if (name && name[0]) snprintf(s_ai_task_name, sizeof(s_ai_task_name), "%.63s", name);
-    if (model && model[0]) snprintf(s_ai_task_model, sizeof(s_ai_task_model), "%.47s", model);
+    if (name && name[0]) { snprintf(s_ai_task_name, sizeof(s_ai_task_name), "%.60s", name); utf8_trim_partial(s_ai_task_name); }
+    if (model && model[0]) { snprintf(s_ai_task_model, sizeof(s_ai_task_model), "%.44s", model); utf8_trim_partial(s_ai_task_model); }
     s_ai_task_stamp_ms = now_ms();
     if (popup && (state == 1 || state == 3)) {
         g_ai_page_idx = 1;
         s_ai_task_popup_pending = true;
     }
-    ai_task_ui_tick(s_ai_task_stamp_ms);
+    // LVGL 只在 UI 线程 ai_ui_tick 中刷新，禁止跨线程直接改控件
 }
 
 static void ai_ui_tick(void) {
@@ -9301,7 +9244,7 @@ static void ai_ui_tick(void) {
     if (g_ai_page_idx == 1) {
         ai_task_ui_tick(now);
         static uint32_t s_last_task_top_ms = 0;
-        if (now - s_last_task_top_ms > 450u) {
+        if (now - s_last_task_top_ms > 200u) {
             s_last_task_top_ms = now;
             if (g_ai_task_layer && lv_obj_get_parent(g_ai_task_layer) == lv_screen_active())
                 lv_obj_move_to_index(g_ai_task_layer, -1);
