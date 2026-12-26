@@ -5528,7 +5528,7 @@ static void process_request(int fd, const char* req, int req_len) {
 
     if (strncmp(req, "GET /wfix", 9) == 0) {
         s_force_self_wx = true;
-        char r[192];
+        char r[512];
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"queued\":1}", CORS_HDR);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
