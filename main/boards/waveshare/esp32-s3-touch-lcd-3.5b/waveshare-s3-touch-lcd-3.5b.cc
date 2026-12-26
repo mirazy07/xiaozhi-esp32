@@ -439,6 +439,17 @@ public:
             power_save_timer_->SetEnabled(discharging);
             last_discharging = discharging;
         }
+
+        level = pmic_->GetBatteryLevel();
+        return true;
+    }
+
+virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+        if (level != PowerSaveLevel::LOW_POWER) {
+            power_save_timer_->WakeUp();
+        }
+        WifiBoard::SetPowerSaveLevel(level);
+    }
 #else
     i2c_master_dev_handle_t axpSafeDev() {
         static i2c_master_dev_handle_t s_axp_dev = nullptr;
@@ -491,13 +502,8 @@ public:
         level = lvl;
         return true;
     }
-#endif
 
-        level = pmic_->GetBatteryLevel();
-        return true;
-    }
-
-    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
         if (level != PowerSaveLevel::LOW_POWER) {
             power_save_timer_->WakeUp();
         }

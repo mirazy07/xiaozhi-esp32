@@ -8702,15 +8702,15 @@ static void build_launcher_layer(lv_obj_t* scr) {
         int col = i % 4, row = i / 4;
         int x = grid_x + col * (tile_w + tile_gap);
         int y = row == 0 ? tile_y0 : tile_y1;
-        uint32_t accent = (i == 5) ? MC_GREEN : ((i == 0 || i == 1 || i == 2 || i == 3 || i == 6) ? MC_ICE : 0x8FA6C4u);
-        uint32_t slab_bg = (i == 5) ? 0x072016u : ((accent == MC_ICE) ? 0x0A1724u : 0x0B111Bu);
-        uint32_t slab_bd = (i == 5) ? 0x135C3Au : ((accent == MC_ICE) ? 0x1C3A52u : 0x1B2636u);
+        uint32_t accent = MC_ICE;
+        uint32_t slab_bg = 0x0A1724u;
+        uint32_t slab_bd = 0x1C3A52u;
         lv_obj_t* t_slab = make_rect_simple(g_lch_layer, x, y + 3, tile_w, tile_h, slab_bg, 20);
         moto_style_obj(t_slab, slab_bg, slab_bd, 1, 20);
         lv_obj_remove_flag(t_slab, LV_OBJ_FLAG_CLICKABLE);
 
         g_lch_tiles[i] = make_rect_simple(g_lch_layer, x, y, tile_w, tile_h, 0x0E1520u, 20);
-        glass_style(g_lch_tiles[i], 0x0E1520u, MC_GRAF, 20, LV_OPA_80);
+        glass_style(g_lch_tiles[i], 0x0E1520u, UI_BTN_BD_HEX, 20, LV_OPA_80);
 
         lv_obj_t* ring_sh = make_rect_simple(g_lch_tiles[i], 34, 9, 40, 40, 0x090E16u, LV_RADIUS_CIRCLE);
         lv_obj_remove_flag(ring_sh, LV_OBJ_FLAG_CLICKABLE);
@@ -9234,12 +9234,19 @@ static void on_ai_heatmap_draw(lv_event_t* e) {
     }
 }
 
+// 全站统一按钮外观规范：曜石蓝黑底 + 统一青蓝边框 + 圆角 10 + 白字居中（相同字数按钮由调用处给相同宽高）
+#define UI_BTN_BG_HEX   0x0E1A28u
+#define UI_BTN_BD_HEX   0x2E8CB8u
+#define UI_BTN_RAD      10
+
 static lv_obj_t* ai_make_btn(lv_obj_t* parent, int x, int y, int w, int h,
                              uint32_t border, const char* txt, uint32_t fg) {
-    lv_obj_t* b = make_rect_simple(parent, x, y, w, h, MC_PANEL, 10);
-    glass_style(b, MC_PANEL, border, 10, LV_OPA_COVER);
-    lv_obj_t* l = moto_make_cjk(b, 1, 1, w - 2, h - 2, txt, fg, MC_PANEL, true, true, nullptr, nullptr);
-    set_label_font(l, &nav_smooth_16, h - 2);
+    (void)border; (void)fg; // 忽略旧调用的青/黄/灰差异，统一按钮 UI
+    lv_obj_t* b = make_rect_simple(parent, x, y, w, h, UI_BTN_BG_HEX, UI_BTN_RAD);
+    glass_style(b, UI_BTN_BG_HEX, UI_BTN_BD_HEX, UI_BTN_RAD, LV_OPA_COVER);
+    lv_obj_set_style_border_width(b, 1, 0);
+    lv_obj_t* l = moto_make_cjk(b, 0, 0, w, h, txt, MC_WHITE, UI_BTN_BG_HEX, true, true, nullptr, nullptr);
+    set_label_font(l, &nav_smooth_16, h);
     return b;
 }
 
@@ -9255,9 +9262,9 @@ static void build_ai_layer(lv_obj_t* scr) {
     set_label_font(title, &nav_smooth_16, 30);
     lv_label_set_long_mode(title, LV_LABEL_LONG_CLIP);
 
-    g_ai_test_btn = ai_make_btn(g_ai_layer, 256, 10, 80, 30, MC_ICE, "任务", MC_ICE);
-    g_ai_refresh_btn = ai_make_btn(g_ai_layer, 342, 10, 60, 30, MC_ICE, "刷新", MC_ICE);
-    g_ai_back_btn = ai_make_btn(g_ai_layer, 408, 10, 62, 30, MC_GRAF, "返回", MC_WHITE);
+    g_ai_test_btn = ai_make_btn(g_ai_layer, 254, 10, 68, 32, UI_BTN_BD_HEX, "任务", MC_WHITE);
+    g_ai_refresh_btn = ai_make_btn(g_ai_layer, 328, 10, 68, 32, UI_BTN_BD_HEX, "刷新", MC_WHITE);
+    g_ai_back_btn = ai_make_btn(g_ai_layer, 402, 10, 68, 32, UI_BTN_BD_HEX, "返回", MC_WHITE);
 
     for (int i = 0; i < 3; i++) {
         int x = 10 + i * 156, y = 44;
@@ -9357,9 +9364,9 @@ static void build_ai_task_layer(lv_obj_t* scr) {
                                     false, true, nullptr, nullptr);
     set_label_font(g_ai_task_title, &nav_smooth_16, 30);
     lv_label_set_long_mode(g_ai_task_title, LV_LABEL_LONG_CLIP);
-    g_ai_task_to_usage_btn = ai_make_btn(g_ai_task_layer, 256, 10, 80, 30, MC_ICE, "用量", MC_ICE);
-    g_ai_task_test_btn = ai_make_btn(g_ai_task_layer, 342, 10, 60, 30, MC_AMBER, "测试", MC_AMBER);
-    g_ai_task_back_btn = ai_make_btn(g_ai_task_layer, 408, 10, 62, 30, MC_GRAF, "返回", MC_WHITE);
+    g_ai_task_to_usage_btn = ai_make_btn(g_ai_task_layer, 254, 10, 68, 32, UI_BTN_BD_HEX, "用量", MC_WHITE);
+    g_ai_task_test_btn = ai_make_btn(g_ai_task_layer, 328, 10, 68, 32, UI_BTN_BD_HEX, "测试", MC_WHITE);
+    g_ai_task_back_btn = ai_make_btn(g_ai_task_layer, 402, 10, 68, 32, UI_BTN_BD_HEX, "返回", MC_WHITE);
 
     // 状态横幅：待确认=橙色闪烁，完成=绿色
     g_ai_task_banner = make_rect_simple(g_ai_task_layer, 12, 50, 456, 54, 0x1B2433u, 14);
@@ -9544,14 +9551,7 @@ static void ai_ui_tick(void) {
         return;
     }
     uint32_t now = now_ms();
-    if (g_ai_test_btn) {
-        bool fl = ((now / 550u) % 2u == 0u);
-        int tst = s_ai_task_state;
-        uint32_t tbg = (tst == 1) ? (fl ? 0xFF9F1Cu : 0x3A2408u) : (tst == 3 ? 0x16803Cu : MC_PANEL);
-        uint32_t tbd = (tst == 1) ? 0xFFB300u : (tst == 3 ? 0x22C55Eu : MC_ICE);
-        lv_obj_set_style_bg_color(g_ai_test_btn, lv_color_hex(tbg), 0);
-        lv_obj_set_style_border_color(g_ai_test_btn, lv_color_hex(tbd), 0);
-    }
+    // 按钮颜色保持全局统一，不在运行时改边框/底色（避免按钮色彩体系混乱）
     if (g_ai_page_idx == 1) {
         ai_task_ui_tick(now);
         static uint32_t s_last_task_top_ms = 0;
@@ -9828,18 +9828,18 @@ static void build_radio_layer(lv_obj_t* scr) {
     moto_style_obj(g_rad_menu_box, 0x0B1018u, 0x0B1018u, 0, 0);
     lv_obj_remove_flag(g_rad_menu_box, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
 
-    g_rad_mback_btn = make_rect_simple(g_rad_menu_box, 10, 10, 98, 30, 0x17242Fu, 15);
-    moto_style_obj(g_rad_mback_btn, 0x17242Fu, 0x2A3A4Eu, 1, 15);
+    g_rad_mback_btn = make_rect_simple(g_rad_menu_box, 10, 10, 98, 32, UI_BTN_BG_HEX, UI_BTN_RAD);
+    moto_style_obj(g_rad_mback_btn, UI_BTN_BG_HEX, UI_BTN_BD_HEX, 1, UI_BTN_RAD);
     moto_make_cjk(g_rad_mback_btn, 0, 0, 98, 30, "< 时钟", 0xE8F0FFu, 0x17242Fu, true, true, nullptr, nullptr);
     moto_make_cjk(g_rad_menu_box, 118, 10, 240, 30, "选择电台 · 播客", 0xFFFFFFu, 0x0B1018u, false, true, nullptr, nullptr);
-    g_rad_mclose_btn = make_rect_simple(g_rad_menu_box, 380, 10, 90, 30, 0x2A1A22u, 15);
-    moto_style_obj(g_rad_mclose_btn, 0x2A1A22u, 0x5A2A36u, 1, 15);
+    g_rad_mclose_btn = make_rect_simple(g_rad_menu_box, 372, 10, 98, 32, UI_BTN_BG_HEX, UI_BTN_RAD);
+    moto_style_obj(g_rad_mclose_btn, UI_BTN_BG_HEX, UI_BTN_BD_HEX, 1, UI_BTN_RAD);
     moto_make_cjk(g_rad_mclose_btn, 0, 0, 90, 30, "退出停音", 0xFFB4C0u, 0x2A1A22u, true, true, nullptr, nullptr);
 
     for (int c = 0; c < 5; c++) {
         int x = 9 + c * 94;
-        g_rad_cat_btn[c] = make_rect_simple(g_rad_menu_box, x, 48, 86, 30, 0x141E2Cu, 15);
-        moto_style_obj(g_rad_cat_btn[c], 0x141E2Cu, 0x26344Au, 1, 15);
+        g_rad_cat_btn[c] = make_rect_simple(g_rad_menu_box, x, 48, 86, 32, UI_BTN_BG_HEX, UI_BTN_RAD);
+        moto_style_obj(g_rad_cat_btn[c], UI_BTN_BG_HEX, UI_BTN_BD_HEX, 1, UI_BTN_RAD);
         g_rad_cat_lbl[c] = moto_make_cjk(g_rad_cat_btn[c], 0, 0, 86, 30, RAD_CAT_NAMES[c], 0xFFFFFFu, 0x141E2Cu, true, true, nullptr, nullptr);
         lv_obj_remove_flag(g_rad_cat_btn[c], (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
     }
