@@ -69,6 +69,7 @@ bool nav_radio_is_playing(void);
 bool nav_radio_is_busy(void);
 const char* nav_radio_status_text(void);
 int nav_radio_bitrate_kbps(void);
+int nav_radio_buf_ms(void);          // 当前 PCM 环形缓冲余量（毫秒），诊断预缓冲/抗抖动
 uint32_t nav_radio_pos_ms(void);
 uint32_t nav_radio_dur_ms(void);
 bool nav_radio_is_pod(void);

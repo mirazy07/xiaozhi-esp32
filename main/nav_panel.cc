@@ -6296,12 +6296,12 @@ static void process_request(int fd, const char* req, int req_len) {
         int n = snprintf(rr, sizeof(rr),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
             "{\"ok\":true,\"open\":%d,\"menu\":%d,\"cat\":%d,\"playing\":%d,\"busy\":%d,\"want\":%d,\"idx\":%d,"
-            "\"name\":\"%s\",\"tag\":\"%s\",\"pod\":%d,\"pos_ms\":%lu,\"dur_ms\":%lu,\"kbps\":%d,\"vol\":%d,\"ds\":%d,\"status\":\"%s\"}",
+            "\"name\":\"%s\",\"tag\":\"%s\",\"pod\":%d,\"pos_ms\":%lu,\"dur_ms\":%lu,\"kbps\":%d,\"vol\":%d,\"ds\":%d,\"status\":\"%s\",\"buf_ms\":%d}",
             CORS_HDR, (int)g_rad_open, (int)g_rad_menu, g_rad_cat, (int)nav_radio_is_playing(),
             (int)nav_radio_is_busy(), (int)nav_radio_wants_play(), nav_radio_cur_index(),
             en, et, (int)nav_radio_is_pod(), (unsigned long)nav_radio_pos_ms(),
             (unsigned long)nav_radio_dur_ms(), nav_radio_bitrate_kbps(), vol,
-            (int)Application::GetInstance().GetDeviceState(), es);
+            (int)Application::GetInstance().GetDeviceState(), es, nav_radio_buf_ms());
         if (n < 0 || n >= (int)sizeof(rr)) n = (int)sizeof(rr) - 1;
         send_all_blocking(fd, rr, n);
         return;
@@ -8544,7 +8544,7 @@ static int g_rad_cat_cnt = 0;
 static uint32_t g_rad_vol_show_until = 0;
 static int g_rad_last_cat_key = -1;
 
-static const char* RAD_CAT_NAMES[5] = {"全部", "国内", "交通", "音乐", "播客"};
+static const char* RAD_CAT_NAMES[5] = {"全部", "国内", "国际", "音乐", "播客"};
 static const uint32_t RAD_BLUE = 0x1684E8u;
 
 static void radio_rebuild_cat(void) {
@@ -8559,8 +8559,8 @@ static void radio_rebuild_cat(void) {
             const NavRadioStation* st = nav_radio_station(i);
             if (!st) continue;
             bool ok = false;
-            if (g_rad_cat == 1) ok = (i < 5);
-            else if (g_rad_cat == 2) ok = (strcmp(st->tag, "交通") == 0);
+            if (g_rad_cat == 1) ok = (strcmp(st->tag, "国内") == 0);
+            else if (g_rad_cat == 2) ok = (strcmp(st->tag, "国际") == 0);
             else if (g_rad_cat == 3) ok = (strcmp(st->tag, "音乐") == 0);
             if (ok) g_rad_cat_idxs[g_rad_cat_cnt++] = i;
         }
