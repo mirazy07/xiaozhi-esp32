@@ -530,6 +530,8 @@ static int       g_info_mode = 0; // 0=传图传歌引导 1=设备信息
 static bool      g_home_lch_mode = true;
 static std::atomic<int> g_req_lch_cmd{0};   // 1=回桌面 2=去小智对话页
 static std::atomic<int> g_req_lch_app{-1};  // 请求启动桌面第 N 个应用
+static std::atomic<int> g_req_rad_view{-1}; // 0 主时钟页 1..5 Menu 对应分类(0..4)  （HTTP 跨线程请求由 LVGL tick 消费）
+static std::atomic<int> g_req_rad_vol{-1};  // HTTP 音量请求由 LVGL 线程落到 codec
 static std::atomic<bool> g_req_chat_ev{false};
 static bool      g_music_has_cover = false;
 static bool      g_music_dirty = false;
@@ -5927,65 +5929,6 @@ static int http_routeopts_count(void);
 static void http_routeopts_status(int* cnt, int* sel, int* mode, char* req_s, size_t rsz, uint32_t* seq);
 void nav_panel_set_call_banner(const char* txt, int len);
 
-static const char* json_val_start(const char* body, const char* key) {
-    if (!body || !key || !key[0]) return nullptr;
-    char pat[40];
-    snprintf(pat, sizeof(pat), "\"%.30s\"", key);
-    const char* p = strstr(body, pat);
-    if (!p) return nullptr;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != ':') return nullptr;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    return p;
-}
-
-static bool json_get_str(const char* body, const char* key, char* out, size_t out_sz) {
-    if (!out || out_sz == 0) return false;
-    out[0] = '\0';
-    const char* p = json_val_start(body, key);
-    if (!p || *p != '"') return false;
-    p++;
-    size_t w = 0;
-    while (*p && *p != '"') {
-        char c = *p++;
-        if (c == '\\') {
-            char esc = *p++;
-            if (!esc) break;
-            if (esc == 'n' || esc == 'r' || esc == 't') c = ' ';
-            else if (esc == 'u') {
-                // 简单处理 \uXXXX：ASCII 直出，非 ASCII 跳过（UTF-8 原文不受影响的）
-                int code = 0;
-                for (int k = 0; k < 4 && *p; k++) {
-                    char h = *p++;
-                    code <<= 4;
-                    if (h >= '0' && h <= '9') code |= (h - '0');
-                    else if (h >= 'a' && h <= 'f') code |= (h - 'a' + 10);
-                    else if (h >= 'A' && h <= 'F') code |= (h - 'A' + 10);
-                }
-                if (code > 0 && code < 128) c = (char)code;
-                else continue;
-            } else c = esc;
-        }
-        if (w + 1 < out_sz) out[w++] = c;
-    }
-    out[w] = '\0';
-    return true;
-}
-
-static int json_get_int(const char* body, const char* key, int def) {
-    const char* p = json_val_start(body, key);
-    if (!p) return def;
-    if (*p == '"') p++;
-    char* end = nullptr;
-    long v = strtol(p, &end, 10);
-    if (end == p) return def;
-    if (v < -2147483647L) v = -2147483647L;
-    if (v > 2147483647L) v = 2147483647L;
-    return (int)v;
-}
-
 static void process_request(int fd, const char* req, int req_len) {
     if (strncmp(req, "OPTIONS", 7) == 0) {
         char r[512];
@@ -6326,7 +6269,8 @@ static void process_request(int fd, const char* req, int req_len) {
             body[body_len] = '\0';
         }
         char cmd[24] = {0};
-        int has_cmd = json_get_str(body, "cmd", cmd, sizeof(cmd)) ? 1 : 0;
+        json_get_str(body, "cmd", cmd, sizeof(cmd));
+        int has_cmd = cmd[0] ? 1 : 0;
         if (has_cmd) {
             if (strcmp(cmd, "open") == 0) g_req_lch_app.store(6);
             else if (strcmp(cmd, "close") == 0) g_req_lch_cmd.store(1);
@@ -6352,8 +6296,9 @@ static void process_request(int fd, const char* req, int req_len) {
                 char saved = *(char*)oe;
                 *(char*)oe = '\0';
                 char u[256] = {0}, nm[80] = {0};
-                bool has_u = json_get_str(ob, "url", u, sizeof(u));
-                if (!has_u) has_u = json_get_str(ob, "mp3", u, sizeof(u));
+                json_get_str(ob, "url", u, sizeof(u));
+                if (!u[0]) json_get_str(ob, "mp3", u, sizeof(u));
+                bool has_u = u[0] != '\0';
                 json_get_str(ob, "name", nm, sizeof(nm));
                 if (!nm[0]) json_get_str(ob, "title", nm, sizeof(nm));
                 int dur = json_get_int(ob, "dur", json_get_int(ob, "duration", 0));
@@ -6378,7 +6323,8 @@ static void process_request(int fd, const char* req, int req_len) {
             }
         } else {
             char u[256] = {0}, nm[80] = {0};
-            if (json_get_str(body, "url", u, sizeof(u)) && strncmp(u, "http", 4) == 0) {
+            json_get_str(body, "url", u, sizeof(u));
+            if (u[0] && strncmp(u, "http", 4) == 0) {
                 json_get_str(body, "name", nm, sizeof(nm));
                 int dur = json_get_int(body, "dur", 0);
                 int pod = json_get_int(body, "pod", dur > 0 ? 1 : 0);
@@ -6460,7 +6406,8 @@ static void process_request(int fd, const char* req, int req_len) {
         }
         if (cb[0] == '{') {
             char tx[128] = {0};
-            if (json_get_str(cb, "text", tx, sizeof(tx))) nav_panel_set_call_banner(tx, (int)strlen(tx));
+            json_get_str(cb, "text", tx, sizeof(tx));
+            if (tx[0]) nav_panel_set_call_banner(tx, (int)strlen(tx));
             else if (json_get_int(cb, "clear", 0) == 1) nav_panel_set_call_banner("", 0);
         } else if (cb[0]) {
             nav_panel_set_call_banner(cb, (int)strlen(cb));
@@ -8513,8 +8460,6 @@ static void ai_ui_tick(void) {
 // 本机 Wi-Fi 网络收音机（UI 按用户指定 MicroMkr 海报布局：日期+WiFi / 冰青大时钟 / 台名 / 副行 / 五个蓝圆角键）
 // Menu 打开台单与播客列表（非收藏，仅可播列表；退出收音机页自动停音，语音交互立即让出声卡）
 // ---------------------------------------------------------------------------
-static std::atomic<int> g_req_rad_view{-1}; // 0 主时钟页 1..5 Menu 对应分类(0..4)  （HTTP 跨线程请求由 LVGL tick 消费）
-static std::atomic<int> g_req_rad_vol{-1};  // HTTP 音量请求由 LVGL 线程落到 codec
 static lv_obj_t* g_rad_main_box = nullptr;
 static lv_obj_t* g_rad_menu_box = nullptr;
 static lv_obj_t* g_rad_back_btn = nullptr;
@@ -8915,10 +8860,10 @@ static void radio_ui_tick(void) {
     } else if (is_pod && (dms > 0 || pms > 0)) {
         uint32_t ps = pms / 1000, ds = dms / 1000;
         if (dms > 0) snprintf(sub, sizeof(sub), "播客  %02u:%02u / %02u:%02u", (unsigned)(ps / 60), (unsigned)(ps % 60), (unsigned)(ds / 60), (unsigned)(ds % 60));
-        else snprintf(sub, sizeof(sub), "播客  已播 %02u:%02u · %s", (unsigned)(ps / 60), (unsigned)(ps % 60), nav_radio_status_text());
+        else snprintf(sub, sizeof(sub), "播客  已播 %02u:%02u · %.40s", (unsigned)(ps / 60), (unsigned)(ps % 60), nav_radio_status_text());
     } else {
         int kb = nav_radio_bitrate_kbps();
-        if (kb > 0 && (playing || want)) snprintf(sub, sizeof(sub), "%s · %d kbps MP3", nav_radio_status_text(), kb);
+        if (kb > 0 && (playing || want)) snprintf(sub, sizeof(sub), "%.40s · %d kbps MP3", nav_radio_status_text(), kb);
         else strncpy(sub, nav_radio_status_text(), sizeof(sub) - 1);
     }
     sub[sizeof(sub) - 1] = '\0';
@@ -8981,7 +8926,6 @@ static lv_obj_t* g_rp_l1[3] = {nullptr, nullptr, nullptr};
 static lv_obj_t* g_rp_l2[3] = {nullptr, nullptr, nullptr};
 static lv_obj_t* g_rp_start_btn = nullptr;
 static lv_obj_t* g_rp_status_lbl = nullptr;
-static int g_rp_draw_ver = 0;
 
 static void rp_send_req(const char* s) {
     if (!s || !s[0]) return;
@@ -9281,10 +9225,10 @@ static void route_picker_handle_tap(int x, int y) {
     for (int i = 0; i < 4; i++) {
         if (obj_hit(g_rp_poi_btn[i], x, y, 6)) {
             char b[64];
-            snprintf(b, sizeof(b), "POI|%s", poi_kw[i]);
+            snprintf(b, sizeof(b), "POI|%.20s", poi_kw[i]);
             rp_send_req(b);
             char sb[64];
-            snprintf(sb, sizeof(sb), "已请求手机搜：%s", poi_kw[i]);
+            snprintf(sb, sizeof(sb), "已请求手机搜：%.16s", poi_kw[i]);
             portENTER_CRITICAL(&g_rp_mux);
             strncpy(g_rp_status, sb, sizeof(g_rp_status) - 1);
             g_rp_status[sizeof(g_rp_status) - 1] = '\0';

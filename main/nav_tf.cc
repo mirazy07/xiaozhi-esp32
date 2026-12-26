@@ -2221,7 +2221,7 @@ static int rad_stream_once(const NavRadioStation* st, uint32_t my_gen, long star
     long base_pos_byte = seek_byte;
     bool eof = false;
     int result = 1;
-    uint32_t last_save_ms = now_ms();
+    uint32_t last_save_ms = tf_now_ms();
 
     while (g_rad_want.load() && g_rad_gen.load() == my_gen) {
         DeviceState ds = Application::GetInstance().GetDeviceState();
@@ -2298,8 +2298,8 @@ static int rad_stream_once(const NavRadioStation* st, uint32_t my_gen, long star
                 if (dur_ms == 0 && total_file_bytes <= 0 && st->dur_s > 0) { dur_ms = (uint32_t)st->dur_s * 1000U; g_rad_dur_ms.store(dur_ms); }
                 (void)base_pos_byte;
                 g_rad_pos_ms.store(pms);
-                if (now_ms() - last_save_ms > 15000) {
-                    last_save_ms = now_ms();
+                if (tf_now_ms() - last_save_ms > 15000) {
+                    last_save_ms = tf_now_ms();
                     if (total_file_bytes <= 0 || cur_byte < total_file_bytes - 65536) rad_save_pod_pos(st->url, cur_byte, false);
                 }
             }
@@ -2390,9 +2390,9 @@ static void radio_stream_task(void* /*arg*/) {
                 }
             }
 
-            uint32_t t_conn_ms = now_ms();
+            uint32_t t_conn_ms = tf_now_ms();
             int r = rad_stream_once(&try_st, my_gen, seek_byte, &cur_byte, &is_file_flag);
-            if (now_ms() - t_conn_ms > 15000) fail_cnt = 0; // 稳定播过 15 秒，重连计数清零
+            if (tf_now_ms() - t_conn_ms > 15000) fail_cnt = 0; // 稳定播过 15 秒，重连计数清零
             if (!g_rad_want.load() || g_rad_gen.load() != my_gen) break;
             if (r == 0) break;
             if (r == 2 && g_rad_want.load()) {
