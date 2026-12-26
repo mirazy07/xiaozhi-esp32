@@ -8259,22 +8259,22 @@ static void build_launcher_layer(lv_obj_t* scr) {
     glass_style(sb, 0x0B111Au, 0x2A384Eu, 24, LV_OPA_80);
     lv_obj_t* sb_hl = make_rect_simple(sb, 20, 2, 416, 2, 0x26364Cu, 1);
     lv_obj_remove_flag(sb_hl, LV_OBJ_FLAG_CLICKABLE);
-    g_lch_clk = moto_make_cjk(sb, 16, 12, 198, 78, "--:--", MC_WHITE, 0x0B111Au, false, false,
+    g_lch_clk = moto_make_cjk(sb, 16, 20, 198, 78, "--:--", MC_WHITE, 0x0B111Au, false, false,
                               &g_lch_clk_buf, &g_lch_clk_stride);
     set_label_font(g_lch_clk, &nav_smooth_76, 78);
     lv_label_set_long_mode(g_lch_clk, LV_LABEL_LONG_CLIP);
 
-    make_rect_simple(sb, 217, 21, 2, 60, 0x263244u, 1);
-    g_lch_date_lbl = moto_make_cjk(sb, 225, 27, 208, 48, "----/--/--", MC_WHITE, 0x0B111Au,
+    make_rect_simple(sb, 217, 24, 2, 56, 0x263244u, 1);
+    g_lch_date_lbl = moto_make_cjk(sb, 225, 33, 218, 48, "----/--/--", MC_WHITE, 0x0B111Au,
                                    false, false, nullptr, nullptr);
     set_label_font(g_lch_date_lbl, &nav_smooth_40, 48);
     lv_label_set_long_mode(g_lch_date_lbl, LV_LABEL_LONG_CLIP);
 
-    // 蓝牙信号灯：外圈微光 + 内圈实色点，不再显示任何多余字母
-    g_lch_dot_glow = make_rect_simple(sb, 430, 39, 24, 24, MC_GREEN, LV_RADIUS_CIRCLE);
+    // 蓝牙信号灯：提到右上角独立区域，与日期行垂直错开，不再被日期压住
+    g_lch_dot_glow = make_rect_simple(sb, 426, 6, 22, 22, MC_GREEN, LV_RADIUS_CIRCLE);
     lv_obj_set_style_bg_opa(g_lch_dot_glow, LV_OPA_20, 0);
     lv_obj_remove_flag(g_lch_dot_glow, LV_OBJ_FLAG_CLICKABLE);
-    g_lch_dot = make_rect_simple(sb, 436, 45, 12, 12, MC_GREEN, LV_RADIUS_CIRCLE);
+    g_lch_dot = make_rect_simple(sb, 431, 11, 12, 12, MC_GREEN, LV_RADIUS_CIRCLE);
     moto_style_obj(g_lch_dot, MC_GREEN, MC_GREEN, 0, LV_RADIUS_CIRCLE);
     g_lch_stat_c = nullptr;
 
