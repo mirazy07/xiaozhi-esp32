@@ -552,6 +552,7 @@ static lv_obj_t* g_set_layer = nullptr;
 static bool      g_set_open = false;
 static bool      g_set_built = false;
 static volatile bool     g_music_auto = false;
+static volatile bool     g_music_snooze = false; // 用户叉掉/回桌面/切应用后的免打扰锁存
 static volatile uint32_t g_music_last_ms = 0;
 static char      g_music_title[121] = "";
 static char      g_music_artist[61] = "";
@@ -4683,6 +4684,7 @@ static void close_settings_now() {
 }
 
 static void close_music_now() {
+    g_music_snooze = true; // 叉掉/切应用：本次连续播放内不再自动弹出
     g_music_manual = false;
     g_music_auto = false;
     g_music_open = false;
@@ -4691,6 +4693,7 @@ static void close_music_now() {
 }
 
 static void leave_nav_to_launcher(void) {
+    g_music_snooze = true; g_music_auto = false; g_music_open = false;
     if (g_weather_open) close_weather_page();
     NavData z;
     memset(&z, 0, sizeof(z));
@@ -5210,18 +5213,24 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     } else {
         s_manual_empty_ms = 0;
     }
-    bool music_auto_live = g_music_auto && g_music_title[0] != '\0';
-    bool music_live = music_auto_live || g_music_manual;
+    bool other_app_focus = (g_rad_open || g_bd_open || g_rp_open || g_ai_open || g_set_open || nav_tf_gallery_open());
+    bool music_auto_live = g_music_auto && !g_music_snooze && !other_app_focus && g_music_title[0] != '\0';
+    bool music_live = music_auto_live || (g_music_manual && !other_app_focus);
 
     if (!show && !music_live) {
-        if (g_music_auto) { g_music_auto = false; g_music_open = false; }
+        if (g_music_auto && (g_music_snooze || other_app_focus)) g_music_auto = false;
         if (g_music_open && !g_music_manual) g_music_open = false;
+        if (other_app_focus) {
+            if (g_music_layer) lv_obj_add_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
+            if (g_music_open) g_music_open = false;
+            return;
+        }
         if (g_portrait_on) leave_portrait();
         else apply_home_wallpaper(lv_screen_active());
         return;
     }
 
-    if (!g_portrait_on) enter_portrait();
+    if (!g_portrait_on && (music_live || !other_app_focus)) enter_portrait();
     if (music_live) g_music_open = true;
     if (!music_live && !g_music_manual && g_music_open && !show) g_music_open = false;
 
@@ -6199,14 +6208,14 @@ static void process_request(int fd, const char* req, int req_len) {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
             "{\"ok\":true,\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
-            "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
+            "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
             "\"dev_state\":%d,\"map_th\":%d,\"ui_light\":%d,\"xiao_status\":\"%s\",\"heap\":%u,\"time_ok\":%d,\"mc\":%d,\"ml\":%d,"
             "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"wcond\":\"%s\",\"wloc\":\"%s\",\"wlmk\":\"%s\",\"wlsrc\":\"%s\",\"icdr\":%d,\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"m3d\":%d,\"ai_open\":%d,\"nst\":%d%s}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
             (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
-            (unsigned long)t_ok, (unsigned long)t_err, (unsigned long)t_fr, t_lx, t_ly, (int)g_slider_drag_act, (int)g_music_open, (int)g_music_manual, (int)g_north_up, (unsigned long)g_music_rx_cnt, (int)strlen(g_music_title), (int)g_home_lch_mode, g_nav_ble_init_rc, g_nav_ble_adv_rc, g_nav_ble_sync_cnt, g_nav_ble_int_free, g_nav_ble_int_blk,
+            (unsigned long)t_ok, (unsigned long)t_err, (unsigned long)t_fr, t_lx, t_ly, (int)g_slider_drag_act, (int)g_music_open, (int)g_music_manual, (int)g_music_snooze, (int)g_music_auto, (int)g_north_up, (unsigned long)g_music_rx_cnt, (int)strlen(g_music_title), (int)g_home_lch_mode, g_nav_ble_init_rc, g_nav_ble_adv_rc, g_nav_ble_sync_cnt, g_nav_ble_int_free, g_nav_ble_int_blk,
             (int)Application::GetInstance().GetDeviceState(), g_map_preset_idx, (int)g_ui_light,
             xs, (unsigned)esp_get_free_heap_size(), (int)time_ok,
             (int)g_music_has_cover, (int)strlen(g_music_lyric),
@@ -6538,6 +6547,7 @@ static void process_request(int fd, const char* req, int req_len) {
         query_param(req, "artist", ma, sizeof(ma));
         int mplay = query_int(req, "play", 1);
         nav_panel_ble_music(mt, ma, "", mplay != 0, nullptr);
+        if (query_int(req, "close", 0) == 1) close_music_now();
         char r[512];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"mopen\":%d}", CORS_HDR, (int)g_music_open);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
@@ -6940,8 +6950,38 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
     }
     g_music_dirty = true;
     g_music_last_ms = now_ms();
-    // 暂停时保留音乐页（g_music_auto 由歌名是否为空决定），只有歌单清空/断开蓝牙才自动退出
-    g_music_auto = (g_music_title[0] != '\0');
+    // 免打扰状态机（媒体会话与界面解耦；唤醒看「明确播放边沿」而非持续电平/推送次数）：
+    // - 叉掉/回桌面/切应用置 g_music_snooze=true，本次连续播放内切歌、歌词/进度刷新都不再弹窗；
+    // - 仅「非播放 -> 播放」且为首次播放或暂停持续 >=1200ms 的真实播放边沿，才清除免打扰并自动唤醒一次；
+    // - 音乐页已打开且未锁存免打扰时，切歌/歌词刷新保持自动跟随；歌名清空时关闭自动显示但保留锁存至真实播放边沿。
+    static bool s_was_playing = false;
+    static bool s_ever_played = false;
+    static uint32_t s_pause_start_ms = 0;
+    uint32_t m_now = now_ms();
+    bool has_title = (g_music_title[0] != '\0');
+    if (playing && !s_was_playing) {
+        bool long_pause = (s_pause_start_ms > 0 && (uint32_t)(m_now - s_pause_start_ms) >= 1200u);
+        if (!s_ever_played || long_pause) {
+            g_music_snooze = false;
+            g_music_auto = has_title;
+        }
+    }
+    if (!playing) {
+        if (s_was_playing || s_pause_start_ms == 0) s_pause_start_ms = m_now;
+    } else {
+        s_pause_start_ms = 0;
+        s_ever_played = true;
+    }
+    s_was_playing = playing;
+
+    if (!has_title) {
+        g_music_auto = false;
+        if (!g_music_manual) g_music_open = false;
+    } else if (!g_music_snooze && g_music_open) {
+        g_music_auto = true;
+    } else if (g_music_snooze) {
+        g_music_auto = false;
+    }
     ESP_LOGI(TAG, "music: %s - %s playing=%d cover=%d",
              g_music_title, g_music_artist, (int)g_music_playing, (int)g_music_has_cover);
 }
@@ -6952,8 +6992,10 @@ bool nav_music_toggle(void) {
     if (g_music_manual) {
         g_music_open = true;
         g_music_dirty = true;
+        g_music_snooze = false;
         nav_tf_yield_to_phone();
     } else {
+        g_music_snooze = true;
         g_music_auto = false;
         g_music_open = false;
         nav_tf_dismiss_ui();
@@ -7848,18 +7890,18 @@ static void build_launcher_layer(lv_obj_t* scr) {
     glass_style(sb, 0x0B111Au, 0x2A384Eu, 24, LV_OPA_80);
     lv_obj_t* sb_hl = make_rect_simple(sb, 20, 2, 412, 2, 0x26364Cu, 1);
     lv_obj_remove_flag(sb_hl, LV_OBJ_FLAG_CLICKABLE);
-    g_lch_clk = moto_make_cjk(sb, 18, 7, 228, 78, "--:--", MC_WHITE, 0x0B111Au, false, false,
+    g_lch_clk = moto_make_cjk(sb, 18, 12, 228, 78, "--:--", MC_WHITE, 0x0B111Au, false, false,
                               &g_lch_clk_buf, &g_lch_clk_stride);
     set_label_font(g_lch_clk, &nav_smooth_76, 78);
     lv_label_set_long_mode(g_lch_clk, LV_LABEL_LONG_CLIP);
 
     make_rect_simple(sb, 250, 18, 2, 56, 0x263244u, 1);
-    g_lch_date_lbl = moto_make_cjk(sb, 266, 10, 164, 28, "----/--/--", MC_WHITE, 0x0B111Au,
+    g_lch_date_lbl = moto_make_cjk(sb, 266, 15, 164, 28, "----/--/--", MC_WHITE, 0x0B111Au,
                                    false, false, nullptr, nullptr);
     set_label_font(g_lch_date_lbl, &nav_smooth_22, 28);
     lv_label_set_long_mode(g_lch_date_lbl, LV_LABEL_LONG_CLIP);
 
-    g_lch_dot = make_rect_simple(sb, 434, 16, 10, 10, MC_GREEN, LV_RADIUS_CIRCLE);
+    g_lch_dot = make_rect_simple(sb, 434, 20, 10, 10, MC_GREEN, LV_RADIUS_CIRCLE);
     moto_style_obj(g_lch_dot, MC_GREEN, MC_GREEN, 0, LV_RADIUS_CIRCLE);
     g_lch_stat_c = moto_make_cjk(sb, 266, 42, 174, 44, "Nav35B", MC_SOFT, 0x0B111Au,
                                  false, false, &g_lch_stat_buf, &g_lch_stat_stride);
@@ -10014,7 +10056,7 @@ static void go_xiaozhi_chat_now(void) {
     nav_settings_set(false);
     close_info_panel();
     nav_tf_close_gallery();
-    g_music_manual = false; g_music_auto = false; g_music_open = false;
+    g_music_snooze = true; g_music_manual = false; g_music_auto = false; g_music_open = false;
     nav_tf_dismiss_ui();
     if (g_portrait_on) leave_portrait();
     g_home_lch_mode = false;
@@ -10031,7 +10073,7 @@ static void go_launcher_home(void) {
     nav_settings_set(false);
     close_info_panel();
     nav_tf_close_gallery();
-    g_music_manual = false; g_music_auto = false; g_music_open = false;
+    g_music_snooze = true; g_music_manual = false; g_music_auto = false; g_music_open = false;
     nav_tf_dismiss_ui();
     g_home_lch_mode = true;
     if (g_portrait_on) leave_portrait();
@@ -10055,7 +10097,7 @@ static void launch_app_by_index(int id) {
         nav_tf_close_gallery();
         nav_tf_yield_to_phone();
         g_home_lch_mode = true;
-        g_music_manual = true; g_music_open = true; g_music_dirty = true;
+        g_music_snooze = false; g_music_manual = true; g_music_open = true; g_music_dirty = true;
         if (!g_portrait_on) enter_portrait();
         break;
     case 2: // 电子徽章（StopWatch 风格 6 槽位）
@@ -10190,10 +10232,10 @@ static void lch_poll_body(void) {
 }
 
 void nav_music_open_manual_bridge(void) {
-    g_music_manual = true; g_music_open = true; g_music_dirty = true;
+    g_music_snooze = false; g_music_manual = true; g_music_open = true; g_music_dirty = true;
 }
 void nav_music_close_all_bridge(void) {
-    g_music_manual = false; g_music_auto = false; g_music_open = false; g_music_dirty = true;
+    g_music_snooze = true; g_music_manual = false; g_music_auto = false; g_music_open = false; g_music_dirty = true;
 }
 void nav_music_send_phone_cmd_bridge(int cmd) {
     if (cmd >= 1 && cmd <= 4) nav_ble_send_music_cmd((uint8_t)cmd);

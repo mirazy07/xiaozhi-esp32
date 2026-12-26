@@ -324,6 +324,20 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            // 小智「连接中...」看门狗：启动稳定后若连续 28 秒处于 Connecting（断网/服务器超时未回调失败），
+            // 强制关闭音频通道并退回 Idle 待机，让状态栏恢复「待命」并重新开启唤醒词检测。
+            static int s_connecting_secs = 0;
+            if (clock_ticks_ > 45 && GetDeviceState() == kDeviceStateConnecting) {
+                s_connecting_secs++;
+                if (s_connecting_secs >= 28) {
+                    ESP_LOGW(TAG, "Connecting watchdog: stuck %d s, force back to Idle", s_connecting_secs);
+                    s_connecting_secs = 0;
+                    if (protocol_) protocol_->CloseAudioChannel();
+                    SetDeviceState(kDeviceStateIdle);
+                }
+            } else {
+                s_connecting_secs = 0;
+            }
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 

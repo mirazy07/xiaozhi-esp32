@@ -25,6 +25,8 @@ static const char *TAG = "WifiBoard";
 
 // Connection timeout in seconds
 static constexpr int CONNECT_TIMEOUT_SEC = 60;
+static esp_timer_handle_t s_sta_retry_timer = nullptr;
+static bool s_sta_ever_connected = false;
 
 WifiBoard::WifiBoard() {
     // Create connection timeout timer
@@ -36,6 +38,23 @@ WifiBoard::WifiBoard() {
         .skip_unhandled_events = true
     };
     esp_timer_create(&timer_args, &connect_timer_);
+    if (!s_sta_retry_timer) {
+        esp_timer_create_args_t retry_args = {
+            .callback = [](void* arg) {
+                auto* self = static_cast<WifiBoard*>(arg);
+                if (!self || self->in_config_mode_) return;
+                if (Application::GetInstance().GetDeviceState() == kDeviceStateWifiConfiguring) return;
+                if (SsidManager::GetInstance().GetSsidList().empty()) return;
+                ESP_LOGI(TAG, "STA auto-retry: restarting station after disconnect");
+                self->TryWifiConnect();
+            },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "sta_retry_tmr",
+            .skip_unhandled_events = true
+        };
+        esp_timer_create(&retry_args, &s_sta_retry_timer);
+    }
 }
 
 WifiBoard::~WifiBoard() {
@@ -129,6 +148,8 @@ void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
     switch (event) {
         case NetworkEvent::Connected:
             // Stop timeout timer
+            s_sta_ever_connected = true;
+            if (s_sta_retry_timer) esp_timer_stop(s_sta_retry_timer);
             esp_timer_stop(connect_timer_);
 #ifdef CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
             // make sure blufi resources has been released
@@ -145,6 +166,12 @@ void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
             break;
         case NetworkEvent::Disconnected:
             ESP_LOGW(TAG, "WiFi disconnected");
+            if (s_sta_ever_connected && !in_config_mode_ &&
+                Application::GetInstance().GetDeviceState() != kDeviceStateWifiConfiguring &&
+                s_sta_retry_timer) {
+                esp_timer_stop(s_sta_retry_timer);
+                esp_timer_start_once(s_sta_retry_timer, 8ULL * 1000000ULL);
+            }
             break;
         case NetworkEvent::WifiConfigModeEnter:
             ESP_LOGI(TAG, "WiFi config mode entered");
@@ -172,6 +199,16 @@ void WifiBoard::SetNetworkEventCallback(NetworkEventCallback callback) {
 
 void WifiBoard::OnWifiConnectTimeout(void* arg) {
     auto* board = static_cast<WifiBoard*>(arg);
+    // 曾经连上过的车机/家用环境，超时绝不掉进配网 AP 热点把局域网彻底断掉，改为持续重试 STA
+    if (s_sta_ever_connected && !board->in_config_mode_ &&
+        Application::GetInstance().GetDeviceState() != kDeviceStateWifiConfiguring) {
+        ESP_LOGW(TAG, "WiFi STA connect timeout after prior link; keep retrying instead of config AP");
+        if (s_sta_retry_timer) {
+            esp_timer_stop(s_sta_retry_timer);
+            esp_timer_start_once(s_sta_retry_timer, 5ULL * 1000000ULL);
+        }
+        return;
+    }
     ESP_LOGW(TAG, "WiFi connection timeout, entering config mode");
 
     WifiManager::GetInstance().StopStation();
@@ -179,6 +216,7 @@ void WifiBoard::OnWifiConnectTimeout(void* arg) {
 }
 
 void WifiBoard::StartWifiConfigMode() {
+    if (s_sta_retry_timer) esp_timer_stop(s_sta_retry_timer);
     in_config_mode_ = true;
     // Transition to wifi configuring state
     Application::GetInstance().SetDeviceState(kDeviceStateWifiConfiguring);
