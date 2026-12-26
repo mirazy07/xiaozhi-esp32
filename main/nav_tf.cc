@@ -1621,8 +1621,384 @@ refresh(false); setInterval(()=>refresh(false), 8000);
 </script></body></html>
 )HTML";
 
+// ===================== 电子徽章（6 槽 240x240 RGB565） =====================
+#define BD_SLOTS 6
+#define BD_W 240
+#define BD_H 240
+
+static uint16_t* s_bd_px[BD_SLOTS] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+static bool s_bd_has[BD_SLOTS] = {false, false, false, false, false, false};
+static int s_bd_active = 0;
+static std::atomic<uint32_t> s_bd_rev{1};
+static std::atomic<bool> s_bd_slide{false};
+static SemaphoreHandle_t s_bd_mu = nullptr;      // 保护像素缓冲与槽位元数据（非 spinlock，memcpy 115KB 不阻塞中断）
+static SemaphoreHandle_t s_bd_job_mu = nullptr;  // 串行化上传解码任务
+static SemaphoreHandle_t s_bd_job_sem = nullptr;
+static SemaphoreHandle_t s_bd_done_sem = nullptr;
+static std::atomic<bool> s_bd_sync_init{false};
+static std::atomic<bool> s_bd_worker_init{false};
+static std::atomic<bool> s_bd_open_req{false};
+static std::atomic<bool> s_bd_close_req{false};
+
+static uint8_t* s_bd_job_buf = nullptr;          // 工作线程接管所有权
+static size_t s_bd_job_len = 0;
+static int s_bd_job_slot = 0;
+static bool s_bd_job_ok = false;
+static bool s_bd_job_sd = false;
+
+static void ensure_bd_sync(void) {
+    if (s_bd_sync_init.load()) return;
+    s_bd_mu = xSemaphoreCreateMutex();
+    s_bd_job_mu = xSemaphoreCreateMutex();
+    s_bd_job_sem = xSemaphoreCreateBinary();
+    s_bd_done_sem = xSemaphoreCreateBinary();
+    s_bd_sync_init.store(true);
+}
+
+static uint16_t* bd_ensure_px(int slot0) {
+    if (slot0 < 0 || slot0 >= BD_SLOTS) return nullptr;
+    if (!s_bd_px[slot0]) {
+        s_bd_px[slot0] = (uint16_t*)heap_caps_calloc(1, BD_W * BD_H * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+    }
+    return s_bd_px[slot0];
+}
+
+static int bd_pick_filled_locked(void) {
+    if (s_bd_has[s_bd_active]) return s_bd_active;
+    for (int i = 0; i < BD_SLOTS; i++) if (s_bd_has[i]) return i;
+    return s_bd_active;
+}
+
+// 解码 JPEG 并 cover-fit 到 240x240；成功后替换槽位像素（原图保持不动直到解码成功）
+static bool bd_decode_store(int slot0, const uint8_t* jpg, size_t jlen, bool make_active, bool save_sd, bool* sd_written) {
+    if (sd_written) *sd_written = false;
+    if (slot0 < 0 || slot0 >= BD_SLOTS || !jpg || jlen < 128 || jlen > 4 * 1024 * 1024) return false;
+    ensure_bd_sync();
+    uint8_t* out = nullptr;
+    size_t out_len = 0, jw = 0, jh = 0, stride = 0;
+    esp_err_t err = jpeg_to_image_fit(jpg, jlen, 480, 480, &out, &out_len, &jw, &jh, &stride);
+    if (err != ESP_OK || !out || jw == 0 || jh == 0 || stride < jw * 2) {
+        if (out) heap_caps_free(out);
+        return false;
+    }
+    uint16_t* tmp = (uint16_t*)heap_caps_malloc(BD_W * BD_H * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+    if (!tmp) { heap_caps_free(out); return false; }
+    const uint16_t* src = (const uint16_t*)out;
+    int sw = (int)jw, sh = (int)jh, st_px = (int)(stride / 2);
+    float scale = (float)BD_W / (float)sw;
+    if ((float)BD_H / (float)sh > scale) scale = (float)BD_H / (float)sh;
+    int vis_w = (int)((float)BD_W / scale);
+    int vis_h = (int)((float)BD_H / scale);
+    if (vis_w > sw) vis_w = sw;
+    if (vis_h > sh) vis_h = sh;
+    int src_x0 = (sw - vis_w) / 2;
+    int src_y0 = (sh - vis_h) / 2;
+    for (int y = 0; y < BD_H; y++) {
+        int sy = src_y0 + (int)((y * (int64_t)vis_h) / BD_H);
+        if (sy >= sh) sy = sh - 1;
+        const uint16_t* srow = src + (size_t)sy * st_px;
+        uint16_t* drow = tmp + y * BD_W;
+        for (int x = 0; x < BD_W; x++) {
+            int sx = src_x0 + (int)((x * (int64_t)vis_w) / BD_W);
+            if (sx >= sw) sx = sw - 1;
+            drow[x] = srow[sx];
+        }
+    }
+    heap_caps_free(out);
+
+    uint16_t* dst = bd_ensure_px(slot0);
+    if (!dst) { heap_caps_free(tmp); return false; }
+    if (xSemaphoreTake(s_bd_mu, pdMS_TO_TICKS(500)) == pdTRUE) {
+        memcpy(dst, tmp, BD_W * BD_H * sizeof(uint16_t));
+        s_bd_has[slot0] = true;
+        if (make_active) s_bd_active = slot0;
+        else s_bd_active = bd_pick_filled_locked();
+        xSemaphoreGive(s_bd_mu);
+    } else {
+        heap_caps_free(tmp);
+        return false;
+    }
+    heap_caps_free(tmp);
+    s_bd_rev.fetch_add(1);
+
+    if (save_sd && g_sd_ok.load() && g_sd_mux) {
+        if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(2000)) == pdTRUE) {
+            mkdir("/sdcard/badge", 0775);
+            char path[48];
+            snprintf(path, sizeof(path), "/sdcard/badge/slot%d.jpg", slot0 + 1);
+            FILE* fp = fopen(path, "wb");
+            if (fp) {
+                size_t wn = fwrite(jpg, 1, jlen, fp);
+                fclose(fp);
+                if (sd_written) *sd_written = (wn == jlen);
+            }
+            xSemaphoreGive(g_sd_mux);
+        }
+    }
+    return true;
+}
+
+static void bd_delete_slots(int slot1 /*1..6 或 0 表示全部*/) {
+    ensure_bd_sync();
+    if (xSemaphoreTake(s_bd_mu, pdMS_TO_TICKS(500)) == pdTRUE) {
+        for (int i = 0; i < BD_SLOTS; i++) {
+            if (slot1 != 0 && i + 1 != slot1) continue;
+            s_bd_has[i] = false;
+            if (s_bd_px[i]) memset(s_bd_px[i], 0, BD_W * BD_H * sizeof(uint16_t));
+        }
+        xSemaphoreGive(s_bd_mu);
+        s_bd_rev.fetch_add(1);
+    }
+    if (g_sd_ok.load() && g_sd_mux) {
+        if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(2000)) == pdTRUE) {
+            for (int k = 1; k <= BD_SLOTS; k++) {
+                if (slot1 != 0 && k != slot1) continue;
+                char path[48];
+                snprintf(path, sizeof(path), "/sdcard/badge/slot%d.jpg", k);
+                remove(path);
+            }
+            xSemaphoreGive(g_sd_mux);
+        }
+    }
+}
+
+void nav_badge_delete_slot(int slot0) {
+    if (slot0 >= 0 && slot0 < BD_SLOTS) bd_delete_slots(slot0 + 1);
+}
+
+static void bd_worker_task(void* /*arg*/) {
+    for (;;) {
+        xSemaphoreTake(s_bd_job_sem, portMAX_DELAY);
+        uint8_t* jb = s_bd_job_buf;
+        size_t jlen = s_bd_job_len;
+        int slot0 = s_bd_job_slot;
+        s_bd_job_buf = nullptr;
+        s_bd_job_len = 0;
+        bool ok = jb ? bd_decode_store(slot0, jb, jlen, true, true, &s_bd_job_sd) : false;
+        if (jb) heap_caps_free(jb);
+        s_bd_job_ok = ok;
+        xSemaphoreGive(s_bd_done_sem);
+    }
+}
+
+static bool ensure_bd_worker(void) {
+    ensure_bd_sync();
+    if (!s_bd_mu || !s_bd_job_mu || !s_bd_job_sem || !s_bd_done_sem) return false;
+    if (!s_bd_worker_init.load()) {
+        if (xTaskCreate(bd_worker_task, "bd_jpg", 10240, nullptr, 4, nullptr) != pdPASS) return false;
+        s_bd_worker_init.store(true);
+    }
+    return true;
+}
+
+bool nav_badge_has_slot(int slot0) {
+    ensure_bd_sync();
+    bool r = false;
+    if (slot0 >= 0 && slot0 < BD_SLOTS && xSemaphoreTake(s_bd_mu, pdMS_TO_TICKS(30)) == pdTRUE) {
+        r = s_bd_has[slot0];
+        xSemaphoreGive(s_bd_mu);
+    }
+    return r;
+}
+
+int nav_badge_active_slot(void) {
+    ensure_bd_sync();
+    int r = 0;
+    if (xSemaphoreTake(s_bd_mu, pdMS_TO_TICKS(30)) == pdTRUE) {
+        r = s_bd_active;
+        xSemaphoreGive(s_bd_mu);
+    }
+    return r;
+}
+
+void nav_badge_set_active(int slot0) {
+    if (slot0 < 0 || slot0 >= BD_SLOTS) return;
+    ensure_bd_sync();
+    if (xSemaphoreTake(s_bd_mu, pdMS_TO_TICKS(50)) == pdTRUE) {
+        s_bd_active = slot0;
+        xSemaphoreGive(s_bd_mu);
+        s_bd_rev.fetch_add(1);
+    }
+}
+
+int nav_badge_next_filled(int slot0, int dir) {
+    ensure_bd_sync();
+    int found = -1;
+    if (xSemaphoreTake(s_bd_mu, pdMS_TO_TICKS(50)) == pdTRUE) {
+        int d = (dir < 0) ? -1 : 1;
+        for (int step = 1; step <= BD_SLOTS; step++) {
+            int c = (slot0 + d * step + BD_SLOTS * 8) % BD_SLOTS;
+            if (s_bd_has[c]) { found = c; break; }
+        }
+        xSemaphoreGive(s_bd_mu);
+    }
+    return found;
+}
+
+bool nav_badge_copy_px(int slot0, uint16_t* dst, int dst_stride_px) {
+    if (!dst || dst_stride_px < BD_W || slot0 < 0 || slot0 >= BD_SLOTS) return false;
+    ensure_bd_sync();
+    if (xSemaphoreTake(s_bd_mu, pdMS_TO_TICKS(60)) != pdTRUE) return false;
+    bool ok = false;
+    if (s_bd_has[slot0] && s_bd_px[slot0]) {
+        const uint16_t* sp = s_bd_px[slot0];
+        for (int y = 0; y < BD_H; y++) memcpy(dst + y * dst_stride_px, sp + y * BD_W, BD_W * sizeof(uint16_t));
+        ok = true;
+    }
+    xSemaphoreGive(s_bd_mu);
+    return ok;
+}
+
+uint32_t nav_badge_rev(void) { return s_bd_rev.load(); }
+bool nav_badge_slide_enabled(void) { return s_bd_slide.load(); }
+void nav_badge_set_slide(bool on) { s_bd_slide.store(on); }
+bool nav_badge_sd_mode(void) { return g_sd_ok.load(); }
+bool nav_badge_take_open_req(void) { return s_bd_open_req.exchange(false); }
+bool nav_badge_take_close_req(void) { return s_bd_close_req.exchange(false); }
+
+void nav_badge_tick_poll(void) {
+    // 在 UI tick 中调用：只在首次空闲时按“每拍最多恢复一个槽位”从 TF 卡读回，不阻塞界面
+    static uint32_t s_first_ms = 0, s_last_ms = 0;
+    static int s_idx = 0;
+    static bool s_done = false;
+    if (s_done) return;
+    ensure_bd_sync();
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000LL);
+    if (s_first_ms == 0) { s_first_ms = now; return; }
+    if (now - s_first_ms < 3000u) return;
+    if (!g_sd_ok.load()) {
+        if (now - s_first_ms > 90000u) s_done = true;
+        return;
+    }
+    if (!g_sd_mux || now - s_last_ms < 400u) return;
+    s_last_ms = now;
+    int k = s_idx;
+    char path[48];
+    snprintf(path, sizeof(path), "/sdcard/badge/slot%d.jpg", k + 1);
+    uint8_t* fbuf = nullptr;
+    long fsz = 0;
+    if (xSemaphoreTake(g_sd_mux, pdMS_TO_TICKS(80)) != pdTRUE) return;
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_size >= 128 && st.st_size <= 240000) {
+        FILE* fp = fopen(path, "rb");
+        if (fp) {
+            fsz = st.st_size;
+            fbuf = (uint8_t*)heap_caps_malloc((size_t)fsz, MALLOC_CAP_SPIRAM);
+            if (fbuf && fread(fbuf, 1, (size_t)fsz, fp) != (size_t)fsz) {
+                heap_caps_free(fbuf); fbuf = nullptr;
+            }
+            fclose(fp);
+        }
+    }
+    xSemaphoreGive(g_sd_mux);
+    if (fbuf) {
+        bd_decode_store(k, fbuf, (size_t)fsz, false, false, nullptr);
+        heap_caps_free(fbuf);
+    }
+    s_idx++;
+    if (s_idx >= BD_SLOTS) s_done = true;
+}
+
+static int bd_qint(const char* req, const char* key, int defv) {
+    char b[24];
+    if (!tf_qparam(req, key, b, sizeof(b))) return defv;
+    return atoi(b);
+}
+
+static void bd_json_reply(int fd, bool ok, const char* extra) {
+    ensure_bd_sync();
+    int mask = 0;
+    if (xSemaphoreTake(s_bd_mu, pdMS_TO_TICKS(80)) == pdTRUE) {
+        for (int i = 0; i < BD_SLOTS; i++) if (s_bd_has[i]) mask |= (1 << i);
+        xSemaphoreGive(s_bd_mu);
+    }
+    char js[384];
+    int n = snprintf(js, sizeof(js),
+        "{\"ok\":%s,\"sd\":%d,\"open\":%d,\"active\":%d,\"slide\":%d,\"mask\":%d,\"rev\":%lu%s%.60s}",
+        ok ? "true" : "false", (int)g_sd_ok.load(), (int)nav_badge_ui_open_state(), nav_badge_active_slot() + 1,
+        (int)s_bd_slide.load(), mask, (unsigned long)s_bd_rev.load(),
+        extra ? "," : "", extra ? extra : "");
+    if (n < 0 || n >= (int)sizeof(js)) n = (int)sizeof(js) - 1;
+    tf_http_reply(fd, "application/json; charset=utf-8", js, n);
+}
+
+static bool badge_handle_http(int fd, const char* req, int req_len) {
+    if (strncmp(req, "POST /api/badge", 15) == 0) {
+        int slot1 = bd_qint(req, "slot", 1);
+        if (slot1 < 1 || slot1 > BD_SLOTS) slot1 = 1;
+        const char* hdr_end = strstr(req, "\r\n\r\n");
+        int blen = hdr_end ? (req_len - (int)((hdr_end + 4) - req)) : 0;
+        long cl = tf_content_length(req);
+        if (cl >= 0 && (long)blen > cl) blen = (int)cl;
+        if (!hdr_end || blen < 128 || blen > 118000 ||
+            (uint8_t)hdr_end[4] != 0xFF || (uint8_t)hdr_end[5] != 0xD8) {
+            bd_json_reply(fd, false, "\"err\":\"bad_jpeg\"");
+            return true;
+        }
+        if (!ensure_bd_worker()) {
+            bd_json_reply(fd, false, "\"err\":\"worker_unavailable\"");
+            return true;
+        }
+        uint8_t* jb = (uint8_t*)heap_caps_malloc((size_t)blen, MALLOC_CAP_SPIRAM);
+        if (!jb) { bd_json_reply(fd, false, "\"err\":\"no_mem\""); return true; }
+        memcpy(jb, hdr_end + 4, (size_t)blen);
+
+        bool ok = false;
+        if (xSemaphoreTake(s_bd_job_mu, pdMS_TO_TICKS(10000)) == pdTRUE) {
+            // 清理可能残留的旧完成信号
+            while (xSemaphoreTake(s_bd_done_sem, 0) == pdTRUE) {}
+            s_bd_job_buf = jb; s_bd_job_len = (size_t)blen; s_bd_job_slot = slot1 - 1;
+            xSemaphoreGive(s_bd_job_sem);
+            if (xSemaphoreTake(s_bd_done_sem, pdMS_TO_TICKS(9000)) == pdTRUE) ok = s_bd_job_ok;
+            xSemaphoreGive(s_bd_job_mu);
+        } else {
+            heap_caps_free(jb);
+            bd_json_reply(fd, false, "\"err\":\"busy\"");
+            return true;
+        }
+        if (!ok) {
+            bd_json_reply(fd, false, "\"err\":\"decode_failed\"");
+            return true;
+        }
+        int want_open = bd_qint(req, "open", 1);
+        if (want_open != 0) s_bd_open_req.store(true);
+        char ex[48];
+        snprintf(ex, sizeof(ex), "\"slot\":%d", slot1);
+        bd_json_reply(fd, true, ex);
+        return true;
+    }
+
+    if (strncmp(req, "GET /api/badge", 14) == 0) {
+        char op[16] = {0};
+        tf_qparam(req, "op", op, sizeof(op));
+        int slot1 = bd_qint(req, "slot", -1);
+        if (strcmp(op, "open") == 0) {
+            if (slot1 >= 1 && slot1 <= BD_SLOTS) nav_badge_set_active(slot1 - 1);
+            s_bd_open_req.store(true);
+        } else if (strcmp(op, "close") == 0) {
+            s_bd_close_req.store(true);
+        } else if (strcmp(op, "slot") == 0) {
+            if (slot1 >= 1 && slot1 <= BD_SLOTS) nav_badge_set_active(slot1 - 1);
+            if (bd_qint(req, "open", 0) == 1) s_bd_open_req.store(true);
+        } else if (strcmp(op, "slide") == 0) {
+            int on = bd_qint(req, "on", -1);
+            nav_badge_set_slide(on >= 0 ? (on != 0) : !nav_badge_slide_enabled());
+        } else if (strcmp(op, "del") == 0) {
+            if (bd_qint(req, "all", 0) == 1) bd_delete_slots(0);
+            else if (slot1 >= 1 && slot1 <= BD_SLOTS) bd_delete_slots(slot1);
+        } else if (bd_qint(req, "open", 0) == 1) {
+            if (slot1 >= 1 && slot1 <= BD_SLOTS) nav_badge_set_active(slot1 - 1);
+            s_bd_open_req.store(true);
+        }
+        bd_json_reply(fd, true, nullptr);
+        return true;
+    }
+    return false;
+}
+
 bool nav_tf_handle_http(int fd, const char* req, int req_len) {
     if (!req || req_len <= 0) return false;
+    if (badge_handle_http(fd, req, req_len)) return true;
 
     if (strncmp(req, "GET /upload", 11) == 0 || strncmp(req, "GET /pics", 9) == 0) {
         tf_http_reply(fd, "text/html; charset=utf-8", TF_UPLOAD_HTML, (int)strlen(TF_UPLOAD_HTML));

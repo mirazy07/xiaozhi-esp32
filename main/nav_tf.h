@@ -90,6 +90,24 @@ void nav_music_send_phone_cmd_bridge(int cmd);
 bool nav_music_phone_connected_bridge(void);
 
 // ---- 由 nav_panel.cc 实现、custom_lcd_display.cc 调用的主页模式接口 ----
+// ---- 电子徽章（StopWatch 风格 6 槽位 240x240 展示，替代首页原相册入口）----
+// 存储：PSRAM 常驻解码后像素；有 TF 卡时原 JPEG 另存 /sdcard/badge/slot1..6.jpg 重启自动恢复。
+// 槽位参数 slot0 一律为 0..5（HTTP 接口对外用 1..6 槽号）。全部状态只放 RAM/TF 卡，绝不写 NVS。
+bool nav_badge_has_slot(int slot0);
+int  nav_badge_active_slot(void);              // 返回 0..5
+void nav_badge_set_active(int slot0);
+void nav_badge_delete_slot(int slot0);       // 删除指定槽位图片与 TF 卡文件
+bool nav_badge_ui_open_state(void);          // 由 nav_panel.cc 实现：徽章页当前是否在前台
+int  nav_badge_next_filled(int slot0, int dir);// 找下一个有图槽位（dir=+1/-1），无图返回 -1
+bool nav_badge_copy_px(int slot0, uint16_t* dst, int dst_stride_px); // 拷贝 240x240 RGB565
+uint32_t nav_badge_rev(void);                  // 图像/槽位变化版本号
+bool nav_badge_slide_enabled(void);
+void nav_badge_set_slide(bool on);
+bool nav_badge_sd_mode(void);
+bool nav_badge_take_open_req(void);            // 消费手机端“打开徽章页”请求（UI tick 调用）
+bool nav_badge_take_close_req(void);           // 消费手机端“关闭徽章页”请求（UI tick 调用）
+void nav_badge_tick_poll(void);                // 非阻塞后台恢复 TF 卡槽位（UI tick 调用）
+
 bool nav_is_launcher_visible(void);
 void nav_notify_xiaozhi_chat_event(void);
 void nav_notify_boot_xiaozhi(void);
