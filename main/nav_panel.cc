@@ -400,6 +400,7 @@ static lv_obj_t* g_weather_layer = nullptr;
 static lv_obj_t* w_pg[3]         = {nullptr, nullptr, nullptr};
 static lv_obj_t* w_back_btn      = nullptr;
 static lv_obj_t* w_page_hint     = nullptr;
+static lv_obj_t* w_loc_lbl        = nullptr;
 static lv_obj_t* w_icon_box      = nullptr;
 static lv_obj_t* w_big_temp      = nullptr;
 static lv_obj_t* w_cond_lbl      = nullptr;
@@ -4803,19 +4804,19 @@ static void build_weather_layer(lv_obj_t* scr) {
     w_hilo_lbl = w_lbl(main_c, 14, 126, 192, 24, "--", MC_QUIET, &nav_smooth_16, false);
 
     lv_obj_t* ch = w_card(w_pg[0], 232, 2, 112, 76);
-    w_lbl(ch, 10, 4, 94, 20, "湿度 HUM", MC_QUIET, &nav_smooth_12, false);
+    w_lbl(ch, 10, 4, 94, 20, "空气湿度", MC_QUIET, &nav_smooth_12, false);
     w_hum_lbl = w_lbl(ch, 10, 26, 96, 40, "--%", MC_WHITE, &nav_smooth_22, false);
 
     lv_obj_t* cw = w_card(w_pg[0], 352, 2, 116, 76);
-    w_lbl(cw, 10, 4, 98, 20, "风况 WIND", MC_QUIET, &nav_smooth_12, false);
+    w_lbl(cw, 10, 4, 98, 20, "风力风向", MC_QUIET, &nav_smooth_12, false);
     w_wind_lbl = w_lbl(cw, 10, 28, 100, 36, "--", MC_WHITE, &nav_smooth_16, false);
 
     lv_obj_t* cf = w_card(w_pg[0], 232, 86, 112, 76);
-    w_lbl(cf, 10, 4, 94, 20, "体感 FEEL", MC_QUIET, &nav_smooth_12, false);
+    w_lbl(cf, 10, 4, 94, 20, "体感温度", MC_QUIET, &nav_smooth_12, false);
     w_feel_lbl = w_lbl(cf, 10, 30, 96, 38, "--°", MC_AMBER, &nav_smooth_22, false);
 
     lv_obj_t* cp = w_card(w_pg[0], 352, 86, 116, 76);
-    w_lbl(cp, 10, 4, 98, 20, "气压 hPa", MC_QUIET, &nav_smooth_12, false);
+    w_lbl(cp, 10, 4, 98, 20, "大气压强", MC_QUIET, &nav_smooth_12, false);
     w_pres_lbl = w_lbl(cp, 10, 30, 98, 38, "----", MC_WHITE, &nav_smooth_22, false);
 
     lv_obj_t* hc = w_card(w_pg[0], 12, 170, 456, 68);
@@ -4841,13 +4842,13 @@ static void build_weather_layer(lv_obj_t* scr) {
     }
 
     lv_obj_t* ac = w_card(w_pg[1], 12, 136, 456, 102);
-    w_aqi_big = w_lbl(ac, 14, 8, 152, 42, "AQI --", MC_WHITE, &nav_smooth_30, false);
+    w_aqi_big = w_lbl(ac, 14, 8, 152, 42, "空气质量 --", MC_WHITE, &nav_smooth_22, false);
     w_aqi_lvl = w_lbl(ac, 170, 12, 78, 34, "--", 0x0B1018u, &nav_smooth_16, true);
     lv_obj_set_style_bg_opa(w_aqi_lvl, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(w_aqi_lvl, lv_color_hex(0x00C96Bu), 0);
     lv_obj_set_style_radius(w_aqi_lvl, 17, 0);
-    w_pm25_lbl = w_lbl(ac, 270, 8, 174, 26, "PM2.5  --", MC_SOFT, &nav_smooth_16, false);
-    w_pm10_lbl = w_lbl(ac, 270, 36, 174, 26, "PM10  --", MC_SOFT, &nav_smooth_16, false);
+    w_pm25_lbl = w_lbl(ac, 270, 8, 174, 26, "细颗粒物 --", MC_SOFT, &nav_smooth_16, false);
+    w_pm10_lbl = w_lbl(ac, 270, 36, 174, 26, "可吸入颗粒物 --", MC_SOFT, &nav_smooth_16, false);
     static const uint32_t aqi_seg_c[6] = {0x00C96Bu, 0xD8B400u, 0xF97316u, 0xEF4444u, 0xA855F7u, 0x7F1D1Du};
     for (int s = 0; s < 6; s++) make_rect(ac, 14 + s * 30, 56, 28, 7, aqi_seg_c[s], 3);
     w_aqi_ptr = make_rect(ac, 14, 52, 4, 15, 0xFFFFFFu, 2);
@@ -4865,9 +4866,12 @@ static void build_weather_layer(lv_obj_t* scr) {
 
     // 顶栏（最后创建保证在页卡之上）
     make_rect(g_weather_layer, 14, 15, 4, 22, MC_ICE, 2);
-    w_lbl(g_weather_layer, 24, 9, 96, 34, "车载天气", MC_WHITE, &nav_smooth_22, false);
-    w_page_hint = w_lbl(g_weather_layer, 124, 13, 162, 28, "1/3 主天气", MC_ICE, &nav_smooth_12, false);
-    w_upd_lbl = w_lbl(g_weather_layer, 282, 13, 110, 28, "等待同步", MC_QUIET, &nav_smooth_12, false);
+    w_lbl(g_weather_layer, 24, 9, 90, 34, "车载天气", MC_WHITE, &nav_smooth_22, false);
+    w_loc_lbl = w_lbl(g_weather_layer, 116, 13, 152, 28, "位置反查中…", MC_ICE, &nav_smooth_16, false);
+    lv_obj_set_style_text_align(w_loc_lbl, LV_TEXT_ALIGN_LEFT, 0);
+    lv_label_set_long_mode(w_loc_lbl, LV_LABEL_LONG_DOT);
+    w_page_hint = w_lbl(g_weather_layer, 272, 13, 58, 28, "第1页", MC_ICE, &nav_smooth_12, false);
+    w_upd_lbl = w_lbl(g_weather_layer, 332, 13, 60, 28, "待同步", MC_QUIET, &nav_smooth_12, false);
     lv_obj_set_style_text_align(w_upd_lbl, LV_TEXT_ALIGN_RIGHT, 0);
     w_back_btn = make_rect(g_weather_layer, 398, 9, 70, 32, 0x0B1018u, 16);
     glass_style(w_back_btn, 0x0B1018u, MC_ICE, 16, LV_OPA_80);
@@ -4887,7 +4891,7 @@ static void weather_refresh_view(void) {
     portEXIT_CRITICAL(&g_w_lock);
     if (g_weather_page < 0 || g_weather_page > 2) g_weather_page = 0;
 
-    static const char* const hints[3] = {"1/3 主天气", "2/3 降水与空气", "3/3 预警与行车提示"};
+    static const char* const hints[3] = {"第1页", "第2页", "第3页"};
     for (int i = 0; i < 3; i++) {
         if (w_pg[i]) {
             if (i == g_weather_page) lv_obj_remove_flag(w_pg[i], LV_OBJ_FLAG_HIDDEN);
@@ -4896,7 +4900,8 @@ static void weather_refresh_view(void) {
         if (s_w_dots[i]) lv_obj_set_style_bg_color(s_w_dots[i], lv_color_hex(i == g_weather_page ? MC_ICE : 0x2A3648u), 0);
     }
     set_label_if_changed(w_page_hint, hints[g_weather_page]);
-    set_label_if_changed(w_upd_lbl, w.valid ? "数据已同步" : "等待同步");
+    set_label_if_changed(w_upd_lbl, w.valid ? "已同步" : "待同步");
+    set_label_if_changed(w_loc_lbl, w.loc[0] ? w.loc : "位置反查中…");
 
     char b[64];
     s_w_icon_cur = w.valid ? w.icon : 3;
@@ -4905,7 +4910,7 @@ static void weather_refresh_view(void) {
     set_label_if_changed(w_big_temp, w.valid ? b : "--°");
     set_label_if_changed(w_cond_lbl, w.valid ? w.cond : "等待手机天气");
     snprintf(b, sizeof(b), "高 %d°  低 %d°", c10_round_int(w.high_c10), c10_round_int(w.low_c10));
-    set_label_if_changed(w_hilo_lbl, w.valid ? b : "APP 天气页一键拉取");
+    set_label_if_changed(w_hilo_lbl, w.valid ? b : "请从手机同步天气");
 
     snprintf(b, sizeof(b), "%d%%", w.humidity);
     set_label_if_changed(w_hum_lbl, w.valid ? b : "--%");
@@ -4943,7 +4948,6 @@ static void weather_refresh_view(void) {
             lv_obj_set_size(w_p_bar[j], 30, bh + 2);
         }
     }
-    snprintf(b, sizeof(b), "当前 %.1f mm/h", w.precip_mm10 / 10.0);
     set_label_if_changed(w_p_desc, w.valid ? "短时降水 · 未来 15~60 分钟" : "短时降水（等待天气数据）");
     if (w.valid) {
         if (mx == 0) set_label_if_changed(w_p_now, "未来一小时无明显降水，路面干爽");
@@ -4954,18 +4958,18 @@ static void weather_refresh_view(void) {
             snprintf(b, sizeof(b), "预计约 %d 分钟后有降水，注意路况", first);
             set_label_if_changed(w_p_now, b);
         }
-    } else set_label_if_changed(w_p_now, "在 APP 点击「立即拉取并推天气」");
+    } else set_label_if_changed(w_p_now, "在手机点击「立即拉取并推天气」");
 
     if (w.valid) {
-        snprintf(b, sizeof(b), "AQI %d", w.aqi);
-        set_label_if_changed(w_aqi_big, w.aqi >= 0 ? b : "AQI --");
+        snprintf(b, sizeof(b), "空气质量 %d", w.aqi);
+        set_label_if_changed(w_aqi_big, w.aqi >= 0 ? b : "空气质量 --");
         uint32_t ac = aqi_color_hex(w.aqi);
         lv_obj_set_style_text_color(w_aqi_big, lv_color_hex(ac), 0);
         set_label_if_changed(w_aqi_lvl, aqi_level_short(w.aqi));
         lv_obj_set_style_bg_color(w_aqi_lvl, lv_color_hex(w.aqi >= 0 && w.aqi <= 100 ? 0x00C96Bu : ac), 0);
-        snprintf(b, sizeof(b), "PM2.5  %d", w.pm25);
+        snprintf(b, sizeof(b), "细颗粒物 %d", w.pm25);
         set_label_if_changed(w_pm25_lbl, b);
-        snprintf(b, sizeof(b), "PM10  %d", w.pm10);
+        snprintf(b, sizeof(b), "可吸入颗粒物 %d", w.pm10);
         set_label_if_changed(w_pm10_lbl, b);
         int px = w.aqi < 0 ? 0 : w.aqi;
         if (px > 300) px = 300;
@@ -4976,10 +4980,10 @@ static void weather_refresh_view(void) {
                           (w.aqi <= 150 ? "轻度污染，建议车内开内循环" : "污染较重，关紧车窗开启内循环")));
         set_label_if_changed(w_aqi_tip, tip);
     } else {
-        set_label_if_changed(w_aqi_big, "AQI --");
+        set_label_if_changed(w_aqi_big, "空气质量 --");
         set_label_if_changed(w_aqi_lvl, "--");
-        set_label_if_changed(w_pm25_lbl, "PM2.5  --");
-        set_label_if_changed(w_pm10_lbl, "PM10  --");
+        set_label_if_changed(w_pm25_lbl, "细颗粒物 --");
+        set_label_if_changed(w_pm10_lbl, "可吸入颗粒物 --");
         set_label_if_changed(w_aqi_tip, "");
     }
 
@@ -4993,7 +4997,7 @@ static void weather_refresh_view(void) {
         set_label_if_changed(w_al_title, w.alert_title[0] ? w.alert_title : "本地气象提示（非官方预警）");
     }
     set_label_if_changed(w_al_text, w.valid && w.alert_text[0] ? w.alert_text :
-                         "暂无天气内容。请保持手机 APP 后台运行，天气数据会自动同步到副屏。");
+                         "暂无天气内容。请保持手机应用后台运行，天气数据会自动同步到副屏。");
 }
 
 static void open_weather_page(void) {
@@ -6864,7 +6868,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.43\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.44\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -8535,7 +8539,7 @@ static void rebuild_all_layers_for_theme(int W, int H) {
     for (int i = 0; i < 3; i++) { w_pg[i] = s_w_dots[i] = nullptr; }
     for (int i = 0; i < 5; i++) { w_h_time[i] = w_h_temp[i] = w_h_prob[i] = nullptr; }
     for (int i = 0; i < 4; i++) { w_p_bar[i] = w_p_val[i] = nullptr; }
-    w_back_btn = w_page_hint = w_icon_box = w_big_temp = w_cond_lbl = w_hilo_lbl = nullptr;
+    w_back_btn = w_page_hint = w_loc_lbl = w_icon_box = w_big_temp = w_cond_lbl = w_hilo_lbl = nullptr;
     w_hum_lbl = w_feel_lbl = w_wind_lbl = w_pres_lbl = w_upd_lbl = nullptr;
     w_p_desc = w_p_now = w_aqi_big = w_aqi_lvl = w_aqi_ptr = nullptr;
     w_pm25_lbl = w_pm10_lbl = w_aqi_tip = w_al_dot = w_al_title = w_al_text = nullptr;
