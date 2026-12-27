@@ -196,7 +196,7 @@ static lv_obj_t* g_ai_back_btn = nullptr;
 static lv_obj_t* g_ai_refresh_btn = nullptr;
 static lv_obj_t* g_ai_test_btn = nullptr;
 static lv_obj_t* g_lch_loc_pill = nullptr;
-static char g_ai_url[160] = "http://192.168.88.51:8765/api/summary";
+static char g_ai_url[160] = "http://192.168.88.51:8767/api/summary"; // 8765 被 Windows 保留端口锁定，改用 8767
 static uint32_t g_ai_test_until_ms = 0;
 // AI 任务页（0=用量总览 1=任务进行；参考 dust365/claude_claw 的 Approval/Stop 状态机）
 static lv_obj_t* g_ai_task_layer = nullptr;
@@ -271,6 +271,14 @@ static lv_obj_t* g_lch_bat_body = nullptr;
 static lv_obj_t* g_lch_bat_cap = nullptr;
 static lv_obj_t* g_lch_bat_fill = nullptr;
 static lv_obj_t* g_lch_bat_lbl = nullptr;
+static lv_obj_t* g_bat_ov = nullptr;       // 全局右上角电量角标（每个功能页常显、置顶不被遮挡）
+static lv_obj_t* g_bat_ov_body = nullptr;
+static lv_obj_t* g_bat_ov_cap = nullptr;
+static lv_obj_t* g_bat_ov_fill = nullptr;
+static lv_obj_t* g_bat_ov_lbl = nullptr;
+static int s_bat_pct = -1;
+static bool s_bat_chg = false;
+static uint32_t s_bat_read_ms = 0;
 static lv_obj_t* g_lch_bt_ic = nullptr;
 static uint8_t* g_lch_bt_ic_buf = nullptr;
 static int g_lch_bt_ic_stride = 20;
@@ -592,6 +600,7 @@ static uint8_t*  g_info_btn2_buf = nullptr;
 static int       g_info_btn2_stride = 0;
 static int       g_info_mode = 0; // 0=传图传歌引导 1=设备信息
 static bool      g_home_lch_mode = true;
+static uint32_t  s_home_latch_ms = 0;      // 用户主动「返回桌面」后的导航/音乐免打扰锁存时间戳（AI 唤醒不受此限）
 static std::atomic<int> g_req_lch_cmd{0};   // 1=回桌面 2=去小智对话页
 static std::atomic<int> g_req_lch_app{-1};  // 请求启动桌面第 N 个应用
 static std::atomic<int> g_req_rad_view{-1}; // 0 主时钟页 1..5 Menu 对应分类(0..4)  （HTTP 跨线程请求由 LVGL tick 消费）
@@ -2295,7 +2304,8 @@ static void draw_map_3d_scene(lv_layer_t* layer, const lv_area_t& area, const Ma
 
     // 6) 3D 导航路线色带（近宽远窄 + 外晕/主线/亮芯；无路线时仅在非手机导航下画 3D 展示路线）
     if (g_map->route_n >= 2) {
-        int cut = (int)((int64_t)g_map->route_n * (int)g_nav.progress / 100);
+        // APP 下发的 routeXY 已是「投影点起步的前方局部窗口」（AmapNav.java:765），禁止按全程 progress 二次裁剪
+        int cut = g_nav.phone_data ? 0 : (int)((int64_t)g_map->route_n * (int)g_nav.progress / 100);
         if (cut < 0) cut = 0;
         if (cut > g_map->route_n - 2) cut = g_map->route_n - 2;
         if (cut >= 1 && g_cfg_trail_mode == 0) {
@@ -2499,7 +2509,8 @@ static void on_map_draw(lv_event_t* e) {
         if (rw < 3) rw = 3;
         if (rw > 7) rw = 7;
         // BikeHud 借鉴：已走过的路线变灰，剩余路线保持主题高亮
-        int cut = (int)((int64_t)g_map->route_n * (int)g_nav.progress / 100);
+        // APP 下发的 routeXY 已是「投影点起步的前方局部窗口」（AmapNav.java:765），禁止按全程 progress 二次裁剪
+        int cut = g_nav.phone_data ? 0 : (int)((int64_t)g_map->route_n * (int)g_nav.progress / 100);
         if (cut < 0) cut = 0;
         if (cut > g_map->route_n - 2) cut = g_map->route_n - 2;
         if (cut >= 1 && g_cfg_trail_mode == 0) {
@@ -2629,6 +2640,7 @@ static void apply_home_wallpaper(lv_obj_t* scr) {
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_image_src(scr, nullptr, 0);
     ensure_xz_back_btn(scr);
+    build_bat_overlay(scr);
     if (g_home_lch_mode) {
         if (g_xz_back_btn) lv_obj_add_flag(g_xz_back_btn, LV_OBJ_FLAG_HIDDEN);
         if (need_switch || !g_lch_layer) build_launcher_layer(scr);
@@ -5364,6 +5376,7 @@ static __attribute__((noinline)) void nav_read_proto_diag(int* mcfg, int* wcfg, 
 
 static void touch_poll(lv_timer_t* /*timer*/) {
     g_ui_hb = g_ui_hb + 1;
+    bat_ov_poll(now_ms());
     if (g_set_open && g_portrait_on) close_settings_now(); // 竖屏导航下禁止设置层残留吞触摸
     int ai_cmd = g_ai_nav_cmd.exchange(0);
     if (ai_cmd == 3) { close_ai_page(); go_launcher_home(); }
@@ -5846,6 +5859,11 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     uint32_t limit_ms = d.phone_data ? NAV_TIMEOUT_MS : 60000;
     bool timeout = (now - d.stamp_ms) > limit_ms;
     bool show = d.fresh && !timeout && !d.stop;
+    // 用户主动返回桌面后，旧导航数据与音乐心跳绝不再把界面切回竖屏；只有主动点击/新推送才解除锁存
+    if (s_home_latch_ms != 0 && d.stamp_ms <= s_home_latch_ms) {
+        show = false;
+        g_music_auto = false;
+    }
 
     static uint32_t s_manual_empty_ms = 0;
     if (g_music_manual && g_music_title[0] == '\0') {
@@ -6877,7 +6895,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.51\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.52\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -7829,6 +7847,12 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
     } else if (g_music_snooze) {
         g_music_auto = false;
     }
+    // 用户主动回桌面后，手机播放/切歌/10s心跳只更新元数据，不再自动唤起音乐页
+    if (s_home_latch_ms != 0) {
+        g_music_snooze = true;
+        g_music_auto = false;
+        g_music_open = false;
+    }
     ESP_LOGI(TAG, "music: %s - %s playing=%d cover=%d",
              g_music_title, g_music_artist, (int)g_music_playing, (int)g_music_has_cover);
 }
@@ -7837,6 +7861,7 @@ bool nav_music_toggle(void) {
     if (!g_ready || !g_music_layer) return false;
     g_music_manual = !g_music_manual;
     if (g_music_manual) {
+        s_home_latch_ms = 0;
         g_music_open = true;
         g_music_dirty = true;
         g_music_snooze = false;
@@ -8608,6 +8633,8 @@ static void rebuild_all_layers_for_theme(int W, int H) {
     g_speed_bar_fill = g_lch_date_lbl = g_lch_dot = g_lch_imu_btn = nullptr;
     g_lch_clk = g_lch_stat_c = nullptr;
     g_lch_bat_body = g_lch_bat_cap = g_lch_bat_fill = g_lch_bat_lbl = nullptr;
+    g_bat_ov = g_bat_ov_body = g_bat_ov_cap = g_bat_ov_fill = g_bat_ov_lbl = nullptr;
+    s_bat_read_ms = 0;
     g_set_imu_btn = g_music_like_btn = nullptr;
     g_music_dur_lbl = g_music_vol_lbl = g_mu_vol_track = g_mu_vol_fill = nullptr;
     g_mu_vol_minus = g_mu_vol_plus = g_mu_cover_play_wrap = nullptr;
@@ -8722,10 +8749,74 @@ static void ensure_xz_back_btn(lv_obj_t* scr) {
     if (!scr || g_xz_back_btn) return;
     // 置于横屏逻辑左下角：竖持（USB 朝上）时正好是物理左上角，避开左上角的 WiFi 状态图标
     // 小智界面「返回桌面」固定放在横屏逻辑右上角 (HOME_W-112, 10)，醒目且不挡左上角状态
-    g_xz_back_btn = make_rect_simple(scr, HOME_W - 112, 10, 100, 34, 0x14233Au, 17);
+    g_xz_back_btn = make_rect_simple(scr, HOME_W - 112, 30, 100, 34, 0x14233Au, 17); // 下移给右上角电量留空
     moto_style_obj(g_xz_back_btn, 0x14233Au, MC_ICE, 1, 17);
     moto_make_cjk(g_xz_back_btn, 4, 3, 92, 28, "返回桌面", MC_WHITE, 0x14233Au, true, true, nullptr, nullptr);
     lv_obj_add_flag(g_xz_back_btn, LV_OBJ_FLAG_HIDDEN);
+}
+
+// 右上角电量保留带：绝对 x>=386, y<=28 任何图案/文字不得进入（各功能页已计算留空）
+static void build_bat_overlay(lv_obj_t* scr) {
+    if (!scr || g_bat_ov) return;
+    g_bat_ov = make_rect_simple(scr, 392, 2, 80, 24, 0x0B111Au, 8);
+    glass_style(g_bat_ov, 0x0B111Au, 0x2A384Eu, 8, LV_OPA_70);
+    lv_obj_remove_flag(g_bat_ov, LV_OBJ_FLAG_CLICKABLE);
+    g_bat_ov_body = make_rect_simple(g_bat_ov, 4, 7, 20, 10, 0x14202Eu, 3);
+    lv_obj_set_style_bg_opa(g_bat_ov_body, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(g_bat_ov_body, 2, 0);
+    lv_obj_set_style_border_color(g_bat_ov_body, lv_color_hex(0xB8CBE0u), 0);
+    lv_obj_remove_flag(g_bat_ov_body, LV_OBJ_FLAG_CLICKABLE);
+    g_bat_ov_cap = make_rect_simple(g_bat_ov, 24, 10, 3, 4, 0x24374Bu, 1);
+    lv_obj_remove_flag(g_bat_ov_cap, LV_OBJ_FLAG_CLICKABLE);
+    g_bat_ov_fill = make_rect_simple(g_bat_ov, 5, 8, 18, 6, MC_GREEN, 2);
+    lv_obj_remove_flag(g_bat_ov_fill, LV_OBJ_FLAG_CLICKABLE);
+    g_bat_ov_lbl = moto_make_cjk(g_bat_ov, 28, 2, 52, 22, "--%", MC_WHITE, 0x0B111Au,
+                                 false, true, nullptr, nullptr);
+    set_label_font(g_bat_ov_lbl, &nav_smooth_16, 22);
+    lv_label_set_long_mode(g_bat_ov_lbl, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_align(g_bat_ov_lbl, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_add_flag(g_bat_ov, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void bat_ov_poll(uint32_t nowm) {
+    if (s_bat_read_ms == 0 || nowm - s_bat_read_ms >= 2000) {
+        s_bat_read_ms = nowm;
+        int lvl = -1; bool chg = false, dis = false;
+        if (Board::GetInstance().GetBatteryLevel(lvl, chg, dis) && lvl >= 0) {
+            s_bat_pct = lvl > 100 ? 100 : lvl;
+            s_bat_chg = chg;
+        } else s_bat_pct = -1;
+    }
+    if (!g_bat_ov) return;
+    bool lch_vis = (g_lch_layer && !lv_obj_has_flag(g_lch_layer, LV_OBJ_FLAG_HIDDEN));
+    if (lch_vis) {
+        if (!lv_obj_has_flag(g_bat_ov, LV_OBJ_FLAG_HIDDEN)) lv_obj_add_flag(g_bat_ov, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    if (lv_obj_has_flag(g_bat_ov, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(g_bat_ov, LV_OBJ_FLAG_HIDDEN);
+    static uint32_t s_ov_top_ms = 0;
+    if (nowm - s_ov_top_ms >= 500) { s_ov_top_ms = nowm; lv_obj_move_to_index(g_bat_ov, -1); }
+    bool show = s_bat_pct >= 0;
+    uint32_t bcol = s_bat_chg ? 0x43E1F0u : (s_bat_pct <= 20 ? MC_AMBER : MC_GREEN);
+    if (g_bat_ov_lbl) {
+        if (show) {
+            char bb[12];
+            snprintf(bb, sizeof(bb), "%d%%", s_bat_pct);
+            set_label_if_changed(g_bat_ov_lbl, bb);
+            lv_obj_remove_flag(g_bat_ov_lbl, LV_OBJ_FLAG_HIDDEN);
+        } else lv_obj_add_flag(g_bat_ov_lbl, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (g_bat_ov_body) lv_obj_set_style_border_color(g_bat_ov_body, lv_color_hex(show ? 0xB8CBE0u : 0x24374Bu), 0);
+    if (g_bat_ov_cap)  show ? lv_obj_remove_flag(g_bat_ov_cap, LV_OBJ_FLAG_HIDDEN) : lv_obj_add_flag(g_bat_ov_cap, LV_OBJ_FLAG_HIDDEN);
+    if (g_bat_ov_fill) {
+        show ? lv_obj_remove_flag(g_bat_ov_fill, LV_OBJ_FLAG_HIDDEN) : lv_obj_add_flag(g_bat_ov_fill, LV_OBJ_FLAG_HIDDEN);
+        if (show) {
+            int fw = 18 * s_bat_pct / 100;
+            if (fw < 2) fw = 2;
+            lv_obj_set_width(g_bat_ov_fill, fw);
+            lv_obj_set_style_bg_color(g_bat_ov_fill, lv_color_hex(bcol), 0);
+        }
+    }
 }
 
 static void build_launcher_layer(lv_obj_t* scr) {
@@ -8896,12 +8987,18 @@ static void launcher_refresh_status(void) {
     // 板载 AXP2101 电量：5s 刷新一次，避免高频 I2C；充电/低电量用青/琥珀区分
     {
         static uint32_t last_bat_ms = 0;
-        if (g_lch_bat_lbl && (last_bat_ms == 0 || nowm - last_bat_ms >= 5000)) {
+        if (g_lch_bat_lbl && (last_bat_ms == 0 || nowm - last_bat_ms >= 2000)) {
             last_bat_ms = nowm;
-            int lvl = -1; bool chg = false, dis = false;
-            bool ok = Board::GetInstance().GetBatteryLevel(lvl, chg, dis);
-            if (ok && lvl >= 0) {
-                if (lvl > 100) lvl = 100;
+            if (s_bat_read_ms == 0 || nowm - s_bat_read_ms >= 2000) {
+                s_bat_read_ms = nowm;
+                int lvl0 = -1; bool chg0 = false, dis0 = false;
+                if (Board::GetInstance().GetBatteryLevel(lvl0, chg0, dis0) && lvl0 >= 0) {
+                    s_bat_pct = lvl0 > 100 ? 100 : lvl0;
+                    s_bat_chg = chg0;
+                } else s_bat_pct = -1;
+            }
+            int lvl = s_bat_pct; bool chg = s_bat_chg; bool ok = (lvl >= 0);
+            if (ok) {
                 lv_obj_remove_flag(g_lch_bat_body, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_remove_flag(g_lch_bat_cap, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_remove_flag(g_lch_bat_fill, LV_OBJ_FLAG_HIDDEN);
@@ -9347,14 +9444,14 @@ static void build_ai_layer(lv_obj_t* scr) {
     lv_obj_add_flag(g_ai_layer, LV_OBJ_FLAG_CLICKABLE);
 
     g_ai_dot = make_rect_simple(g_ai_layer, 14, 19, 10, 10, MC_AMBER, LV_RADIUS_CIRCLE);
-    lv_obj_t* title = moto_make_cjk(g_ai_layer, 32, 9, 216, 30, "AI 用量监控 · Token", MC_WHITE, 0x06090Fu,
+    lv_obj_t* title = moto_make_cjk(g_ai_layer, 32, 9, 166, 30, "AI 用量 · Token", MC_WHITE, 0x06090Fu,
                                     false, true, nullptr, nullptr);
     set_label_font(title, &nav_smooth_16, 30);
     lv_label_set_long_mode(title, LV_LABEL_LONG_CLIP);
 
-    g_ai_test_btn = ai_make_btn(g_ai_layer, 254, 10, 68, 32, UI_BTN_BD_HEX, "任务", MC_WHITE);
-    g_ai_refresh_btn = ai_make_btn(g_ai_layer, 328, 10, 68, 32, UI_BTN_BD_HEX, "刷新", MC_WHITE);
-    g_ai_back_btn = ai_make_btn(g_ai_layer, 402, 10, 68, 32, UI_BTN_BD_HEX, "返回", MC_WHITE);
+    g_ai_test_btn = ai_make_btn(g_ai_layer, 204, 10, 46, 32, UI_BTN_BD_HEX, "任务", MC_WHITE);
+    g_ai_refresh_btn = ai_make_btn(g_ai_layer, 252, 10, 46, 32, UI_BTN_BD_HEX, "刷新", MC_WHITE);
+    g_ai_back_btn = ai_make_btn(g_ai_layer, 300, 10, 46, 32, UI_BTN_BD_HEX, "返回", MC_WHITE);
 
     for (int i = 0; i < 3; i++) {
         int x = 10 + i * 156, y = 44;
@@ -9450,13 +9547,13 @@ static void build_ai_task_layer(lv_obj_t* scr) {
 
     lv_obj_t* dot = make_rect_simple(g_ai_task_layer, 14, 19, 10, 10, MC_AMBER, LV_RADIUS_CIRCLE);
     lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
-    g_ai_task_title = moto_make_cjk(g_ai_task_layer, 32, 9, 216, 30, "AI 任务监控", MC_WHITE, 0x06090Fu,
+    g_ai_task_title = moto_make_cjk(g_ai_task_layer, 32, 9, 166, 30, "AI 任务监控", MC_WHITE, 0x06090Fu,
                                     false, true, nullptr, nullptr);
     set_label_font(g_ai_task_title, &nav_smooth_16, 30);
     lv_label_set_long_mode(g_ai_task_title, LV_LABEL_LONG_CLIP);
-    g_ai_task_to_usage_btn = ai_make_btn(g_ai_task_layer, 254, 10, 68, 32, UI_BTN_BD_HEX, "用量", MC_WHITE);
-    g_ai_task_test_btn = ai_make_btn(g_ai_task_layer, 328, 10, 68, 32, UI_BTN_BD_HEX, "测试", MC_WHITE);
-    g_ai_task_back_btn = ai_make_btn(g_ai_task_layer, 402, 10, 68, 32, UI_BTN_BD_HEX, "返回", MC_WHITE);
+    g_ai_task_to_usage_btn = ai_make_btn(g_ai_task_layer, 204, 10, 46, 32, UI_BTN_BD_HEX, "用量", MC_WHITE);
+    g_ai_task_test_btn = ai_make_btn(g_ai_task_layer, 252, 10, 46, 32, UI_BTN_BD_HEX, "测试", MC_WHITE);
+    g_ai_task_back_btn = ai_make_btn(g_ai_task_layer, 300, 10, 46, 32, UI_BTN_BD_HEX, "返回", MC_WHITE);
 
     // 状态横幅：待确认=橙色闪烁，完成=绿色
     g_ai_task_banner = make_rect_simple(g_ai_task_layer, 12, 50, 456, 54, 0x1B2433u, 14);
@@ -9488,11 +9585,11 @@ static void build_ai_task_layer(lv_obj_t* scr) {
     lv_obj_t* ml = moto_make_cjk(mc, 12, 6, 92, 22, "所在模型", MC_QUIET, 0x0F1520u,
                                  false, false, nullptr, nullptr);
     set_label_font(ml, &nav_smooth_16, 22);
-    g_ai_task_model = moto_make_cjk(mc, 12, 30, 300, 28, "WorkBuddy", MC_WHITE, 0x0F1520u,
+    g_ai_task_model = moto_make_cjk(mc, 12, 30, 290, 28, "WorkBuddy", MC_WHITE, 0x0F1520u,
                                     false, true, nullptr, nullptr);
     set_label_font(g_ai_task_model, &nav_smooth_22, 28);
     lv_label_set_long_mode(g_ai_task_model, LV_LABEL_LONG_DOT);
-    g_ai_task_pct = moto_make_cjk(mc, 326, 10, 118, 44, "0%", MC_WHITE, 0x0F1520u,
+    g_ai_task_pct = moto_make_cjk(mc, 306, 10, 76, 44, "0%", MC_WHITE, 0x0F1520u,
                                   true, true, nullptr, nullptr);
     set_label_font(g_ai_task_pct, &nav_smooth_40, 44);
     lv_obj_t* tr = make_rect_simple(mc, 12, 65, 432, 7, 0x202B3Bu, 3);
@@ -9705,6 +9802,7 @@ static void ai_ui_tick(void) {
     // 第一优先：AI 待确认 / 完成事件无条件立刻唤醒 AI 任务页（关闭天气/音乐/收音机/设置等前台页并置顶），绝不吞掉
     if (s_ai_task_popup_pending) {
         s_ai_task_popup_pending = false;
+        s_home_latch_ms = 0; // AI 检测为第一优先级，可随时从桌面/免打扰中唤醒
         g_ai_page_idx = 1;
         if (g_ai_open && g_ai_layer) {
             if (lv_obj_get_parent(g_ai_layer) != lv_screen_active()) lv_obj_set_parent(g_ai_layer, lv_screen_active());
@@ -9950,13 +10048,13 @@ static void build_radio_layer(lv_obj_t* scr) {
     moto_make_cjk(g_rad_back_btn, 0, 0, 40, 30, "<", 0xE8F0FFu, 0x162230u, true, true, nullptr, nullptr);
 
     // 顶部只留中文日期（22 号平滑数字，接近时钟视觉量级）与右上蓝牙信号灯圆点，不放任何英文状态字母
-    g_rad_date_lbl = moto_make_cjk(g_rad_main_box, 64, 18, 340, 34, "--.--", 0xE8F0FFu, 0x0B1018u, false, true, nullptr, nullptr);
+    g_rad_date_lbl = moto_make_cjk(g_rad_main_box, 64, 18, 316, 34, "--.--", 0xE8F0FFu, 0x0B1018u, false, true, nullptr, nullptr);
     set_label_font(g_rad_date_lbl, &nav_smooth_22, 34);
     lv_label_set_long_mode(g_rad_date_lbl, LV_LABEL_LONG_CLIP);
 
-    g_rad_dot = make_rect_simple(g_rad_main_box, 436, 25, 14, 14, MC_QUIET, LV_RADIUS_CIRCLE);
+    g_rad_dot = make_rect_simple(g_rad_main_box, 368, 25, 14, 14, MC_QUIET, LV_RADIUS_CIRCLE);
     moto_style_obj(g_rad_dot, MC_QUIET, MC_QUIET, 0, LV_RADIUS_CIRCLE);
-    g_rad_state_lbl = moto_make_cjk(g_rad_main_box, 360, 10, 74, 30, "", MC_SOFT, 0x0B1018u, false, true, nullptr, nullptr);
+    g_rad_state_lbl = moto_make_cjk(g_rad_main_box, 290, 10, 74, 30, "", MC_SOFT, 0x0B1018u, false, true, nullptr, nullptr);
     set_label_font(g_rad_state_lbl, &nav_smooth_16, 30);
     lv_obj_add_flag(g_rad_state_lbl, LV_OBJ_FLAG_HIDDEN);
     make_vec_icon(g_rad_main_box, 444, 157, 22, 22, 1, MC_ICE);
@@ -10006,7 +10104,7 @@ static void build_radio_layer(lv_obj_t* scr) {
     moto_style_obj(g_rad_mback_btn, UI_BTN_BG_HEX, UI_BTN_BD_HEX, 1, UI_BTN_RAD);
     moto_make_cjk(g_rad_mback_btn, 0, 0, 98, 30, "< 时钟", 0xE8F0FFu, 0x17242Fu, true, true, nullptr, nullptr);
     moto_make_cjk(g_rad_menu_box, 118, 10, 240, 30, "选择电台 · 播客", 0xFFFFFFu, 0x0B1018u, false, true, nullptr, nullptr);
-    g_rad_mclose_btn = make_rect_simple(g_rad_menu_box, 372, 10, 98, 32, UI_BTN_BG_HEX, UI_BTN_RAD);
+    g_rad_mclose_btn = make_rect_simple(g_rad_menu_box, 270, 10, 98, 32, UI_BTN_BG_HEX, UI_BTN_RAD);
     moto_style_obj(g_rad_mclose_btn, UI_BTN_BG_HEX, UI_BTN_BD_HEX, 1, UI_BTN_RAD);
     moto_make_cjk(g_rad_mclose_btn, 0, 0, 90, 30, "退出停音", 0xFFB4C0u, 0x2A1A22u, true, true, nullptr, nullptr);
 
@@ -11016,7 +11114,7 @@ static void build_badge_layer(lv_obj_t* scr) {
 
     s_bd_back_btn = bd_btn(s_bd_main_box, 10, 8, 76, 32, "< 桌面", nullptr);
     moto_make_cjk(s_bd_main_box, 96, 8, 130, 32, "电子徽章", MC_ICE, 0x070B12u, false, true, nullptr, nullptr);
-    s_bd_clk_lbl = moto_make_cjk(s_bd_main_box, 350, 6, 120, 34, "--:--", MC_WHITE, 0x070B12u, false, false, nullptr, nullptr);
+    s_bd_clk_lbl = moto_make_cjk(s_bd_main_box, 226, 6, 120, 34, "--:--", MC_WHITE, 0x070B12u, false, false, nullptr, nullptr);
     set_label_font(s_bd_clk_lbl, &nav_smooth_22, 34);
     lv_obj_set_style_text_align(s_bd_clk_lbl, LV_TEXT_ALIGN_RIGHT, 0);
 
@@ -11040,7 +11138,7 @@ static void build_badge_layer(lv_obj_t* scr) {
     }
     s_bd_slide_btn = bd_btn(s_bd_main_box, 372, 194, 96, 38, "轮播:关", &s_bd_slide_lbl);
     s_bd_del_btn   = bd_btn(s_bd_main_box, 372, 238, 96, 34, "删本槽", nullptr);
-    s_bd_hint_lbl  = moto_make_cjk(s_bd_main_box, 108, 292, 264, 24, "槽位 1/6", MC_SOFT, 0x070B12u,
+    s_bd_hint_lbl  = moto_make_cjk(s_bd_main_box, 108, 292, 264, 24, "纯展示 · 槽位/轮播由手机控制", MC_SOFT, 0x070B12u,
                                    true, false, nullptr, nullptr);
 
     s_bd_fs_box = make_rect_simple(g_bd_layer, 0, 0, 480, 320, 0x000000u, 0);
@@ -11049,6 +11147,18 @@ static void build_badge_layer(lv_obj_t* scr) {
     s_bd_fs_cv = moto_make_canvas(s_bd_fs_box, &s_bd_fs_cv_buf, &s_bd_fs_stride, 80, 0, 320, 320);
     s_bd_fs_hint = moto_make_cjk(s_bd_fs_box, 120, 292, 240, 26, "点屏幕任意处退出全屏", MC_QUIET, 0x000000u,
                                  true, false, nullptr, nullptr);
+    // 电子徽章纯展示：所有业务操作（选槽/切槽/全屏/轮播/删除）全部移到手机 APP 完成
+    {
+        lv_obj_t* hide_ops[] = { s_bd_prev_btn, s_bd_next_btn, s_bd_fs_btn, s_bd_slide_btn, s_bd_del_btn };
+        for (int i = 0; i < 5; i++) if (hide_ops[i]) {
+            lv_obj_add_flag(hide_ops[i], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(hide_ops[i], LV_OBJ_FLAG_CLICKABLE);
+        }
+        for (int i = 0; i < 6; i++) if (s_bd_slot_btn[i]) {
+            lv_obj_add_flag(s_bd_slot_btn[i], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(s_bd_slot_btn[i], LV_OBJ_FLAG_CLICKABLE);
+        }
+    }
     lv_obj_add_flag(s_bd_fs_box, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(g_bd_layer, LV_OBJ_FLAG_HIDDEN);
 }
@@ -11209,7 +11319,6 @@ static void badge_tick(void) {
 
 static void badge_handle_tap(int x, int y) {
     if (!g_bd_open) return;
-    int cur = nav_badge_active_slot();
     if (s_bd_full) {
         s_bd_full = false;
         if (s_bd_fs_box) lv_obj_add_flag(s_bd_fs_box, LV_OBJ_FLAG_HIDDEN);
@@ -11222,49 +11331,7 @@ static void badge_handle_tap(int x, int y) {
         go_launcher_home();
         return;
     }
-    if (obj_hit(s_bd_prev_btn, x, y, 6)) {
-        nav_badge_set_active((cur + 5) % 6);
-        s_bd_slide_ms = now_ms();
-        badge_refresh_view();
-        return;
-    }
-    if (obj_hit(s_bd_next_btn, x, y, 6)) {
-        nav_badge_set_active((cur + 1) % 6);
-        s_bd_slide_ms = now_ms();
-        badge_refresh_view();
-        return;
-    }
-    if (obj_hit(s_bd_fs_btn, x, y, 6) || (x >= 120 && x <= 360 && y >= 46 && y <= 286)) {
-        if (nav_badge_has_slot(cur) && s_bd_fs_box) {
-            s_bd_full = true;
-            s_bd_fs_hint_until = now_ms() + 3500u;
-            bd_draw_fullscreen(cur);
-            lv_obj_remove_flag(s_bd_fs_box, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_move_to_index(s_bd_fs_box, -1);
-            badge_refresh_view();
-        }
-        return;
-    }
-    if (obj_hit(s_bd_slide_btn, x, y, 6)) {
-        nav_badge_set_slide(!nav_badge_slide_enabled());
-        s_bd_slide_ms = now_ms();
-        badge_refresh_view();
-        return;
-    }
-    if (obj_hit(s_bd_del_btn, x, y, 6)) {
-        nav_badge_delete_slot(cur);
-        s_bd_last_rev = 0xFFFFFFFFu;
-        badge_refresh_view();
-        return;
-    }
-    for (int i = 0; i < 6; i++) {
-        if (obj_hit(s_bd_slot_btn[i], x, y, 3)) {
-            nav_badge_set_active(i);
-            s_bd_slide_ms = now_ms();
-            badge_refresh_view();
-            return;
-        }
-    }
+    // 纯展示：除系统返回桌面外，副屏不响应任何徽章业务操作
 }
 
 static void go_xiaozhi_chat_now(void) {
@@ -11285,6 +11352,7 @@ static void go_xiaozhi_chat_now(void) {
 }
 
 static void go_launcher_home(void) {
+    s_home_latch_ms = now_ms();
     close_ai_page();
     close_radio_page(true);
     close_route_picker_page();
@@ -11304,6 +11372,7 @@ static void go_launcher_home(void) {
 
 static void launch_app_by_index(int id) {
     if (id < 0 || id > 7) return;
+    s_home_latch_ms = 0; // 用户主动点击桌面图标，解除回桌面锁存
     close_info_panel();
     if (id != 5) close_ai_page();
     if (id != 6) close_radio_page(true);
@@ -11454,6 +11523,7 @@ static void lch_poll_body(void) {
 }
 
 void nav_music_open_manual_bridge(void) {
+    s_home_latch_ms = 0;
     g_music_snooze = false; g_music_manual = true; g_music_open = true; g_music_dirty = true;
 }
 void nav_music_close_all_bridge(void) {

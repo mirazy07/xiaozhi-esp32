@@ -2902,6 +2902,11 @@ static int rad_stream_once(const NavRadioStation* st, uint32_t my_gen, long star
                 }
             }
         }
+        // 正常解码路径也周期让出 CPU，避免长时间占满核导致板端 HTTP 控制指令超时
+        if (tf_now_ms() - last_yield_ms >= 30) {
+            last_yield_ms = tf_now_ms();
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
         if (eof && in_avail < 4) { result = pod_like ? 2 : 1; break; }
     }
 
