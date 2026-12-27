@@ -609,7 +609,7 @@ static volatile uint32_t g_music_last_ms = 0;
 static char      g_music_title[121] = "";
 static char      g_music_artist[61] = "";
 static char      g_music_lyric[121] = "";
-static EXT_RAM_BSS_ATTR uint16_t g_music_cover565[128 * 128];
+static EXT_RAM_BSS_ATTR uint16_t g_music_cover565[144 * 144]; // 144x144 RGB565 = 41472B < 45056 上限
 
 // ---- MOTO 开源矢量 UI（kBlack/kWhite/kIce/kGraphite）专用控件句柄与前置声明 ----
 static lv_obj_t* g_set_close_btn = nullptr;
@@ -3611,6 +3611,7 @@ static void on_music_cmd(lv_event_t* e) {
 
 #define MUSIC_CW 160
 #define MUSIC_CH 160
+#define MUSIC_COVER_DIM 144
 
 static uint32_t music_compute_accent(void) {
     if (!g_music_has_cover) return 0x2B7FFFu;
@@ -3618,7 +3619,7 @@ static uint32_t music_compute_accent(void) {
     int cnt = 0;
     for (int y = 0; y < 64; y += 2) {
         for (int x = 0; x < 64; x += 2) {
-            uint16_t px = g_music_cover565[y * 64 + x];
+            uint16_t px = g_music_cover565[y * MUSIC_COVER_DIM + x];
             int r = ((px >> 11) & 31) * 255 / 31;
             int g = ((px >> 5) & 63) * 255 / 63;
             int b = (px & 31) * 255 / 31;
@@ -3673,29 +3674,31 @@ static void music_draw_cover_px(void) {
     uint16_t* dst = (uint16_t*)g_music_cover_buf;
     int stride = g_music_cover_stride > 0 ? g_music_cover_stride : MUSIC_CW;
     if (g_music_has_cover) {
-        // 128x128 原图双线性插值到 160x160 画布（Q8 定点权重，消颗粒锯齿、避免最近邻硬放大）
+        // 144x144 原图双线性插值到 160x160 画布（Q8 定点权重，消颗粒锯齿、避免最近邻硬放大）
         static int s_x0[MUSIC_CW], s_xw[MUSIC_CW], s_y0[MUSIC_CH], s_yw[MUSIC_CH];
         static bool s_bil_init = false;
         if (!s_bil_init) {
             s_bil_init = true;
             for (int x = 0; x < MUSIC_CW; x++) {
-                int q = (x * 127 * 256) / (MUSIC_CW - 1);
+                int q = (x * (MUSIC_COVER_DIM - 1) * 256) / (MUSIC_CW - 1);
                 s_x0[x] = q >> 8;
                 s_xw[x] = q & 255;
             }
             for (int y = 0; y < MUSIC_CH; y++) {
-                int q = (y * 127 * 256) / (MUSIC_CH - 1);
+                int q = (y * (MUSIC_COVER_DIM - 1) * 256) / (MUSIC_CH - 1);
                 s_y0[y] = q >> 8;
                 s_yw[y] = q & 255;
             }
         }
         for (int y = 0; y < MUSIC_CH; y++) {
             int y0 = s_y0[y], yw = s_yw[y];
-            const uint16_t* r0 = g_music_cover565 + y0 * 128;
-            const uint16_t* r1 = g_music_cover565 + (y0 < 127 ? (y0 + 1) : 127) * 128;
+            if (y0 > MUSIC_COVER_DIM - 2) y0 = MUSIC_COVER_DIM - 2;
+            const uint16_t* r0 = g_music_cover565 + y0 * MUSIC_COVER_DIM;
+            const uint16_t* r1 = r0 + MUSIC_COVER_DIM;
             uint16_t* row = dst + (size_t)y * stride;
             for (int x = 0; x < MUSIC_CW; x++) {
                 int x0 = s_x0[x], xw = s_xw[x];
+                if (x0 > MUSIC_COVER_DIM - 2) x0 = MUSIC_COVER_DIM - 2;
                 uint16_t p00 = r0[x0], p10 = r0[x0 + 1], p01 = r1[x0], p11 = r1[x0 + 1];
                 int r00 = p00 >> 11, g00 = (p00 >> 5) & 63, b00 = p00 & 31;
                 int r10 = p10 >> 11, g10 = (p10 >> 5) & 63, b10 = p10 & 31;
@@ -3805,7 +3808,7 @@ static void music_redraw(void) {
     g_music_accent_hex = new_acc;
 
     uint32_t csig = g_music_has_cover ? 1u : 0u;
-    for (int i = 0; i < 128 * 128; i += 193) csig = csig * 131u + g_music_cover565[i];
+    for (int i = 0; i < MUSIC_COVER_DIM * MUSIC_COVER_DIM; i += 193) csig = csig * 131u + g_music_cover565[i];
     if (g_music_has_cover || csig != s_last_cover_sig || acc_chg) {
         s_last_cover_sig = csig;
         music_draw_cover_px();
@@ -6869,7 +6872,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.49\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.50\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"

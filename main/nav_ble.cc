@@ -405,7 +405,7 @@ void nav_ble_send_trace_payload(const uint8_t* p, uint16_t len) {
 }
 
 void nav_ble_handle_music_payload(const uint8_t* p, int len) {
-    // 音乐信息：[ver, flags, title_len u16, artist_len u16, lyric_len u16] + 文本 + 可选 128x128 RGB565 封面
+    // 音乐信息：[ver, flags, title_len u16, artist_len u16, lyric_len u16] + 文本 + 可选 144x144 RGB565 封面
     // BLE 0x15 与 WiFi POST /music 共用同一解析入口
     if (!p || len < 8) return;
     uint8_t flags = p[1];
@@ -417,10 +417,10 @@ void nav_ble_handle_music_payload(const uint8_t* p, int len) {
     memcpy(title, p + pos, tl); title[tl] = '\0'; pos += tl;
     memcpy(artist, p + pos, al); artist[al] = '\0'; pos += al;
     memcpy(lyric, p + pos, ll); lyric[ll] = '\0'; pos += ll;
-    static EXT_RAM_BSS_ATTR uint16_t cover[128 * 128];
+    static EXT_RAM_BSS_ATTR uint16_t cover[144 * 144];
     const uint16_t* cov = nullptr;
-    if ((flags & 0x02) && pos + 128 * 128 * 2 <= len) {
-        for (int i = 0; i < 128 * 128; i++) cover[i] = rd_u16(p + pos + i * 2);
+    if ((flags & 0x02) && pos + 144 * 144 * 2 <= len) {
+        for (int i = 0; i < 144 * 144; i++) cover[i] = rd_u16(p + pos + i * 2);
         cov = cover;
     }
     nav_panel_ble_music(title, artist, lyric, (flags & 0x01) != 0, cov);
