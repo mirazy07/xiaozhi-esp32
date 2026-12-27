@@ -231,6 +231,8 @@ static void close_ai_page(void);
 static void ai_ui_tick(void);
 static void ai_task_show_page(int idx);
 static void ai_task_ui_tick(uint32_t now);
+static void build_bat_overlay(lv_obj_t* scr);
+static void bat_ov_poll(uint32_t nowm);
 static void ai_task_apply_http(int state, int pct, const char* name, const char* model, bool popup);
 static void close_ai_page(void);
 static void ai_ui_tick(void);
