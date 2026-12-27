@@ -424,7 +424,7 @@ static lv_obj_t* w_aqi_tip       = nullptr;
 static lv_obj_t* w_al_dot        = nullptr;
 static lv_obj_t* w_al_title      = nullptr;
 static lv_obj_t* w_al_text       = nullptr;
-static std::atomic<int> g_req_w_cmd{0};
+static std::atomic<int> g_req_w_cmd{-1};
 static std::atomic<bool> g_req_mu_close{false};
 
 // BikeHud 仪表模式借鉴（纯用我们的 SmoothFont + 曜石黑微光 + 主题色渲染）：大速度进度圆环页
@@ -5764,7 +5764,7 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     // 注意：绝不在这里强制 SetDeviceState(Idle)！上游激活/重试循环检测到 Idle 会提前 break，
     // 之前 20s 强退正是导致小智永远拿不到服务器协议配置、语音与 BOOT 都无法对话的根因。
 
-    int wcmd = g_req_w_cmd.exchange(0);
+    int wcmd = g_req_w_cmd.exchange(-1); // -1=空闲无命令，0 仅显式 open=0 关天气，防空闲轮询秒关
     if (wcmd == 1) { open_weather_page(); }
     else if (wcmd == 0) { if (g_weather_open) close_weather_page(); }
     else if (wcmd == 2) {
@@ -6859,7 +6859,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.41\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.42\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
