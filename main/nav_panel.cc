@@ -215,8 +215,8 @@ static int g_ai_page_idx = 1; // 默认进入「任务进行」页，左右滑�
 static volatile int s_ai_task_state = 0;   // 0=空闲 1=待确认(橙闪) 2=进行中 3=完成(绿)
 static volatile int s_ai_task_pct = 0;     // 0..100
 static char s_ai_task_name[64] = "暂无进行中的任务";
-static char s_ai_task_detail[512] = "";
-static char s_ai_opts[420] = "";
+static char s_ai_task_detail[1024] = "";
+static char s_ai_opts[1024] = "";
 static char s_ai_optsig[48] = "";
 static char s_ai_pick[96] = "";
 static std::atomic<uint32_t> s_ai_pick_seq{0};
@@ -6897,7 +6897,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.53\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.54\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -6918,11 +6918,11 @@ static void process_request(int fd, const char* req, int req_len) {
     }
 
     if (strncmp(req, "GET /aistate", 12) == 0) {
-        static EXT_RAM_BSS_ATTR char asb[4096];
+        static EXT_RAM_BSS_ATTR char asb[6144];
         static EXT_RAM_BSS_ATTR char en[200];
         static EXT_RAM_BSS_ATTR char em[140];
-        static EXT_RAM_BSS_ATTR char ed[1100];
-        static EXT_RAM_BSS_ATTR char eo[1000];
+        static EXT_RAM_BSS_ATTR char ed[1800];
+        static EXT_RAM_BSS_ATTR char eo[2400];
         static EXT_RAM_BSS_ATTR char epm[600];
         char esig[80] = {0}, epick[200] = {0};
         json_escape_str(s_ai_task_name, en, sizeof(en));
@@ -6946,8 +6946,8 @@ static void process_request(int fd, const char* req, int req_len) {
     if (strncmp(req, "GET /aitask", 11) == 0 || strncmp(req, "POST /aitask", 12) == 0) {
         char ev[64] = {0}, nm[96] = {0}, md[64] = {0}, stb[16] = {0}, pcb[16] = {0};
         char pk[64] = {0}, sig[64] = {0}, pm[280] = {0};
-        static EXT_RAM_BSS_ATTR char dt[640];
-        static EXT_RAM_BSS_ATTR char opts_q[512];
+        static EXT_RAM_BSS_ATTR char dt[1000];
+        static EXT_RAM_BSS_ATTR char opts_q[1100];
         dt[0] = '\0';
         opts_q[0] = '\0';
         query_param(req, "event", ev, sizeof(ev));
@@ -6990,13 +6990,13 @@ static void process_request(int fd, const char* req, int req_len) {
         bool popup = (query_int(req, "popup", 0) != 0);
         ai_task_apply_http(state, pct, nm, md, popup);
         if (dt[0]) {
-            snprintf(s_ai_task_detail, sizeof(s_ai_task_detail), "%.490s", dt);
+            snprintf(s_ai_task_detail, sizeof(s_ai_task_detail), "%.990s", dt);
             utf8_trim_partial(s_ai_task_detail);
         } else if (state != 1 && state != 3) {
             s_ai_task_detail[0] = '\0';
         }
         if (opts_q[0]) {
-            snprintf(s_ai_opts, sizeof(s_ai_opts), "%.400s", opts_q);
+            snprintf(s_ai_opts, sizeof(s_ai_opts), "%.900s", opts_q);
             utf8_trim_partial(s_ai_opts);
         } else if (state != 1) {
             s_ai_opts[0] = '\0';
@@ -8740,11 +8740,13 @@ static void settings_poll(lv_timer_t* /*timer*/) {
 // StopWatch 风格应用桌面（结构借鉴微雪 1.75B Brookesia 启动器，视觉沿用 StopWatch）
 // 480x320 横屏：顶部深色状态卡（时钟 + TF/WiFi 状态），4x2 共 8 个独立功能卡片单元
 // ---------------------------------------------------------------------------
+// 桌面顺序：AI监控、导航最重要排最前；小智AI 排最后（语义 ID 与图标编号保持不变）
+static const uint8_t LCH_IDS[8] = {5, 3, 1, 2, 4, 6, 7, 0};
 static const char* LCH_LABELS[8] = {
-    "小智AI", "音乐", "徽章", "导航", "设置", "AI监控", "收音机", "天气"
+    "AI监控", "导航", "音乐", "徽章", "设置", "收音机", "天气", "小智AI"
 };
 static const char* LCH_EN[8] = {
-    "XIAOZHI", "MUSIC", "BADGE", "NAV", "SETTING", "AI MON", "RADIO", "WEATHER"
+    "AI MON", "NAV", "MUSIC", "BADGE", "SETTING", "RADIO", "WEATHER", "XIAOZHI"
 };
 
 static void ensure_xz_back_btn(lv_obj_t* scr) {
@@ -8903,7 +8905,7 @@ static void build_launcher_layer(lv_obj_t* scr) {
         moto_style_obj(ring, 0x162232u, accent, 1, LV_RADIUS_CIRCLE);
         lv_obj_remove_flag(ring, LV_OBJ_FLAG_CLICKABLE);
 
-        int icon_id = 10 + i;
+        int icon_id = 10 + LCH_IDS[i];
         make_vec_icon(ring, 6, 6, 28, 28, icon_id, (accent == MC_ICE) ? MC_ICE : 0xE8F0FFu);
         s_vec_cfg[s_vec_cfg_cnt - 1].bg_hex = 0x162232u;
 
@@ -9747,10 +9749,10 @@ static void ai_task_ui_tick(uint32_t now) {
     set_label_if_changed(g_ai_task_name, s_ai_task_name);
     if (g_ai_task_hint) {
         if ((st == 1) && (s_ai_opts[0] || s_ai_task_detail[0])) {
-            char hb[192];
+            char hb[460];
             if (s_ai_opts[0]) {
-                char obuf[132];
-                snprintf(obuf, sizeof(obuf), "%.126s", s_ai_opts);
+                char obuf[400];
+                snprintf(obuf, sizeof(obuf), "%.390s", s_ai_opts);
                 for (char* p = obuf; *p; ++p) { if (*p == '|') *p = ' '; }
                 snprintf(hb, sizeof(hb), "可选: %s", obuf);
             } else {
@@ -11372,8 +11374,9 @@ static void go_launcher_home(void) {
     apply_home_wallpaper(lv_screen_active());
 }
 
-static void launch_app_by_index(int id) {
-    if (id < 0 || id > 7) return;
+static void launch_app_by_index(int slot) {
+    if (slot < 0 || slot > 7) return;
+    int id = LCH_IDS[slot]; // 桌面显示排序 → 功能语义 ID
     s_home_latch_ms = 0; // 用户主动点击桌面图标，解除回桌面锁存
     close_info_panel();
     if (id != 5) close_ai_page();
