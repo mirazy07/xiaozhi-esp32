@@ -371,6 +371,7 @@ static MapScene*    g_map = nullptr;   // PSRAM 分配
 
 struct WeatherState {
     bool valid;
+    bool daily_mode;           // true=5格显示未来5天预报，false=逐小时（APP推送兼容）
     int icon;                  // 0晴昼 1晴夜 2多云间晴 3阴/多云 4雾霾 5雨 6雷暴 7雪
     int temp_c10, feels_c10, high_c10, low_c10;
     int humidity, wind_deg, wind_ms10, wind_level, pressure_hpa;
@@ -4915,8 +4916,11 @@ static void weather_refresh_view(void) {
     snprintf(b, sizeof(b), "%d", w.pressure_hpa);
     set_label_if_changed(w_pres_lbl, w.valid ? b : "----");
 
+    static const char* const w_future_day[5] = {"明天", "后天", "3天后", "4天后", "5天后"};
     for (int i = 0; i < 5; i++) {
-        if (w.valid && w.h_hour[i] > 0) {
+        if (w.valid && w.daily_mode && w.h_hour[i] > 0) {
+            set_label_if_changed(w_h_time[i], w_future_day[i]);
+        } else if (w.valid && w.h_hour[i] > 0) {
             snprintf(b, sizeof(b), "%02d:00", w.h_hour[i] % 24);
             set_label_if_changed(w_h_time[i], b);
         } else set_label_if_changed(w_h_time[i], "--:--");
@@ -6179,6 +6183,7 @@ static void parse_weather_json(const char* body) {
     WeatherState nw = {};
     nw.valid = true;
     nw.upd_ms = now_ms();
+    nw.daily_mode = json_get_int(wp, "dm", 0) != 0;
     nw.icon = json_get_int(wp, "wi", 3); if (nw.icon < 0 || nw.icon > 7) nw.icon = 3;
     nw.temp_c10 = json_get_int(wp, "wt", 0);
     nw.feels_c10 = json_get_int(wp, "wf", 0);
@@ -6859,7 +6864,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.42\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.43\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -7753,6 +7758,10 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
     s_was_playing = playing;
     if (song_changed) {
         g_music_snooze = false;
+        g_music_auto = true;
+    }
+    if (playing && has_title && !g_music_snooze) {
+        // 手机持续播放中（无 pause->play 边沿、非切歌）时，WiFi 10s 心跳也应自愈唤起音乐页（仅显示，不碰副屏喇叭）
         g_music_auto = true;
     }
 
@@ -8683,6 +8692,8 @@ static void build_launcher_layer(lv_obj_t* scr) {
     g_lch_clk = moto_make_cjk(sb, 12, 26, 172, 66, "--:--", MC_WHITE, 0x0B111Au, false, false,
                               &g_lch_clk_buf, &g_lch_clk_stride);
     set_label_font(g_lch_clk, &nav_smooth_54, 66);
+    // '0/2/3' 字顶 t0=(lh-bl)-bh-oy=-1，LV_LABEL_LONG_CLIP 按内容框顶裁剪会削掉 1px 圆顶；pad_top 补到 6 让墨水完全落在裁剪框内
+    lv_obj_set_style_pad_top(g_lch_clk, 6, 0);
     lv_label_set_long_mode(g_lch_clk, LV_LABEL_LONG_CLIP);
 
     make_rect_simple(sb, 186, 38, 2, 44, 0x263244u, 1);
@@ -8767,16 +8778,16 @@ static void build_launcher_layer(lv_obj_t* scr) {
     set_label_font(g_lch_w_lbl, &nav_smooth_16, 28);
     lv_label_set_long_mode(g_lch_w_lbl, LV_LABEL_LONG_DOT);
 
-    make_rect_simple(g_lch_w_btn, 178, 6, 1, 22, 0x263244u, 0);
-    g_lch_loc_pill = make_rect_simple(g_lch_w_btn, 184, 3, 262, 28, 0x141E2Du, 14);
+    make_rect_simple(g_lch_w_btn, 166, 6, 1, 22, 0x263244u, 0);
+    g_lch_loc_pill = make_rect_simple(g_lch_w_btn, 172, 3, 274, 28, 0x141E2Du, 14);
     moto_style_obj(g_lch_loc_pill, 0x141E2Du, 0x2E405Au, 1, 14);
     lv_obj_remove_flag(g_lch_loc_pill, LV_OBJ_FLAG_CLICKABLE);
 
     g_lch_w_lmk_ic = moto_make_canvas(g_lch_loc_pill, &g_lch_w_lmk_buf, &g_lch_w_lmk_stride, 6, 0, 22, 28);
-    g_lch_w_loc = moto_make_cjk(g_lch_loc_pill, 32, 2, 152, 24, "位置反查中…", MC_WHITE, 0x141E2Du,
+    g_lch_w_loc = moto_make_cjk(g_lch_loc_pill, 32, 2, 108, 24, "位置反查中…", MC_WHITE, 0x141E2Du,
                                 false, true, nullptr, nullptr);
     set_label_font(g_lch_w_loc, &nav_smooth_16, 24);
-    g_lch_w_alt = moto_make_cjk(g_lch_loc_pill, 188, 2, 68, 24, "海拔--", MC_ICE, 0x141E2Du, false, true, nullptr, nullptr);
+    g_lch_w_alt = moto_make_cjk(g_lch_loc_pill, 142, 2, 126, 24, "海拔--", MC_ICE, 0x141E2Du, false, true, nullptr, nullptr);
     set_label_font(g_lch_w_alt, &nav_smooth_16, 24);
     lv_obj_set_style_text_align(g_lch_w_alt, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_style_text_align(g_lch_w_loc, LV_TEXT_ALIGN_LEFT, 0);
@@ -9878,6 +9889,7 @@ static void build_radio_layer(lv_obj_t* scr) {
 
     g_rad_clk_lbl = moto_make_cjk(g_rad_main_box, 20, 48, 440, 96, "--:--", MC_ICE, 0x0B1018u, true, true, nullptr, nullptr);
     set_label_font(g_rad_clk_lbl, &nav_smooth_54, 96);
+    lv_obj_set_style_pad_top(g_rad_clk_lbl, 21, 0); // 同首页时钟：补偿字顶 t0=-1，杜绝裁剪框削掉圆顶第一行
     lv_label_set_long_mode(g_rad_clk_lbl, LV_LABEL_LONG_CLIP);
 
     g_rad_prog_bg = make_rect_simple(g_rad_main_box, 90, 138, 300, 4, 0x1E2C3Eu, 2);
@@ -11488,6 +11500,53 @@ static char* https_get_psram(const char* url, int timeout_ms, size_t* out_len) {
     return buf;
 }
 
+static void board_ip_district_fetch(float lat, float lon) {
+    if (lat == 0.0f && lon == 0.0f) return;
+    char url[320];
+    snprintf(url, sizeof(url),
+             "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=%.5f&longitude=%.5f&localityLanguage=zh-Hans",
+             lat, lon);
+    char* body = https_get_psram(url, 8000, nullptr);
+    if (!body) return;
+    char city[32] = {0}, loc[32] = {0}, prov[32] = {0};
+    json_get_str(body, "city", city, sizeof(city));
+    json_get_str(body, "locality", loc, sizeof(loc));
+    json_get_str(body, "principalSubdivision", prov, sizeof(prov));
+    heap_caps_free(body);
+    utf8_trim_partial(city); utf8_trim_partial(loc); utf8_trim_partial(prov);
+    if (!str_has_cjk(city) && !str_has_cjk(loc)) return;
+    char full[48] = {0};
+    if (str_has_cjk(city) && str_has_cjk(loc) && strcmp(city, loc) != 0) {
+        if (strstr(city, loc) != nullptr) snprintf(full, sizeof(full), "%s", city);
+        else snprintf(full, sizeof(full), "%s%s", city, loc);
+    } else {
+        snprintf(full, sizeof(full), "%s", str_has_cjk(city) ? city : loc);
+    }
+    if (!str_has_cjk(full)) return;
+    portENTER_CRITICAL(&g_w_lock);
+    snprintf(g_w.loc, sizeof(g_w.loc), "%.24s", full);
+    utf8_trim_partial(g_w.loc);
+    g_w.lmk[0] = '\0';
+    memcpy(s_wloc_src, "ip", 3);
+    portEXIT_CRITICAL(&g_w_lock);
+    ESP_LOGI(TAG, "ip district ok: %s", g_w.loc);
+}
+
+static float json_arr_float_at(const char* arr, int idx, float def) {
+    if (!arr || *arr != '[') return def;
+    const char* p = arr + 1;
+    for (int i = 0; i <= idx; ++i) {
+        while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r' || *p == '\t') ++p;
+        if (*p == ']' || *p == '\0' || *p == '"') return def;
+        char* e = nullptr;
+        float v = strtof(p, &e);
+        if (e == p) return def;
+        if (i == idx) return v;
+        p = e;
+    }
+    return def;
+}
+
 static bool board_ip_geolocate(bool apply_loc, char* city_out, size_t city_cap) {
     size_t blen = 0;
     char* body = https_get_psram("https://ipwho.is/?lang=zh-CN", 10000, &blen);
@@ -11514,6 +11573,7 @@ static bool board_ip_geolocate(bool apply_loc, char* city_out, size_t city_cap) 
         g_w.lmk[0] = '\0';
         memcpy(s_wloc_src, "ip", 3);
         portEXIT_CRITICAL(&g_w_lock);
+        board_ip_district_fetch(lat, lon); // 补「地级市+区/县」，不覆盖手机 APP 推送地名
     }
     ESP_LOGI(TAG, "ip geo ok: %s (%.4f,%.4f) apply=%d", city, lat, lon, (int)apply_loc);
     return true;
@@ -11567,7 +11627,7 @@ static bool board_self_weather_fetch(float lat, float lon) {
     snprintf(url, sizeof(url),
              "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
              "&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure"
-             "&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=auto", lat, lon);
+             "&daily=temperature_2m_max,temperature_2m_min,weather_code&forecast_days=6&timezone=auto", lat, lon);
     char* body = https_get_psram(url, 12000, nullptr);
     if (!body) return false;
     const char* cp = find_val(body, "current");
@@ -11611,6 +11671,25 @@ static bool board_self_weather_fetch(float lat, float lon) {
     nw.feels_c10 = (int16_t)lroundf(feels * 10.0f);
     nw.high_c10 = (int16_t)lroundf(tmax * 10.0f);
     nw.low_c10 = (int16_t)lroundf(tmin * 10.0f);
+    nw.daily_mode = false;
+    // 未来 5 天（明天起）最高温 + 图标，填入 1/3 页底部 5 格，杜绝全 0°/空图标
+    if (dp && *dp == '{') {
+        const char* dmax = find_val(dp, "temperature_2m_max");
+        const char* dcode = find_val(dp, "weather_code");
+        if (dmax && *dmax == '[' && dcode && *dcode == '[') {
+            for (int i = 0; i < 5; ++i) {
+                float mx = json_arr_float_at(dmax, i + 1, t);
+                int wc = (int)lroundf(json_arr_float_at(dcode, i + 1, 2.0f));
+                const char* dc = nullptr; int dic = 2;
+                wmo_to_cond_icon(wc, true, &dc, &dic);
+                nw.h_hour[i] = i + 1;
+                nw.h_temp_c10[i] = (int16_t)lroundf(mx * 10.0f);
+                nw.h_icon[i] = dic;
+                nw.h_prob[i] = 0;
+            }
+            nw.daily_mode = true;
+        }
+    }
     nw.humidity = hum < 0 ? 0 : (hum > 100 ? 100 : hum);
     nw.wind_ms10 = (int16_t)lroundf(wkmh * 10.0f / 3.6f);
     nw.wind_deg = (uint16_t)((wdeg % 360 + 360) % 360);
