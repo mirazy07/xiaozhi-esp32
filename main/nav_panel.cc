@@ -426,7 +426,6 @@ static lv_obj_t* w_al_title      = nullptr;
 static lv_obj_t* w_al_text       = nullptr;
 static std::atomic<int> g_req_w_cmd{0};
 static std::atomic<bool> g_req_mu_close{false};
-static std::atomic<bool> g_req_mu_close{false};
 
 // BikeHud 仪表模式借鉴（纯用我们的 SmoothFont + 曜石黑微光 + 主题色渲染）：大速度进度圆环页
 static bool      g_dash_open     = false;
