@@ -562,7 +562,7 @@ static int touch_read_cached(int16_t* xs, int16_t* ys, int max_pts)
             xSemaphoreGive(s_tp_raw_mutex);
         }
     } else {
-        return 0;
+        // 抢锁超时不能当作手指抬起（返回 0 会让触摸状态机误判松手丢点）；沿用上次有效缓存采样
     }
     int out = cn < max_pts ? cn : max_pts;
     for (int i = 0; i < out; i++) { xs[i] = cx[i]; ys[i] = cy[i]; }

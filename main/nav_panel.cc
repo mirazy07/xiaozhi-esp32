@@ -215,6 +215,8 @@ static int g_ai_page_idx = 1; // 默认进入「任务进行」页，左右滑�
 static volatile int s_ai_task_state = 0;   // 0=空闲 1=待确认(橙闪) 2=进行中 3=完成(绿)
 static volatile int s_ai_task_pct = 0;     // 0..100
 static char s_ai_task_name[64] = "暂无进行中的任务";
+static char s_ai_task_detail[512] = "";
+static std::atomic<int> g_ai_nav_cmd{0};
 static char s_ai_task_model[48] = "WorkBuddy";
 static uint32_t s_ai_task_stamp_ms = 0;
 static std::atomic<uint32_t> s_ai_task_seq{1};
@@ -423,6 +425,8 @@ static lv_obj_t* w_al_dot        = nullptr;
 static lv_obj_t* w_al_title      = nullptr;
 static lv_obj_t* w_al_text       = nullptr;
 static std::atomic<int> g_req_w_cmd{0};
+static std::atomic<bool> g_req_mu_close{false};
+static std::atomic<bool> g_req_mu_close{false};
 
 // BikeHud 仪表模式借鉴（纯用我们的 SmoothFont + 曜石黑微光 + 主题色渲染）：大速度进度圆环页
 static bool      g_dash_open     = false;
@@ -2628,7 +2632,7 @@ static void apply_home_wallpaper(lv_obj_t* scr) {
                 lv_obj_set_pos(g_lch_layer, 0, 0);
                 lv_obj_set_size(g_lch_layer, 480, 320);
                 lv_obj_remove_flag(g_lch_layer, LV_OBJ_FLAG_HIDDEN);
-                if (!g_set_open && !g_ai_open && !g_rad_open && !g_rp_open && !g_bd_open) lv_obj_move_to_index(g_lch_layer, -1);
+                if (!g_set_open && !g_ai_open && !g_rad_open && !g_rp_open && !g_bd_open && !g_weather_open) lv_obj_move_to_index(g_lch_layer, -1);
             }
             if (g_ai_open && g_ai_layer) lv_obj_move_to_index(g_ai_layer, -1);
             if (g_rad_open && g_rad_layer) lv_obj_move_to_index(g_rad_layer, -1);
@@ -5006,8 +5010,12 @@ static void open_weather_page(void) {
     g_weather_open = true;
     g_w_dirty = true;
     weather_refresh_view();
+    lv_anim_delete(g_weather_layer, (lv_anim_exec_xcb_t)lv_obj_set_x);
+    lv_anim_delete(g_weather_layer, (lv_anim_exec_xcb_t)lv_obj_set_y);
     lv_obj_set_size(g_weather_layer, 480, 320);
-    push_layer_from(g_weather_layer, 0, 320);
+    lv_obj_set_pos(g_weather_layer, 0, 0);
+    lv_obj_remove_flag(g_weather_layer, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_to_index(g_weather_layer, -1);
 }
 
 static void close_weather_page(void) {
@@ -5026,9 +5034,10 @@ static void weather_poll(lv_timer_t* /*timer*/) {
     if (g_portrait_on || g_set_open) { close_weather_page(); return; }
     lv_obj_t* scr = lv_screen_active();
     if (lv_obj_get_parent(g_weather_layer) != scr) lv_obj_set_parent(g_weather_layer, scr);
+    lv_obj_set_size(g_weather_layer, 480, 320);
+    lv_obj_set_pos(g_weather_layer, 0, 0);
     if (lv_obj_has_flag(g_weather_layer, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(g_weather_layer, LV_OBJ_FLAG_HIDDEN);
-    int cc = (int)lv_obj_get_child_count(scr);
-    if (cc > 0 && lv_obj_get_index(g_weather_layer) < cc - 2) lv_obj_move_to_index(g_weather_layer, -1);
+    lv_obj_move_to_index(g_weather_layer, -1);
     if (g_w_dirty) { g_w_dirty = false; weather_refresh_view(); }
 }
 
@@ -5340,6 +5349,12 @@ static __attribute__((noinline)) void nav_read_proto_diag(int* mcfg, int* wcfg, 
 static void touch_poll(lv_timer_t* /*timer*/) {
     g_ui_hb = g_ui_hb + 1;
     if (g_set_open && g_portrait_on) close_settings_now(); // 竖屏导航下禁止设置层残留吞触摸
+    int ai_cmd = g_ai_nav_cmd.exchange(0);
+    if (ai_cmd == 3) { close_ai_page(); go_launcher_home(); }
+    else if (ai_cmd == 1 && g_ai_open) { ai_task_show_page(0); }
+    else if (ai_cmd == 2 && g_ai_open) { ai_task_show_page(1); }
+    else if (ai_cmd == 4 && g_ai_open) { ai_request_fetch(true); }
+    else if (ai_cmd == 5 && g_ai_open) { g_ai_test_until_ms = now_ms() + 6000u; ai_task_ui_tick(now_ms()); }
     bool gal_open = nav_tf_gallery_open();
     bool lch_vis = (g_home_lch_mode && !g_portrait_on && !g_set_open && !g_music_open && !g_music_manual && !gal_open && !g_weather_open && !g_rad_open && !g_rp_open);
     bool info_vis = (g_info_layer != nullptr && !lv_obj_has_flag(g_info_layer, LV_OBJ_FLAG_HIDDEN) && !g_portrait_on);
@@ -5589,30 +5604,7 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                     badge_handle_tap(s_sx, s_sy);
                 }
             } else if (g_ai_open) {
-                int ddx = s_lx - s_sx, ddy = s_ly - s_sy;
-                int adx = ddx < 0 ? -ddx : ddx;
-                int ady = ddy < 0 ? -ddy : ddy;
-                if (s_moved && ady > 56 && ady > adx) {
-                    close_ai_page();
-                    go_launcher_home();
-                } else if (s_moved && adx > 60 && adx > ady) {
-                    ai_task_show_page(1 - g_ai_page_idx);
-                } else if (!s_moved) {
-                    if (obj_hit(g_ai_back_btn, s_sx, s_sy, 8) ||
-                        obj_hit(g_ai_task_back_btn, s_sx, s_sy, 8)) {
-                        close_ai_page();
-                        go_launcher_home();
-                    } else if (obj_hit(g_ai_task_to_usage_btn, s_sx, s_sy, 8)) {
-                        ai_task_show_page(0);
-                    } else if (obj_hit(g_ai_test_btn, s_sx, s_sy, 10)) {
-                        ai_task_show_page(1);
-                    } else if (obj_hit(g_ai_refresh_btn, s_sx, s_sy, 10)) {
-                        ai_request_fetch(true);
-                    } else if (obj_hit(g_ai_task_test_btn, s_sx, s_sy, 10)) {
-                        g_ai_test_until_ms = now_ms() + 6000u;
-                        ai_task_ui_tick(now_ms());
-                    }
-                }
+                // AI 页滑动/按钮由独立 25ms 手势采样任务处理并经 g_ai_nav_cmd 投递，LVGL 慢帧下不丢点也不二次触发
             } else if (info_vis) {
                 if (!s_moved) {
                     if (obj_hit(g_info_btn1, s_sx, s_sy, 6)) {
@@ -5774,13 +5766,14 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     // 之前 20s 强退正是导致小智永远拿不到服务器协议配置、语音与 BOOT 都无法对话的根因。
 
     int wcmd = g_req_w_cmd.exchange(0);
-    if (wcmd == 1) { if (!g_weather_open) open_weather_page(); }
+    if (wcmd == 1) { open_weather_page(); }
     else if (wcmd == 0) { if (g_weather_open) close_weather_page(); }
     else if (wcmd == 2) {
         if (g_weather_open) { g_weather_page = (g_weather_page + 1) % 3; weather_refresh_view(); }
         else open_weather_page();
     } else if (wcmd == 4) { if (!g_dash_open) open_dash_page(); }
     else if (wcmd == 5) { if (g_dash_open) close_dash_page(); }
+    if (g_req_mu_close.exchange(false)) close_music_now();
     static uint32_t s_last_cfg_seq = 0;
     uint32_t cfg_seq_now = g_cfg_seq.load();
     if (cfg_seq_now != s_last_cfg_seq) {
@@ -5845,7 +5838,7 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     } else {
         s_manual_empty_ms = 0;
     }
-    bool other_app_focus = (g_rad_open || g_bd_open || g_rp_open || g_ai_open || g_set_open || nav_tf_gallery_open());
+    bool other_app_focus = (g_rad_open || g_bd_open || g_rp_open || g_ai_open || g_set_open || g_weather_open || nav_tf_gallery_open());
     bool music_auto_live = g_music_auto && !g_music_snooze && !other_app_focus && g_music_title[0] != '\0';
     bool music_live = music_auto_live || (g_music_manual && !other_app_focus);
 
@@ -6867,7 +6860,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.40\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.41\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -6888,14 +6881,16 @@ static void process_request(int fd, const char* req, int req_len) {
     }
 
     if (strncmp(req, "GET /aistate", 12) == 0) {
-        static EXT_RAM_BSS_ATTR char asb[1024];
+        static EXT_RAM_BSS_ATTR char asb[2048];
         char en[200] = {0}, em[140] = {0};
+        static EXT_RAM_BSS_ATTR char ed[1100];
         json_escape_str(s_ai_task_name, en, sizeof(en));
         json_escape_str(s_ai_task_model, em, sizeof(em));
+        json_escape_str(s_ai_task_detail, ed, sizeof(ed));
         int an = snprintf(asb, sizeof(asb),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"seq\":%lu,\"state\":%d,\"pct\":%d,\"name\":\"%s\",\"model\":\"%s\"}",
-            CORS_HDR, (unsigned long)s_ai_task_seq.load(), (int)s_ai_task_state, (int)s_ai_task_pct, en, em);
+            "{\"ok\":true,\"seq\":%lu,\"state\":%d,\"pct\":%d,\"name\":\"%s\",\"model\":\"%s\",\"detail\":\"%s\"}",
+            CORS_HDR, (unsigned long)s_ai_task_seq.load(), (int)s_ai_task_state, (int)s_ai_task_pct, en, em, ed);
         if (an < 0 || an >= (int)sizeof(asb)) an = (int)sizeof(asb) - 1;
         send_all_blocking(fd, asb, an);
         return;
@@ -6903,11 +6898,14 @@ static void process_request(int fd, const char* req, int req_len) {
 
     if (strncmp(req, "GET /aitask", 11) == 0 || strncmp(req, "POST /aitask", 12) == 0) {
         char ev[64] = {0}, nm[96] = {0}, md[64] = {0}, stb[16] = {0}, pcb[16] = {0};
+        static EXT_RAM_BSS_ATTR char dt[640];
+        dt[0] = '\0';
         query_param(req, "event", ev, sizeof(ev));
         query_param(req, "state", stb, sizeof(stb));
         query_param(req, "pct", pcb, sizeof(pcb));
         query_param(req, "name", nm, sizeof(nm));
         query_param(req, "model", md, sizeof(md));
+        query_param(req, "detail", dt, sizeof(dt));
         int state = stb[0] ? atoi(stb) : -1;
         int pct = pcb[0] ? atoi(pcb) : -1;
         if (state < 0) {
@@ -6922,8 +6920,14 @@ static void process_request(int fd, const char* req, int req_len) {
         if (state == 2 && pct < 0) pct = 50;
         if (state == 1 && pct < 0) pct = s_ai_task_pct;
         if (state == 0) pct = 0;
-        bool popup = (query_int(req, "popup", 1) != 0);
+        bool popup = (query_int(req, "popup", 0) != 0);
         ai_task_apply_http(state, pct, nm, md, popup);
+        if (dt[0]) {
+            snprintf(s_ai_task_detail, sizeof(s_ai_task_detail), "%.490s", dt);
+            utf8_trim_partial(s_ai_task_detail);
+        } else if (state != 1 && state != 3) {
+            s_ai_task_detail[0] = '\0';
+        }
         static EXT_RAM_BSS_ATTR char atb[512];
         int n = snprintf(atb, sizeof(atb),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
@@ -7222,7 +7226,7 @@ static void process_request(int fd, const char* req, int req_len) {
                 rc_cnt = http_routeopts_count();
             }
         }
-        if (query_int(req, "open", 0) == 1) g_req_lch_app.store(7);
+        // routeopts POST 只同步候选路线到副屏显示，open 参数一律忽略不跳页（副屏不选路）
         static EXT_RAM_BSS_ATTR char rpo[1024];
         int n = snprintf(rpo, sizeof(rpo),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"count\":%d}",
@@ -7283,9 +7287,9 @@ static void process_request(int fd, const char* req, int req_len) {
             g_music_open = true;
             g_music_dirty = true;
             nav_tf_yield_to_phone();
-            if (!g_portrait_on) enter_portrait();
+            // 禁止在 HTTP TCP 线程直接 enter_portrait：竖屏切换由 LVGL 线程 nav_poll 统一执行
         }
-        if (query_int(req, "close", 0) == 1) close_music_now();
+        if (query_int(req, "close", 0) == 1) g_req_mu_close.store(true);
         char r[512];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"mopen\":%d}", CORS_HDR, (int)g_music_open);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
@@ -7724,15 +7728,16 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
     }
     g_music_dirty = true;
     g_music_last_ms = now_ms();
-    // 免打扰状态机（媒体会话与界面解耦；唤醒看「明确播放边沿」而非持续电平/推送次数）：
-    // - 叉掉/回桌面/切应用置 g_music_snooze=true，本次连续播放内切歌、歌词/进度刷新都不再弹窗；
-    // - 仅「非播放 -> 播放」且为首次播放或暂停持续 >=1200ms 的真实播放边沿，才清除免打扰并自动唤醒一次；
-    // - 音乐页已打开且未锁存免打扰时，切歌/歌词刷新保持自动跟随；歌名清空时关闭自动显示但保留锁存至真实播放边沿。
+    // 免打扰状态机（媒体会话与界面解耦）：
+    // - 叉掉/回桌面/切应用置 g_music_snooze=true，同一首歌内歌词/进度心跳刷新不再弹窗；
+    // - 「非播放 -> 播放」且首次播放或暂停持续 >=1200ms 的真实播放边沿清免打扰并唤醒；
+    // - 切到新歌（非空新歌名 !same_title）同样清免打扰并自动跟随一次，根治「切歌后永不唤醒」。
     static bool s_was_playing = false;
     static bool s_ever_played = false;
     static uint32_t s_pause_start_ms = 0;
     uint32_t m_now = now_ms();
     bool has_title = (g_music_title[0] != '\0');
+    bool song_changed = (has_title && !same_title);
     if (playing && !s_was_playing) {
         bool long_pause = (s_pause_start_ms > 0 && (uint32_t)(m_now - s_pause_start_ms) >= 1200u);
         if (!s_ever_played || long_pause) {
@@ -7747,6 +7752,10 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
         s_ever_played = true;
     }
     s_was_playing = playing;
+    if (song_changed) {
+        g_music_snooze = false;
+        g_music_auto = true;
+    }
 
     if (!has_title) {
         g_music_auto = false;
@@ -8754,20 +8763,21 @@ static void build_launcher_layer(lv_obj_t* scr) {
 
     g_lch_bt_ic = nullptr; g_lch_bt_ic_buf = nullptr;  // 去掉左下角鱼骨蓝牙图标（右上已有蓝牙信号灯）
     g_lch_w_ic = moto_make_canvas(g_lch_w_btn, &g_lch_w_ic_buf, &g_lch_w_ic_stride, 12, 3, 28, 28);
-    g_lch_w_lbl = moto_make_cjk(g_lch_w_btn, 44, 4, 157, 28, "天气 --°", MC_ICE, 0x0E1520u,
+    g_lch_w_lbl = moto_make_cjk(g_lch_w_btn, 44, 4, 128, 28, "天气 --°", MC_ICE, 0x0E1520u,
                                 false, true, nullptr, nullptr);
     set_label_font(g_lch_w_lbl, &nav_smooth_16, 28);
+    lv_label_set_long_mode(g_lch_w_lbl, LV_LABEL_LONG_DOT);
 
-    make_rect_simple(g_lch_w_btn, 205, 6, 1, 22, 0x263244u, 0);
-    g_lch_loc_pill = make_rect_simple(g_lch_w_btn, 211, 3, 235, 28, 0x141E2Du, 14);
+    make_rect_simple(g_lch_w_btn, 178, 6, 1, 22, 0x263244u, 0);
+    g_lch_loc_pill = make_rect_simple(g_lch_w_btn, 184, 3, 262, 28, 0x141E2Du, 14);
     moto_style_obj(g_lch_loc_pill, 0x141E2Du, 0x2E405Au, 1, 14);
     lv_obj_remove_flag(g_lch_loc_pill, LV_OBJ_FLAG_CLICKABLE);
 
     g_lch_w_lmk_ic = moto_make_canvas(g_lch_loc_pill, &g_lch_w_lmk_buf, &g_lch_w_lmk_stride, 6, 0, 22, 28);
-    g_lch_w_loc = moto_make_cjk(g_lch_loc_pill, 33, 2, 100, 24, "位置反查中…", MC_WHITE, 0x141E2Du,
+    g_lch_w_loc = moto_make_cjk(g_lch_loc_pill, 32, 2, 152, 24, "位置反查中…", MC_WHITE, 0x141E2Du,
                                 false, true, nullptr, nullptr);
     set_label_font(g_lch_w_loc, &nav_smooth_16, 24);
-    g_lch_w_alt = moto_make_cjk(g_lch_loc_pill, 136, 2, 94, 24, "海拔--", MC_ICE, 0x141E2Du, false, true, nullptr, nullptr);
+    g_lch_w_alt = moto_make_cjk(g_lch_loc_pill, 188, 2, 68, 24, "海拔--", MC_ICE, 0x141E2Du, false, true, nullptr, nullptr);
     set_label_font(g_lch_w_alt, &nav_smooth_16, 24);
     lv_obj_set_style_text_align(g_lch_w_alt, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_style_text_align(g_lch_w_loc, LV_TEXT_ALIGN_LEFT, 0);
@@ -8872,12 +8882,12 @@ static void launcher_refresh_status(void) {
         char cond[24]; memcpy(cond, g_w.cond, sizeof(cond)); cond[23] = '\0';
         char wloc[28]; memcpy(wloc, g_w.loc, sizeof(wloc)); wloc[27] = '\0';
         char wlmk[32]; memcpy(wlmk, g_w.lmk, sizeof(wlmk)); wlmk[31] = '\0';
-        int t10 = g_w.temp_c10, hum = g_w.humidity, wic = g_w.icon;
+        int t10 = g_w.temp_c10, wic = g_w.icon;
         portEXIT_CRITICAL(&g_w_lock);
         char wb[64];
         if (wok) {
             char tc[12]; snprintf(tc, sizeof(tc), "%d", c10_round_int(t10));
-            snprintf(wb, sizeof(wb), "%.18s %s°·湿%d%%", cond[0] ? cond : "天气", tc, hum);
+            snprintf(wb, sizeof(wb), "%.18s %s°", cond[0] ? cond : "天气", tc);
         } else {
             snprintf(wb, sizeof(wb), "天气同步中…");
         }
@@ -8890,8 +8900,8 @@ static void launcher_refresh_status(void) {
 
         if (g_lch_w_loc) {
             char lb[64];
-            if (wlmk[0]) snprintf(lb, sizeof(lb), "%.36s", wlmk);
-            else if (wloc[0]) snprintf(lb, sizeof(lb), "%.36s", wloc);
+            if (wloc[0]) snprintf(lb, sizeof(lb), "%.27s", wloc);
+            else if (wlmk[0]) snprintf(lb, sizeof(lb), "%.27s", wlmk);
             else snprintf(lb, sizeof(lb), "位置反查中…");
             utf8_trim_partial(lb);
             set_label_if_changed(g_lch_w_loc, lb);
@@ -9431,6 +9441,56 @@ static void build_ai_task_layer(lv_obj_t* scr) {
     lv_obj_add_flag(g_ai_task_layer, LV_OBJ_FLAG_HIDDEN);
 }
 
+// AI 监控页独立触摸采样：不依赖 LVGL 定时器帧率（全屏重绘慢时仍能 40Hz 采样滑动与轻点），只投递原子命令
+static std::atomic<bool> s_ai_touch_task_on{false};
+static void ai_touch_gesture_task(void*) {
+    bool down = false, swiped = false;
+    int sx = 0, sy = 0, lx = 0, ly = 0;
+    for (;;) {
+        if (!g_ai_open || g_portrait_on) {
+            down = false;
+            vTaskDelay(pdMS_TO_TICKS(80));
+            continue;
+        }
+        int16_t tx[1] = {0}, ty[1] = {0};
+        int n = waveshare_3_5b_touch_points(tx, ty, 1);
+        if (n >= 1) {
+            int px = (int)ty[0], py = 319 - (int)tx[0];
+            if (!down) {
+                down = true; swiped = false;
+                sx = px; sy = py;
+            }
+            lx = px; ly = py;
+            if (!swiped) {
+                int dx = lx - sx, adx = dx < 0 ? -dx : dx;
+                int dy = ly - sy, ady = dy < 0 ? -dy : dy;
+                if (adx >= 50 && adx > ady * 2) {
+                    g_ai_nav_cmd.store(dx < 0 ? 1 : 2);
+                    swiped = true;
+                }
+            }
+        } else if (down) {
+            down = false;
+            if (!swiped) {
+                int dx = lx - sx, adx = dx < 0 ? -dx : dx;
+                int dy = ly - sy, ady = dy < 0 ? -dy : dy;
+                if (ady > 64 && ady > adx && ly > sy) {
+                    g_ai_nav_cmd.store(3);
+                } else if (ady <= 28) {
+                    int x = lx, y = ly;
+                    if (y < 0 || y > 56) { x = sx; y = sy; }
+                    if (y >= 0 && y <= 56) {
+                        if (x >= 234 && x < 327) g_ai_nav_cmd.store(g_ai_page_idx == 1 ? 1 : 2);
+                        else if (x >= 327 && x < 400) g_ai_nav_cmd.store(g_ai_page_idx == 1 ? 5 : 4);
+                        else if (x >= 400 && x <= 480) g_ai_nav_cmd.store(3);
+                    }
+                }
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+}
+
 static void ai_task_show_page(int idx) {
     if (idx != 0 && idx != 1) return;
     g_ai_page_idx = idx;
@@ -9469,6 +9529,12 @@ static void open_ai_page(void) {
     lv_obj_set_size(g_ai_layer, 480, 320);
     lv_obj_set_pos(g_ai_layer, 0, 0);
     g_ai_open = true;
+    if (!s_ai_touch_task_on.load()) {
+        s_ai_touch_task_on.store(true);
+        if (xTaskCreate(ai_touch_gesture_task, "ai_touch", 3072, nullptr, 4, nullptr) != pdPASS) {
+            s_ai_touch_task_on.store(false);
+        }
+    }
     lv_obj_remove_flag(g_ai_layer, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_to_index(g_ai_layer, -1);
     lv_obj_invalidate(g_ai_layer);
@@ -9532,6 +9598,7 @@ static void ai_task_apply_http(int state, int pct, const char* name, const char*
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
     if (state == 3 && pct < 100) pct = 100;
+    int prev_state = s_ai_task_state;
     bool changed = (s_ai_task_state != state) || (s_ai_task_pct != pct) ||
                    (name && name[0] && strncmp(name, s_ai_task_name, 60) != 0);
     if (popup && (state == 1 || state == 3)) changed = true;
@@ -9541,7 +9608,7 @@ static void ai_task_apply_http(int state, int pct, const char* name, const char*
     if (name && name[0]) { snprintf(s_ai_task_name, sizeof(s_ai_task_name), "%.60s", name); utf8_trim_partial(s_ai_task_name); }
     if (model && model[0]) { snprintf(s_ai_task_model, sizeof(s_ai_task_model), "%.44s", model); utf8_trim_partial(s_ai_task_model); }
     if (changed || state == 1 || state == 2) s_ai_task_stamp_ms = now_ms();
-    if (popup && (state == 1 || state == 3)) {
+    if (popup && state == 1 && prev_state != 1) {
         g_ai_page_idx = 1;
         s_ai_task_popup_pending = true;
     }
@@ -9552,8 +9619,13 @@ static void ai_ui_tick(void) {
     // 待确认 / 完成事件自动弹到 AI 监控任务页（语音交互或导航中不打断，结束后弹）
     if (s_ai_task_popup_pending) {
         auto ds = Application::GetInstance().GetDeviceState();
-        if ((ds == kDeviceStateIdle || ds == kDeviceStateListening) &&
-            !g_portrait_on && !g_rad_open) {
+        bool fg_busy = (g_portrait_on || g_weather_open || g_music_open || g_music_manual ||
+                        g_set_open || g_rad_open || g_rp_open || g_bd_open || g_ai_open ||
+                        nav_tf_gallery_open());
+        if (fg_busy) {
+            // 用户正在看天气/音乐/设置等前台页：直接吞掉本次弹窗并清标志，绝不切走也不残留以后偷袭
+            s_ai_task_popup_pending = false;
+        } else if (ds == kDeviceStateIdle || ds == kDeviceStateListening) {
             s_ai_task_popup_pending = false;
             g_ai_page_idx = 1;
             open_ai_page();
@@ -11279,7 +11351,7 @@ static void lch_poll_body(void) {
 
     bool ev = g_req_chat_ev.exchange(false);
     if (ev && !g_portrait_on && !g_set_open && !g_music_open && !g_music_manual && !nav_tf_gallery_open() &&
-        !g_rad_open && !g_rp_open && !g_bd_open &&
+        !g_rad_open && !g_rp_open && !g_bd_open && !g_weather_open && !g_weather_open &&
         !(g_info_layer && !lv_obj_has_flag(g_info_layer, LV_OBJ_FLAG_HIDDEN))) {
         go_xiaozhi_chat_now();
     }
