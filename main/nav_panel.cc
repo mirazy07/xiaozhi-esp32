@@ -11517,10 +11517,10 @@ static void board_ip_district_fetch(float lat, float lon) {
     if (!str_has_cjk(city) && !str_has_cjk(loc)) return;
     char full[48] = {0};
     if (str_has_cjk(city) && str_has_cjk(loc) && strcmp(city, loc) != 0) {
-        if (strstr(city, loc) != nullptr) snprintf(full, sizeof(full), "%s", city);
-        else snprintf(full, sizeof(full), "%s%s", city, loc);
+        if (strstr(city, loc) != nullptr) snprintf(full, sizeof(full), "%.24s", city);
+        else snprintf(full, sizeof(full), "%.15s%.15s", city, loc); // 各限15字节，避免 -Wformat-truncation
     } else {
-        snprintf(full, sizeof(full), "%s", str_has_cjk(city) ? city : loc);
+        snprintf(full, sizeof(full), "%.24s", str_has_cjk(city) ? city : loc);
     }
     if (!str_has_cjk(full)) return;
     portENTER_CRITICAL(&g_w_lock);
