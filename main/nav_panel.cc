@@ -4804,19 +4804,19 @@ static void build_weather_layer(lv_obj_t* scr) {
     w_hilo_lbl = w_lbl(main_c, 14, 126, 192, 24, "--", MC_QUIET, &nav_smooth_16, false);
 
     lv_obj_t* ch = w_card(w_pg[0], 232, 2, 112, 76);
-    w_lbl(ch, 10, 4, 94, 20, "空气湿度", MC_QUIET, &nav_smooth_12, false);
+    w_lbl(ch, 10, 4, 94, 20, "空气湿度", MC_QUIET, &nav_smooth_16, false);
     w_hum_lbl = w_lbl(ch, 10, 26, 96, 40, "--%", MC_WHITE, &nav_smooth_22, false);
 
     lv_obj_t* cw = w_card(w_pg[0], 352, 2, 116, 76);
-    w_lbl(cw, 10, 4, 98, 20, "风力风向", MC_QUIET, &nav_smooth_12, false);
+    w_lbl(cw, 10, 4, 98, 20, "风力风向", MC_QUIET, &nav_smooth_16, false);
     w_wind_lbl = w_lbl(cw, 10, 28, 100, 36, "--", MC_WHITE, &nav_smooth_16, false);
 
     lv_obj_t* cf = w_card(w_pg[0], 232, 86, 112, 76);
-    w_lbl(cf, 10, 4, 94, 20, "体感温度", MC_QUIET, &nav_smooth_12, false);
+    w_lbl(cf, 10, 4, 94, 20, "体感温度", MC_QUIET, &nav_smooth_16, false);
     w_feel_lbl = w_lbl(cf, 10, 30, 96, 38, "--°", MC_AMBER, &nav_smooth_22, false);
 
     lv_obj_t* cp = w_card(w_pg[0], 352, 86, 116, 76);
-    w_lbl(cp, 10, 4, 98, 20, "大气压强", MC_QUIET, &nav_smooth_12, false);
+    w_lbl(cp, 10, 4, 98, 20, "大气压强", MC_QUIET, &nav_smooth_16, false);
     w_pres_lbl = w_lbl(cp, 10, 30, 98, 38, "----", MC_WHITE, &nav_smooth_22, false);
 
     lv_obj_t* hc = w_card(w_pg[0], 12, 170, 456, 68);
@@ -4825,7 +4825,7 @@ static void build_weather_layer(lv_obj_t* scr) {
         if (i > 0) make_rect(hc, x - 4, 12, 1, 44, 0x202B3Bu, 0);
         w_h_time[i] = w_lbl(hc, x, 2, 86, 20, "--:--", MC_QUIET, &nav_smooth_12, true);
         w_h_temp[i] = w_lbl(hc, x, 21, 86, 28, "--°", MC_WHITE, &nav_smooth_22, true);
-        w_h_prob[i] = w_lbl(hc, x, 49, 86, 18, "", MC_ICE, &nav_smooth_12, true);
+        w_h_prob[i] = w_lbl(hc, x, 46, 86, 20, "", MC_ICE, &nav_smooth_16, true);
     }
 
     // --- 第 2 页：15~60 分钟短时降水柱状图 + AQI / PM2.5 / PM10 ---
@@ -4838,7 +4838,7 @@ static void build_weather_layer(lv_obj_t* scr) {
         lv_obj_t* track = make_rect(pc, cx - 17, 62, 34, 38, 0x1A2433u, 6);
         lv_obj_remove_flag(track, LV_OBJ_FLAG_CLICKABLE);
         w_p_bar[j] = make_rect(track, 2, 34, 30, 2, 0x38BDF8u, 4);
-        w_p_val[j] = w_lbl(pc, cx - 29, 101, 58, 22, p_titles[j], MC_QUIET, &nav_smooth_12, true);
+        w_p_val[j] = w_lbl(pc, cx - 29, 101, 58, 22, p_titles[j], MC_QUIET, &nav_smooth_16, true);
     }
 
     lv_obj_t* ac = w_card(w_pg[1], 12, 136, 456, 102);
@@ -4852,7 +4852,7 @@ static void build_weather_layer(lv_obj_t* scr) {
     static const uint32_t aqi_seg_c[6] = {0x00C96Bu, 0xD8B400u, 0xF97316u, 0xEF4444u, 0xA855F7u, 0x7F1D1Du};
     for (int s = 0; s < 6; s++) make_rect(ac, 14 + s * 30, 56, 28, 7, aqi_seg_c[s], 3);
     w_aqi_ptr = make_rect(ac, 14, 52, 4, 15, 0xFFFFFFu, 2);
-    w_aqi_tip = w_lbl(ac, 14, 72, 428, 24, "", MC_QUIET, &nav_smooth_12, false);
+    w_aqi_tip = w_lbl(ac, 14, 72, 428, 24, "", MC_QUIET, &nav_smooth_16, false);
 
     // --- 第 3 页：官方预警 / 本地行车气象提示 ---
     lv_obj_t* alc = w_card(w_pg[2], 12, 2, 456, 236);
@@ -4866,12 +4866,12 @@ static void build_weather_layer(lv_obj_t* scr) {
 
     // 顶栏（最后创建保证在页卡之上）
     make_rect(g_weather_layer, 14, 15, 4, 22, MC_ICE, 2);
-    w_lbl(g_weather_layer, 24, 9, 90, 34, "车载天气", MC_WHITE, &nav_smooth_22, false);
-    w_loc_lbl = w_lbl(g_weather_layer, 116, 13, 152, 28, "位置反查中…", MC_ICE, &nav_smooth_16, false);
+    w_lbl(g_weather_layer, 24, 9, 104, 34, "车载天气", MC_WHITE, &nav_smooth_22, false);
+    w_loc_lbl = w_lbl(g_weather_layer, 130, 13, 138, 28, "位置反查中…", MC_ICE, &nav_smooth_16, false);
     lv_obj_set_style_text_align(w_loc_lbl, LV_TEXT_ALIGN_LEFT, 0);
     lv_label_set_long_mode(w_loc_lbl, LV_LABEL_LONG_DOT);
-    w_page_hint = w_lbl(g_weather_layer, 272, 13, 58, 28, "第1页", MC_ICE, &nav_smooth_12, false);
-    w_upd_lbl = w_lbl(g_weather_layer, 332, 13, 60, 28, "待同步", MC_QUIET, &nav_smooth_12, false);
+    w_page_hint = w_lbl(g_weather_layer, 272, 13, 58, 28, "第1页", MC_ICE, &nav_smooth_16, false);
+    w_upd_lbl = w_lbl(g_weather_layer, 332, 13, 60, 28, "待同步", MC_QUIET, &nav_smooth_16, false);
     lv_obj_set_style_text_align(w_upd_lbl, LV_TEXT_ALIGN_RIGHT, 0);
     w_back_btn = make_rect(g_weather_layer, 398, 9, 70, 32, 0x0B1018u, 16);
     glass_style(w_back_btn, 0x0B1018u, MC_ICE, 16, LV_OPA_80);
@@ -6868,7 +6868,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.44\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.45\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"

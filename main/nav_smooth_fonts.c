@@ -284,7 +284,7 @@ const lv_font_t nav_smooth_12 = {
   .underline_position = -2,
   .underline_thickness = 1,
   .dsc = &nav_smooth_12_fdsc,
-  .fallback = NULL,
+  .fallback = &nav_font_cjk_16,
   .user_data = NULL,
 };
 
