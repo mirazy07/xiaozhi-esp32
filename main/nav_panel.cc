@@ -4158,11 +4158,11 @@ static void build_layer(lv_timer_t* /*timer*/) {
     lv_obj_t* eta_card = make_rect(g_layer, 8, 392, 228, 46, 0x0B1018u, 23);
     glass_style(eta_card, 0x0B1018u, MC_GRAF, 23, LV_OPA_80);
     g_eta_buf = nullptr;
-    g_eta_c = moto_make_cjk(eta_card, 14, 3, 190, 24, "等待手机连接",
+    g_eta_c = moto_make_cjk(eta_card, 12, 3, 200, 24, "等待手机连接",
                             MC_WHITE, 0x0B1018u, false, true, &g_eta_buf, &g_eta_stride);
     make_rect(eta_card, 14, 33, 200, 5, 0x202B3Bu, 2);
     g_prog_fill = make_rect(eta_card, 14, 33, 0, 5, MP.route, 2);
-    g_dot = make_rect(eta_card, 210, 9, 8, 8, MC_AMBER, LV_RADIUS_CIRCLE);
+    g_dot = make_rect(eta_card, 214, 9, 8, 8, MC_AMBER, LV_RADIUS_CIRCLE);
     lv_obj_remove_flag(g_dot, LV_OBJ_FLAG_CLICKABLE);
 
     g_nav_home_btn = make_rect(g_layer, 244, 392, 68, 46, 0x0B1018u, 23);
@@ -4342,7 +4342,8 @@ static void update_nav_widgets(const NavData& d) {
     if (d.phone_data && d.rem_m > 0) {
         int km10 = (int)((d.rem_m + 50) / 100);
         int mins = (int)((d.rem_s + 30) / 60);
-        snprintf(eb, sizeof(eb), "余%d.%dkm 约%d分", km10 / 10, km10 % 10, mins);
+        if (mins >= 60) snprintf(eb, sizeof(eb), "余%d.%dkm 约%d小时%d分", km10 / 10, km10 % 10, mins / 60, mins % 60);
+        else snprintf(eb, sizeof(eb), "余%d.%dkm 约%d分", km10 / 10, km10 % 10, mins);
     } else if (d.phone_data && d.eta[0]) {
         snprintf(eb, sizeof(eb), "%s 到达", d.eta);
     } else if (d.phone_data) {
@@ -6868,7 +6869,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.45\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.48\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -9622,7 +9623,10 @@ static void ai_task_apply_http(int state, int pct, const char* name, const char*
     if (name && name[0]) { snprintf(s_ai_task_name, sizeof(s_ai_task_name), "%.60s", name); utf8_trim_partial(s_ai_task_name); }
     if (model && model[0]) { snprintf(s_ai_task_model, sizeof(s_ai_task_model), "%.44s", model); utf8_trim_partial(s_ai_task_model); }
     if (changed || state == 1 || state == 2) s_ai_task_stamp_ms = now_ms();
-    if (popup && state == 1 && prev_state != 1) {
+    // 用户已确认回到进行中(2)/空闲(0)：立刻清掉待确认弹窗挂起，绝不再偷袭弹确认页
+    if (state == 2 || state == 0) s_ai_task_popup_pending = false;
+    // AI 待确认(1)/完成(3) 均为最高优先事件，首次推送即立刻唤醒 AI 任务页，不因前台页或设备状态被吞掉
+    if (popup && (state == 1 || state == 3) && prev_state != state) {
         g_ai_page_idx = 1;
         s_ai_task_popup_pending = true;
     }
@@ -9630,18 +9634,16 @@ static void ai_task_apply_http(int state, int pct, const char* name, const char*
 }
 
 static void ai_ui_tick(void) {
-    // 待确认 / 完成事件自动弹到 AI 监控任务页（语音交互或导航中不打断，结束后弹）
+    // 第一优先：AI 待确认 / 完成事件无条件立刻唤醒 AI 任务页（关闭天气/音乐/收音机/设置等前台页并置顶），绝不吞掉
     if (s_ai_task_popup_pending) {
-        auto ds = Application::GetInstance().GetDeviceState();
-        bool fg_busy = (g_portrait_on || g_weather_open || g_music_open || g_music_manual ||
-                        g_set_open || g_rad_open || g_rp_open || g_bd_open || g_ai_open ||
-                        nav_tf_gallery_open());
-        if (fg_busy) {
-            // 用户正在看天气/音乐/设置等前台页：直接吞掉本次弹窗并清标志，绝不切走也不残留以后偷袭
-            s_ai_task_popup_pending = false;
-        } else if (ds == kDeviceStateIdle || ds == kDeviceStateListening) {
-            s_ai_task_popup_pending = false;
-            g_ai_page_idx = 1;
+        s_ai_task_popup_pending = false;
+        g_ai_page_idx = 1;
+        if (g_ai_open && g_ai_layer) {
+            if (lv_obj_get_parent(g_ai_layer) != lv_screen_active()) lv_obj_set_parent(g_ai_layer, lv_screen_active());
+            lv_obj_remove_flag(g_ai_layer, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_to_index(g_ai_layer, -1);
+            ai_task_show_page(1);
+        } else {
             open_ai_page();
         }
     }
