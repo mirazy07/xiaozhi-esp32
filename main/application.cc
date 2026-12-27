@@ -1073,7 +1073,9 @@ void Application::HandleWakeWordDetectedEvent() {
 
 void Application::BeginWakeWordInvoke(const std::string& wake_word) {
     // Must run in the main task with the device in idle state
-    audio_service_.EncodeWakeWord();
+    // 板端唤醒后 PANIC 防护：跳过唤醒词 Opus 编码任务（Multinet 已完成唤醒检测，
+    // ContinueWakeWordInvoke 仍会发送 SendWakeWordDetected 并进入 listening，后续语音照常上传）。
+    // audio_service_.EncodeWakeWord();
 
     // Always pass through the connecting state, even if the audio channel is
     // already opened. ContinueWakeWordInvoke() rejects any other state, so
