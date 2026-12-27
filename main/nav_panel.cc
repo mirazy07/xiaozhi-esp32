@@ -6869,7 +6869,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.48\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.49\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -8697,7 +8697,7 @@ static void build_launcher_layer(lv_obj_t* scr) {
     g_lch_clk = moto_make_cjk(sb, 12, 26, 172, 66, "--:--", MC_WHITE, 0x0B111Au, false, false,
                               &g_lch_clk_buf, &g_lch_clk_stride);
     set_label_font(g_lch_clk, &nav_smooth_54, 66);
-    // '0/2/3' 字顶 t0=(lh-bl)-bh-oy=-1，LV_LABEL_LONG_CLIP 按内容框顶裁剪会削掉 1px 圆顶；pad_top 补到 6 让墨水完全落在裁剪框内
+    // 圆顶由 nav_smooth_fonts.c 强圆弧收敛保证（顶行<=4px，门禁强制校验）；pad_top 仅作保守留白
     lv_obj_set_style_pad_top(g_lch_clk, 6, 0);
     lv_label_set_long_mode(g_lch_clk, LV_LABEL_LONG_CLIP);
 
