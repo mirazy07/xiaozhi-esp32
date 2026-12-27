@@ -216,6 +216,11 @@ static volatile int s_ai_task_state = 0;   // 0=空闲 1=待确认(橙闪) 2=进
 static volatile int s_ai_task_pct = 0;     // 0..100
 static char s_ai_task_name[64] = "暂无进行中的任务";
 static char s_ai_task_detail[512] = "";
+static char s_ai_opts[420] = "";
+static char s_ai_optsig[48] = "";
+static char s_ai_pick[96] = "";
+static std::atomic<uint32_t> s_ai_pick_seq{0};
+static char s_ai_pick_pmsg[260] = "";
 static std::atomic<int> g_ai_nav_cmd{0};
 static char s_ai_task_model[48] = "WorkBuddy";
 static uint32_t s_ai_task_stamp_ms = 0;
@@ -6872,7 +6877,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.50\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.51\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -6893,16 +6898,26 @@ static void process_request(int fd, const char* req, int req_len) {
     }
 
     if (strncmp(req, "GET /aistate", 12) == 0) {
-        static EXT_RAM_BSS_ATTR char asb[2048];
-        char en[200] = {0}, em[140] = {0};
+        static EXT_RAM_BSS_ATTR char asb[4096];
+        static EXT_RAM_BSS_ATTR char en[200];
+        static EXT_RAM_BSS_ATTR char em[140];
         static EXT_RAM_BSS_ATTR char ed[1100];
+        static EXT_RAM_BSS_ATTR char eo[1000];
+        static EXT_RAM_BSS_ATTR char epm[600];
+        char esig[80] = {0}, epick[200] = {0};
         json_escape_str(s_ai_task_name, en, sizeof(en));
         json_escape_str(s_ai_task_model, em, sizeof(em));
         json_escape_str(s_ai_task_detail, ed, sizeof(ed));
+        json_escape_str(s_ai_opts, eo, sizeof(eo));
+        json_escape_str(s_ai_optsig, esig, sizeof(esig));
+        json_escape_str(s_ai_pick, epick, sizeof(epick));
+        json_escape_str(s_ai_pick_pmsg, epm, sizeof(epm));
         int an = snprintf(asb, sizeof(asb),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"seq\":%lu,\"state\":%d,\"pct\":%d,\"name\":\"%s\",\"model\":\"%s\",\"detail\":\"%s\"}",
-            CORS_HDR, (unsigned long)s_ai_task_seq.load(), (int)s_ai_task_state, (int)s_ai_task_pct, en, em, ed);
+            "{\"ok\":true,\"seq\":%lu,\"state\":%d,\"pct\":%d,\"name\":\"%s\",\"model\":\"%s\",\"detail\":\"%s\""
+            ",\"opts\":\"%s\",\"optsig\":\"%s\",\"pick\":\"%s\",\"pick_seq\":%lu,\"pmsg\":\"%s\"}",
+            CORS_HDR, (unsigned long)s_ai_task_seq.load(), (int)s_ai_task_state, (int)s_ai_task_pct, en, em, ed,
+            eo, esig, epick, (unsigned long)s_ai_pick_seq.load(), epm);
         if (an < 0 || an >= (int)sizeof(asb)) an = (int)sizeof(asb) - 1;
         send_all_blocking(fd, asb, an);
         return;
@@ -6910,24 +6925,44 @@ static void process_request(int fd, const char* req, int req_len) {
 
     if (strncmp(req, "GET /aitask", 11) == 0 || strncmp(req, "POST /aitask", 12) == 0) {
         char ev[64] = {0}, nm[96] = {0}, md[64] = {0}, stb[16] = {0}, pcb[16] = {0};
+        char pk[64] = {0}, sig[64] = {0}, pm[280] = {0};
         static EXT_RAM_BSS_ATTR char dt[640];
+        static EXT_RAM_BSS_ATTR char opts_q[512];
         dt[0] = '\0';
+        opts_q[0] = '\0';
         query_param(req, "event", ev, sizeof(ev));
         query_param(req, "state", stb, sizeof(stb));
         query_param(req, "pct", pcb, sizeof(pcb));
         query_param(req, "name", nm, sizeof(nm));
         query_param(req, "model", md, sizeof(md));
         query_param(req, "detail", dt, sizeof(dt));
-        int state = stb[0] ? atoi(stb) : -1;
-        int pct = pcb[0] ? atoi(pcb) : -1;
-        if (state < 0) {
-            if (strstr(ev, "PermissionRequest") || strstr(ev, "Elicitation") ||
-                strstr(ev, "approval") || strstr(ev, "confirm")) state = 1;
-            else if (strstr(ev, "TaskCompleted") || strstr(ev, "Stop") || strstr(ev, "done")) state = 3;
-            else if (strstr(ev, "TaskCreated") || strstr(ev, "PreToolUse") || strstr(ev, "PostToolUse") ||
-                     strstr(ev, "working")) state = 2;
-            else state = 0;
+        query_param(req, "opts", opts_q, sizeof(opts_q));
+        query_param(req, "pick", pk, sizeof(pk));
+        query_param(req, "optsig", sig, sizeof(sig));
+        query_param(req, "pmsg", pm, sizeof(pm));
+        if (!stb[0]) {
+            // Pure phone pick or PC receipt: metadata only, NEVER reset task state via ai_task_apply_http
+            if (pm[0]) {
+                snprintf(s_ai_pick_pmsg, sizeof(s_ai_pick_pmsg), "%.240s", pm);
+                utf8_trim_partial(s_ai_pick_pmsg);
+            }
+            if (pk[0]) {
+                snprintf(s_ai_pick, sizeof(s_ai_pick), "%.40s#%.10s", sig, pk);
+                utf8_trim_partial(s_ai_pick);
+                s_ai_pick_pmsg[0] = '\0';
+                s_ai_pick_seq.fetch_add(1);
+            }
+            static EXT_RAM_BSS_ATTR char mpb[640];
+            int mn = snprintf(mpb, sizeof(mpb),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
+                "{\"ok\":true,\"state\":%d,\"pct\":%d,\"pick_seq\":%lu}",
+                CORS_HDR, (int)s_ai_task_state, (int)s_ai_task_pct, (unsigned long)s_ai_pick_seq.load());
+            if (mn < 0 || mn >= (int)sizeof(mpb)) mn = (int)sizeof(mpb) - 1;
+            send_all_blocking(fd, mpb, mn);
+            return;
         }
+        int state = atoi(stb);
+        int pct = pcb[0] ? atoi(pcb) : -1;
         if (state == 3 && pct < 0) pct = 100;
         if (state == 2 && pct < 0) pct = 50;
         if (state == 1 && pct < 0) pct = s_ai_task_pct;
@@ -6940,6 +6975,19 @@ static void process_request(int fd, const char* req, int req_len) {
         } else if (state != 1 && state != 3) {
             s_ai_task_detail[0] = '\0';
         }
+        if (opts_q[0]) {
+            snprintf(s_ai_opts, sizeof(s_ai_opts), "%.400s", opts_q);
+            utf8_trim_partial(s_ai_opts);
+        } else if (state != 1) {
+            s_ai_opts[0] = '\0';
+        }
+        if (sig[0]) {
+            snprintf(s_ai_optsig, sizeof(s_ai_optsig), "%.45s", sig);
+            utf8_trim_partial(s_ai_optsig);
+        } else if (state != 1) {
+            s_ai_optsig[0] = '\0';
+        }
+        if (state != 1) s_ai_pick_pmsg[0] = '\0';
         static EXT_RAM_BSS_ATTR char atb[512];
         int n = snprintf(atb, sizeof(atb),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
@@ -9456,6 +9504,7 @@ static void build_ai_task_layer(lv_obj_t* scr) {
                                    "左右滑动或点「用量」切换页面 · 待确认橙闪 / 完成绿", MC_QUIET, 0x06090Fu,
                                    true, false, nullptr, nullptr);
     set_label_font(g_ai_task_hint, &nav_smooth_16, 28);
+    lv_label_set_long_mode(g_ai_task_hint, LV_LABEL_LONG_DOT);
     lv_obj_add_flag(g_ai_task_layer, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -9597,6 +9646,22 @@ static void ai_task_ui_tick(uint32_t now) {
         set_label_if_changed(g_ai_task_title, tt);
     }
     set_label_if_changed(g_ai_task_name, s_ai_task_name);
+    if (g_ai_task_hint) {
+        if ((st == 1) && (s_ai_opts[0] || s_ai_task_detail[0])) {
+            char hb[192];
+            if (s_ai_opts[0]) {
+                char obuf[132];
+                snprintf(obuf, sizeof(obuf), "%.126s", s_ai_opts);
+                for (char* p = obuf; *p; ++p) { if (*p == '|') *p = ' '; }
+                snprintf(hb, sizeof(hb), "可选: %s", obuf);
+            } else {
+                snprintf(hb, sizeof(hb), "详情: %.60s", s_ai_task_detail);
+            }
+            set_label_if_changed(g_ai_task_hint, hb);
+        } else {
+            set_label_if_changed(g_ai_task_hint, "左右滑动或点「用量」切换页面 · 待确认橙闪 / 完成绿");
+        }
+    }
     set_label_if_changed(g_ai_task_model, s_ai_task_model);
     char pb[16];
     snprintf(pb, sizeof(pb), "%d%%", pct);
