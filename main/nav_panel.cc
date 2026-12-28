@@ -8106,7 +8106,7 @@ void nav_panel_ble_ui_cmd(uint8_t cmd) {
 
 // v41.63：收音机控制走 BLE（手机无需与副屏同一 WiFi；与 GET /radio 语义一致）
 // p[0]: 1=open 2=play 3=pause 4=close 5=next 6=prev 7=toggle 8=menu 9=idx
-void nav_panel_ble_radio_cmd(const uint8_t* p, int len) {
+extern "C" void nav_panel_ble_radio_cmd(const uint8_t* p, int len) {
     if (!p || len < 1) return;
     int cmd = p[0];
     int arg = len >= 2 ? p[1] : 0;
