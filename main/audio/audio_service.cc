@@ -162,16 +162,16 @@ void AudioService::Start() {
 #endif
 
     /* Start the opus codec task
-       v41.56 P0：v41.55 coredump 实证 PSRAM 96KB 栈仍报 stack overflow——
-       崩溃时 SP=0x3c687360（距栈顶仅 ~3KB，0xa5a5a5a5 填充仍在），证明是 PSRAM 栈底金丝雀被外部越界写坏，
-       而非 96KB 自身栈深度耗尽。改放内部 SRAM 48KB 主栈 + 32KB 兜底，彻底脱离 PSRAM 堆邻接踩踏。 */
+       v41.57 P0：实测 HWM 峰值仅用 ~7.9KB（48KB 栈剩余 41244B）。PSRAM 96KB 栈虽够大仍被邻接越界踩坏金丝雀；
+       但 48KB 内部栈又挤爆内部 SRAM（free sram 最低 3.2KB，esp-aes 分配失败导致小智 OTA/TLS 连接失败）。
+       折中：20KB 内部 SRAM 主栈（峰值 2.5 倍余量，不受 PSRAM 堆越界影响）+ 16KB 内部兜底。 */
     BaseType_t opus_ok = xTaskCreate(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
             audio_service->OpusCodecTask();
             vTaskDelete(NULL);
         },
-        "opus_codec", 49152, this, 2, &opus_codec_task_handle_);
+        "opus_codec", 20480, this, 2, &opus_codec_task_handle_);
     if (opus_ok != pdPASS) {
         xTaskCreate(
             [](void* arg) {
@@ -179,7 +179,7 @@ void AudioService::Start() {
                 audio_service->OpusCodecTask();
                 vTaskDelete(NULL);
             },
-            "opus_codec", 32768, this, 2, &opus_codec_task_handle_);
+            "opus_codec", 16384, this, 2, &opus_codec_task_handle_);
     }
 }
 

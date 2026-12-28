@@ -616,6 +616,7 @@ static int       g_info_btn2_stride = 0;
 static int       g_info_mode = 0; // 0=传图传歌引导 1=设备信息
 static bool      g_home_lch_mode = true;
 static uint32_t  s_home_latch_ms = 0;      // 用户主动「返回桌面」后的导航/音乐免打扰锁存时间戳（AI 唤醒不受此限）
+static bool      s_nav_manual_open = false; // 用户是否主动打开导航页（点图标/语音明确命令）；false 时手机导航推送绝不自动弹页
 static std::atomic<int> g_req_lch_cmd{0};   // 1=回桌面 2=去小智对话页
 static std::atomic<int> g_req_lch_app{-1};  // 请求启动桌面第 N 个应用
 static std::atomic<int> g_req_rad_view{-1}; // 0 主时钟页 1..5 Menu 对应分类(0..4)  （HTTP 跨线程请求由 LVGL tick 消费）
@@ -5350,6 +5351,7 @@ static void enter_portrait() {
 }
 
 static void leave_portrait() {
+    s_nav_manual_open = false;
     close_dash_page();
     lv_display_t* disp = lv_display_get_default();
     if (g_music_layer) lv_obj_add_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
@@ -5915,15 +5917,8 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     }
 
     uint32_t now = now_ms();
-    uint32_t limit_ms = d.phone_data ? NAV_TIMEOUT_MS : 60000;
-    bool timeout = (now - d.stamp_ms) > limit_ms;
-    bool show = d.fresh && !timeout && !d.stop;
-    // 用户主动返回桌面后，旧导航数据与音乐心跳绝不再把界面切回竖屏；只有主动点击/新推送才解除锁存
-    if (s_home_latch_ms != 0 && d.stamp_ms <= s_home_latch_ms) {
-        show = false;
-        g_music_auto = false;
-    }
-
+    // 用户铁律：音乐和导航绝不自动唤醒（不随手机心跳/切歌/暂停恢复/导航推送自动弹页）；
+    // 只有用户主动点图标、语音明确说“打开导航”或点 APP 手动打开按钮才显示，手机数据仅用于刷新内容。
     static uint32_t s_manual_empty_ms = 0;
     if (g_music_manual && g_music_title[0] == '\0') {
         if (s_manual_empty_ms == 0) s_manual_empty_ms = now;
@@ -5932,15 +5927,16 @@ static void nav_poll(lv_timer_t* /*timer*/) {
         s_manual_empty_ms = 0;
     }
     bool other_app_focus = (g_rad_open || g_bd_open || g_rp_open || g_ai_open || g_set_open || g_weather_open || nav_tf_gallery_open());
-    bool music_auto_live = g_music_auto && !g_music_snooze && !other_app_focus && g_music_title[0] != '\0';
-    bool music_live = music_auto_live || (g_music_manual && !other_app_focus);
+    g_music_auto = false;
+    bool music_live = (g_music_manual && !other_app_focus);
+    bool show = (s_nav_manual_open && !other_app_focus);
 
     if (!show && !music_live) {
-        if (g_music_auto && (g_music_snooze || other_app_focus)) g_music_auto = false;
         if (g_music_open && !g_music_manual) g_music_open = false;
         if (other_app_focus) {
             if (g_music_layer) lv_obj_add_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
-            if (g_music_open) g_music_open = false;
+            if (g_music_open && !g_music_manual) g_music_open = false;
+            if (g_portrait_on && !s_nav_manual_open) leave_portrait();
             return;
         }
         if (g_portrait_on) leave_portrait();
@@ -5948,9 +5944,9 @@ static void nav_poll(lv_timer_t* /*timer*/) {
         return;
     }
 
-    if (!g_portrait_on && (music_live || !other_app_focus)) enter_portrait();
+    if (!g_portrait_on && (music_live || show) && !other_app_focus) enter_portrait();
     if (music_live) g_music_open = true;
-    if (!music_live && !g_music_manual && g_music_open && !show) g_music_open = false;
+    else g_music_open = false;
 
     // 设置面板打开时，禁止导航/音乐层抢置顶，并始终保证设置层在最上面
     if (g_set_open && g_set_layer) {
@@ -6614,7 +6610,7 @@ static bool wifi_start_scan(void) {
         if (e == ESP_ERR_WIFI_STATE && !s_wifi_scan_retry_busy) {
             s_wifi_scan_retry_busy = true;
             s_wifi_last_err[0] = '\0';
-            if (xTaskCreate(wifi_scan_retry_task, "wf_scan_rt", 4096, nullptr, 5, nullptr) == pdPASS) {
+            if (xTaskCreateWithCaps(wifi_scan_retry_task, "wf_scan_rt", 6144, nullptr, 5, nullptr, MALLOC_CAP_SPIRAM) == pdPASS) {
                 return true; // 后台自动断开后重试，UI 显示扫描中
             }
             s_wifi_scan_retry_busy = false;
@@ -7008,12 +7004,12 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.56\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.57\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
             "\"dev_state\":%d,\"map_th\":%d,\"ui_light\":%d,\"xiao_status\":\"%s\",\"heap\":%u,\"time_ok\":%d,\"mc\":%d,\"ml\":%d,"
-            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"wcond\":\"%s\",\"wloc\":\"%s\",\"wlmk\":\"%s\",\"wlsrc\":\"%s\",\"icdr\":%d,\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"m3d\":%d,\"ai_open\":%d,\"ai_task\":%d,\"ai_task_pct\":%d,\"ai_page\":%d,\"nst\":%d,\"opus_hwm\":%u%s}",
+            "\"ui_hb\":%lu,\"act_code\":\"%s\",\"mqtt_cfg\":%d,\"ws_cfg\":%d,\"flush_to\":%lu,\"ota_url\":\"%s\",\"areas\":%d,\"w_open\":%d,\"w_valid\":%d,\"w_page\":%d,\"wcond\":\"%s\",\"wloc\":\"%s\",\"wlmk\":\"%s\",\"wlsrc\":\"%s\",\"icdr\":%d,\"dash_open\":%d,\"tcp_l\":%d,\"tcp_c\":%d,\"tcp_serr\":%d,\"tcp_berr\":%d,\"m3d\":%d,\"ai_open\":%d,\"ai_task\":%d,\"ai_task_pct\":%d,\"ai_page\":%d,\"nst\":%d,\"opus_hwm\":%u,\"int_free\":%u%s}",
             CORS_HDR, (int)g_portrait_on, roads_n, route_pts,
             ble_conn, ble_mtu, (unsigned long)ble_crc_err, (unsigned long)ble_msg_ok, (unsigned long)ble_rx_age,
             (int)g_set_open, g_vol_target_ui, g_bri_target_ui,
@@ -7022,7 +7018,7 @@ static void process_request(int fd, const char* req, int req_len) {
             xs, (unsigned)esp_get_free_heap_size(), (int)time_ok,
             (int)g_music_has_cover, (int)strlen(g_music_lyric),
             (unsigned long)g_ui_hb, ac, mqtt_cfg, ws_cfg, (unsigned long)nav_lcd_flush_timeouts(), ou,
-            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, wcs, wlocs, wlms, wls, icdr, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_map_3d, (int)g_ai_open, (int)s_ai_task_state, (int)s_ai_task_pct, g_ai_page_idx, (int)g_nav_init_stage, (unsigned)Application::GetInstance().GetAudioService().GetOpusStackHwmBytes(), tf_f);
+            g_map ? (int)g_map->area_cnt : 0, (int)g_weather_open, (int)g_w.valid, g_weather_page, wcs, wlocs, wlms, wls, icdr, (int)g_dash_open, (int)g_tcp_listen_ok, (int)g_tcp_created, (int)g_tcp_sock_err, (int)g_tcp_bind_err, (int)g_map_3d, (int)g_ai_open, (int)s_ai_task_state, (int)s_ai_task_pct, g_ai_page_idx, (int)g_nav_init_stage, (unsigned)Application::GetInstance().GetAudioService().GetOpusStackHwmBytes(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), tf_f);
         if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;
@@ -7476,9 +7472,10 @@ static void process_request(int fd, const char* req, int req_len) {
             nav_panel_ble_music(mt, ma, "", mplay != 0, nullptr);
         }
         if (mopen_q == 1) {
+            // 明确 open=1 请求（APP 手动推送按钮）视为用户主动打开，不自动跟随后续心跳
             g_music_snooze = false;
-            g_music_auto = (g_music_title[0] != '\0');
-            g_music_manual = (g_music_title[0] == '\0');
+            g_music_auto = false;
+            g_music_manual = true;
             g_music_open = true;
             g_music_dirty = true;
             nav_tf_yield_to_phone();
@@ -7615,12 +7612,14 @@ static void process_request(int fd, const char* req, int req_len) {
         d.manual = true;
         d.fresh  = true;
         d.stamp_ms = now_ms();
+        s_nav_manual_open = true;
         nav_set(d);
         if (d.stop) clear_map_scene();
         ESP_LOGI(TAG, "http GET /start turn=%s dist=%d", d.turn, d.dist);
     } else if (strncmp(req, "GET /stop", 9) == 0) {
         NavData d;
         memset(&d, 0, sizeof(d));
+        s_nav_manual_open = false;
         clear_map_scene();
         nav_set(d);
         ESP_LOGI(TAG, "http GET /stop");
@@ -7923,53 +7922,10 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
     }
     g_music_dirty = true;
     g_music_last_ms = now_ms();
-    // 免打扰状态机（媒体会话与界面解耦）：
-    // - 叉掉/回桌面/切应用置 g_music_snooze=true，同一首歌内歌词/进度心跳刷新不再弹窗；
-    // - 「非播放 -> 播放」且首次播放或暂停持续 >=1200ms 的真实播放边沿清免打扰并唤醒；
-    // - 切到新歌（非空新歌名 !same_title）同样清免打扰并自动跟随一次，根治「切歌后永不唤醒」。
-    static bool s_was_playing = false;
-    static bool s_ever_played = false;
-    static uint32_t s_pause_start_ms = 0;
-    uint32_t m_now = now_ms();
-    bool has_title = (g_music_title[0] != '\0');
-    bool song_changed = (has_title && !same_title);
-    if (playing && !s_was_playing) {
-        bool long_pause = (s_pause_start_ms > 0 && (uint32_t)(m_now - s_pause_start_ms) >= 1200u);
-        if (!s_ever_played || long_pause) {
-            g_music_snooze = false;
-            g_music_auto = has_title;
-        }
-    }
-    if (!playing) {
-        if (s_was_playing || s_pause_start_ms == 0) s_pause_start_ms = m_now;
-    } else {
-        s_pause_start_ms = 0;
-        s_ever_played = true;
-    }
-    s_was_playing = playing;
-    if (song_changed) {
-        g_music_snooze = false;
-        g_music_auto = true;
-    }
-    if (playing && has_title && !g_music_snooze) {
-        // 手机持续播放中（无 pause->play 边沿、非切歌）时，WiFi 10s 心跳也应自愈唤起音乐页（仅显示，不碰副屏喇叭）
-        g_music_auto = true;
-    }
-
-    if (!has_title) {
-        g_music_auto = false;
-        if (!g_music_manual) g_music_open = false;
-    } else if (!g_music_snooze && g_music_open) {
-        g_music_auto = true;
-    } else if (g_music_snooze) {
-        g_music_auto = false;
-    }
-    // 用户主动回桌面后，手机播放/切歌/10s心跳只更新元数据，不再自动唤起音乐页
-    if (s_home_latch_ms != 0) {
-        g_music_snooze = true;
-        g_music_auto = false;
-        g_music_open = false;
-    }
+    // 用户铁律：音乐绝不自动唤醒——手机推送/心跳/切歌/暂停后恢复播放只更新歌名歌词封面元数据，
+    // 绝不改 g_music_manual / g_music_snooze / g_music_open，只有用户手动打开（g_music_manual=true）才显示音乐页。
+    g_music_auto = false;
+    if (!g_music_manual && g_music_open) g_music_open = false;
     ESP_LOGI(TAG, "music: %s - %s playing=%d cover=%d",
              g_music_title, g_music_artist, (int)g_music_playing, (int)g_music_has_cover);
 }
@@ -9814,7 +9770,7 @@ static void open_ai_page(void) {
     g_ai_open = true;
     if (!s_ai_touch_task_on.load()) {
         s_ai_touch_task_on.store(true);
-        if (xTaskCreate(ai_touch_gesture_task, "ai_touch", 3072, nullptr, 4, nullptr) != pdPASS) {
+        if (xTaskCreateWithCaps(ai_touch_gesture_task, "ai_touch", 4096, nullptr, 4, nullptr, MALLOC_CAP_SPIRAM) != pdPASS) {
             s_ai_touch_task_on.store(false);
         }
     }
@@ -11517,6 +11473,7 @@ static void launch_app_by_index(int slot) {
     case 3: { // 导航
         close_music_now();
         g_home_lch_mode = true;
+        s_nav_manual_open = true;
         NavData d;
         memset(&d, 0, sizeof(d));
         strcpy(d.turn, "straight");
@@ -11686,7 +11643,7 @@ static void nav_ui_watchdog_task(void* arg) {
 static void nav_tcp_init_check_task(void* /*arg*/) {
     for (int i = 0; i < 30; ++i) {
         if (g_tcp_created) break;
-        if (xTaskCreate(nav_tcp_task, "nav_tcp", 6144, nullptr, 5, nullptr) == pdPASS) {
+        if (xTaskCreateWithCaps(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr, MALLOC_CAP_SPIRAM) == pdPASS) {
             g_tcp_created = 2;
             break;
         }
@@ -11706,7 +11663,7 @@ static bool board_has_wifi_ip(void) {
 
 static void start_nav_tcp_once(void) {
     if (g_tcp_created > 0) return;
-    BaseType_t ok = xTaskCreate(nav_tcp_task, "nav_tcp", 6144, nullptr, 5, nullptr);
+    BaseType_t ok = xTaskCreateWithCaps(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr, MALLOC_CAP_SPIRAM);
     if (ok == pdPASS) g_tcp_created = 3;
     else {
         ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
@@ -12130,7 +12087,7 @@ static void nav_net_bootstrap_task(void* /*arg*/) {
         s_lw_started = true;
         BaseType_t lw_ok = xTaskCreateWithCaps(nav_loc_weather_task, "loc_wx", 16384, nullptr, 3, nullptr, MALLOC_CAP_SPIRAM);
         if (lw_ok != pdPASS) ESP_LOGW(TAG, "loc_wx task create failed");
-        if (xTaskCreate(nav_lan_discover_task, "lan_disc", 4096, nullptr, 3, nullptr) != pdPASS) {
+        if (xTaskCreateWithCaps(nav_lan_discover_task, "lan_disc", 6144, nullptr, 3, nullptr, MALLOC_CAP_SPIRAM) != pdPASS) {
             ESP_LOGW(TAG, "lan_disc task create failed");
         }
     }
@@ -12326,6 +12283,7 @@ void nav_panel_init(void) {
             d.fresh = true;
             d.phone_data = false;
             d.stamp_ms = now_ms();
+            s_nav_manual_open = true; // 用户语音明确“打开导航”属于主动命令
             clear_map_scene();
             g_zoom = 1.0f;
             g_pan_x = 0.0f;
@@ -12342,6 +12300,7 @@ void nav_panel_init(void) {
         [](const PropertyList&) -> ReturnValue {
             NavData d;
             memset(&d, 0, sizeof(d));
+            s_nav_manual_open = false;
             clear_map_scene();
             nav_set(d);
             ESP_LOGI(TAG, "nav: mcp stop");
@@ -12353,7 +12312,7 @@ void nav_panel_init(void) {
     g_nav_init_stage = 4;
     // HTTP 服务延后到 WiFi 拿到 IP 后由 net_bootstrap 拉起，避免启动期占用内部 SRAM 栈挤占 WiFi/BLE
     g_nav_init_done = 1;
-    xTaskCreate(nav_net_bootstrap_task, "nav_net_boot", 4096, nullptr, 5, nullptr);
+    xTaskCreateWithCaps(nav_net_bootstrap_task, "nav_net_boot", 12288, nullptr, 5, nullptr, MALLOC_CAP_SPIRAM);
     nav_diag_mark(24, 0);
     nav_tf_init();
     nav_diag_mark(25, 0);
