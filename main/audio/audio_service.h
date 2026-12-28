@@ -117,6 +117,11 @@ public:
     ~AudioService();
 
     void Initialize(AudioCodec* codec);
+    uint32_t GetOpusStackHwmBytes() {
+        return opus_codec_task_handle_
+                   ? (uint32_t)(uxTaskGetStackHighWaterMark(opus_codec_task_handle_) * sizeof(StackType_t))
+                   : 0;
+    }
     void Start();
     void Stop();
     void EncodeWakeWord();

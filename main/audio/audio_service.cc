@@ -162,16 +162,16 @@ void AudioService::Start() {
 #endif
 
     /* Start the opus codec task
-       v41.55 P0：板端 coredump 实证「A stack overflow in task opus_codec」——
-       喊「探路先锋」进入 listening 后 Opus 编解码触发栈溢出整机重启。
-       原 PSRAM 48KB 不足、内部回退仅 8KB 必崩；加大到 96KB PSRAM / 32KB 内部兜底。 */
-    BaseType_t opus_ok = xTaskCreateWithCaps(
+       v41.56 P0：v41.55 coredump 实证 PSRAM 96KB 栈仍报 stack overflow——
+       崩溃时 SP=0x3c687360（距栈顶仅 ~3KB，0xa5a5a5a5 填充仍在），证明是 PSRAM 栈底金丝雀被外部越界写坏，
+       而非 96KB 自身栈深度耗尽。改放内部 SRAM 48KB 主栈 + 32KB 兜底，彻底脱离 PSRAM 堆邻接踩踏。 */
+    BaseType_t opus_ok = xTaskCreate(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
             audio_service->OpusCodecTask();
             vTaskDelete(NULL);
         },
-        "opus_codec", 98304, this, 2, &opus_codec_task_handle_, MALLOC_CAP_SPIRAM);
+        "opus_codec", 49152, this, 2, &opus_codec_task_handle_);
     if (opus_ok != pdPASS) {
         xTaskCreate(
             [](void* arg) {
