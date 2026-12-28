@@ -162,16 +162,16 @@ void AudioService::Start() {
 #endif
 
     /* Start the opus codec task
-       v41.57 P0：实测 HWM 峰值仅用 ~7.9KB（48KB 栈剩余 41244B）。PSRAM 96KB 栈虽够大仍被邻接越界踩坏金丝雀；
-       但 48KB 内部栈又挤爆内部 SRAM（free sram 最低 3.2KB，esp-aes 分配失败导致小智 OTA/TLS 连接失败）。
-       折中：20KB 内部 SRAM 主栈（峰值 2.5 倍余量，不受 PSRAM 堆越界影响）+ 16KB 内部兜底。 */
+       v41.60 实测修正：20KB 内部栈在真实语音编解码后 opus_hwm 掉到 364 字节（峰值用 ~20.1KB，濒临栈溢出）。
+       主栈上调至 25600B（25KB 内部 SRAM，余量约 5.4KB），保持内部 SRAM（不放 PSRAM，避免邻接越界踩栈），
+       兜底 20480B。相对 48KB 方案只多占 5KB 内部内存，不会重演 v41.56 int_free 枯竭导致 TLS/esp-aes 失败。 */
     BaseType_t opus_ok = xTaskCreate(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
             audio_service->OpusCodecTask();
             vTaskDelete(NULL);
         },
-        "opus_codec", 20480, this, 2, &opus_codec_task_handle_);
+        "opus_codec", 25600, this, 2, &opus_codec_task_handle_);
     if (opus_ok != pdPASS) {
         xTaskCreate(
             [](void* arg) {
@@ -179,7 +179,7 @@ void AudioService::Start() {
                 audio_service->OpusCodecTask();
                 vTaskDelete(NULL);
             },
-            "opus_codec", 16384, this, 2, &opus_codec_task_handle_);
+            "opus_codec", 20480, this, 2, &opus_codec_task_handle_);
     }
 }
 

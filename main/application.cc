@@ -1118,20 +1118,13 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     }
 
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
-#if CONFIG_SEND_WAKE_WORD_DATA
-    // Encode and send the wake word data to the server
-    while (auto packet = audio_service_.PopWakeWordPacket()) {
-        protocol_->SendAudio(std::move(packet));
-    }
-    // Set the chat state to wake word detected
-    protocol_->SendWakeWordDetected(wake_word);
-    SetListeningMode(GetDefaultListeningMode());
-#else
-    // Set flag to play popup sound after state changes to listening
-    // (PlaySound here would be cleared by ResetDecoder in EnableVoiceProcessing)
+    // v41.60 死锁根因定案：本固件 EncodeWakeWord() 已停用（见 BeginWakeWordInvoke 注释），
+    // 若继续走 CONFIG_SEND_WAKE_WORD_DATA 分支调用 PopWakeWordPacket()，
+    // CustomWakeWord::GetWakeWordOpus 会在 wake_word_cv_.wait 上无限期等待永不到达的编码结果，
+    // 导致主任务永久阻塞在 connecting（屏幕一直「连接中」，任何 Start/Stop 事件均无法处理）。
+    // 固定采用官方 #else 路径：不进阻塞取包循环，直接置提示音标志并同步切换到 listening 实时上传语音。
     play_popup_on_listening_ = true;
     SetListeningMode(GetDefaultListeningMode());
-#endif
 }
 
 void Application::HandleStateChangedEvent() {
