@@ -196,7 +196,7 @@ static lv_obj_t* g_ai_back_btn = nullptr;
 static lv_obj_t* g_ai_refresh_btn = nullptr;
 static lv_obj_t* g_ai_test_btn = nullptr;
 static lv_obj_t* g_lch_loc_pill = nullptr;
-static char g_ai_url[160] = "http://192.168.88.51:8767/api/summary"; // 8765 被 Windows 保留端口锁定，改用 8767
+static char g_ai_url[160] = "http://192.168.88.51:8767/api/summary"; // 默认地址；实际由 NVS / 局域网 UDP 自动发现覆盖（v41.55）
 static uint32_t g_ai_test_until_ms = 0;
 // AI 任务页（0=用量总览 1=任务进行；参考 dust365/claude_claw 的 Approval/Stop 状态机）
 static lv_obj_t* g_ai_task_layer = nullptr;
@@ -311,6 +311,11 @@ static void ensure_theme_loaded(void) {
     if (s_loaded) return;
     s_loaded = true;
     Settings st("nav_ui", false);
+    // v41.55 局域网自动发现：恢复上次已发现的电脑 8767 服务地址，换 WiFi 无需重编固件
+    std::string saved_ai_url = st.GetString("ai_url", "");
+    if (saved_ai_url.rfind("http://", 0) == 0 && saved_ai_url.size() < sizeof(g_ai_url)) {
+        snprintf(g_ai_url, sizeof(g_ai_url), "%s", saved_ai_url.c_str());
+    }
     // 曜石黑微光为全局唯一 UI 底色：忽略旧 NVS 残留的 light=1（曾导致深色玻璃底上白字翻黑不可见）
     g_ui_light = false;
     if (st.GetInt("pal_ver", 0) < 3 || st.GetInt("light", 0) != 0) {
@@ -365,6 +370,12 @@ struct MapArea {
     int16_t dy[MAP_MAX_APOLY];
 };
 
+static const int MAP_MAX_FAVS = 8;
+struct MapFav {
+    char n[18];                // 收藏点名称（手机下发，副屏仅显示图钉）
+    int16_t x, y;              // 相对自车东/北米，与路线/道路同坐标系
+};
+
 struct MapScene {
     uint32_t rev;
     bool has_data;
@@ -377,6 +388,8 @@ struct MapScene {
     int16_t route_n;
     int16_t rx[MAP_MAX_ROUTE];
     int16_t ry[MAP_MAX_ROUTE];
+    uint8_t fav_cnt;           // v41.55 副屏收藏点标记
+    MapFav favs[MAP_MAX_FAVS];
 };
 
 static NavData      g_nav;
@@ -892,6 +905,9 @@ static uint32_t s_alt_cache_ms = 0;
 static bool s_alt_cache_ok = false;
 static volatile int s_wx_elev_m = 0;
 static volatile bool s_wx_elev_ok = false;
+static uint32_t s_wx_elev_ms = 0;
+static float s_wx_elev_lat = 0.0f;
+static float s_wx_elev_lon = 0.0f;
 
 static void nav_set(const NavData& d) {
     if (g_nav_mux) {
@@ -2106,6 +2122,45 @@ static void draw_dest_beacon_3d(lv_layer_t* layer, const Cam3DPersp& cam, float 
     draw_dest_symbol_2d(layer, tx, ty, r, P);
 }
 
+// v41.55 收藏点图钉（2D）：琥珀色发光图钉，名字编辑与导航反推仍在手机 APP 完成
+static void draw_fav_markers_2d(lv_layer_t* layer, float bx, float by, float ch, float sh,
+                                float ppm, float ax, float ay, float lw, float lh) {
+    if (!g_map || g_map->fav_cnt == 0) return;
+    for (int i = 0; i < g_map->fav_cnt; i++) {
+        const MapFav& f = g_map->favs[i];
+        float sx = bx + ((float)f.x * ch - (float)f.y * sh) * ppm;
+        float sy = by - ((float)f.x * sh + (float)f.y * ch) * ppm;
+        if (sx < ax + 6 || sx > ax + lw - 6 || sy < ay + 6 || sy > ay + lh - 6) continue;
+        map_ring(layer, sx, sy, 13.0f, 2, MC_AMBER, LV_OPA_60);
+        map_disc(layer, 0x0B1018u, LV_OPA_COVER, sx, sy, 9.0f);
+        map_disc(layer, MC_AMBER, LV_OPA_COVER, sx, sy, 6.0f);
+        map_disc(layer, 0xFFFFFFu, LV_OPA_COVER, sx, sy, 2.5f);
+    }
+}
+
+// v41.55 收藏点图钉（3D）：地面光环 + 琥珀色立杆 + 悬浮标记
+static void draw_fav_markers_3d(lv_layer_t* layer, const Cam3DPersp& cam, float top_lim) {
+    if (!g_map || g_map->fav_cnt == 0) return;
+    for (int i = 0; i < g_map->fav_cnt; i++) {
+        const MapFav& f = g_map->favs[i];
+        float crx, cry, gx, gy, gs, tx, ty, ts;
+        cam.toCam((float)f.x, (float)f.y, crx, cry);
+        if (!cam.projectRxRy(crx, cry, 0.0f, gx, gy, gs) || gy < top_lim) continue;
+        cam.toCam((float)f.x, (float)f.y, crx, cry);
+        if (!cam.projectRxRy(crx, cry, 20.0f, tx, ty, ts)) continue;
+        if (ty < top_lim - 8.0f) continue;
+        map_ring(layer, gx, gy, 8.0f * gs, 2, MC_AMBER, LV_OPA_60);
+        map_line_seg(layer, 0x0B1018u, LV_OPA_80, 4, gx, gy, tx, ty);
+        map_line_seg(layer, MC_AMBER, LV_OPA_COVER, 2, gx, gy, tx, ty);
+        float r = 8.0f * ts;
+        if (r < 7.0f) r = 7.0f;
+        if (r > 16.0f) r = 16.0f;
+        map_disc(layer, 0x0B1018u, LV_OPA_COVER, tx, ty, r + 1.5f);
+        map_disc(layer, MC_AMBER, LV_OPA_COVER, tx, ty, r);
+        map_disc(layer, 0xFFFFFFu, LV_OPA_COVER, tx, ty, r * 0.38f);
+    }
+}
+
 // 雷达扫掠扇面（借鉴 DragonRadar / RadarEffects：4 秒一圈旋转波束 + 同心距离环）
 static void draw_radar_sweep_2d(lv_layer_t* layer, const lv_area_t& area, const MapPreset& P, float cx, float cy) {
     float ang = fmodf((float)((uint32_t)now_ms() % 4000u) * 0.09f, 360.0f);
@@ -2339,6 +2394,7 @@ static void draw_map_3d_scene(lv_layer_t* layer, const lv_area_t& area, const Ma
         float sx, sy, ps;
         draw_dest_beacon_3d(layer, cam, (float)g_map->rx[g_map->route_n - 1], (float)g_map->ry[g_map->route_n - 1], P,
                             (float)ay + MAP_3D_TOP_Y + 8.0f);
+        draw_fav_markers_3d(layer, cam, (float)ay + MAP_3D_TOP_Y + 8.0f);
         if (g_nav.phone_data && g_nav.dist > 8) {
             float me = 0.0f, mn = 0.0f;
             if (route_point_at_dist(g_map, cut, (float)g_nav.dist, me, mn)) {
@@ -2597,6 +2653,7 @@ static void on_map_draw(lv_event_t* e) {
 
     // 3) 自车定位：带前向光束与白描边的导航蓝箭头
     draw_nav_car_blip(layer, bx, by, rad, g_north_up, P);
+    draw_fav_markers_2d(layer, bx, by, ch, sh, ppm, ax, ay, lw, lh);
 
     draw_perimeter_ring(layer, area, P, (int)g_nav.progress);
     draw_lane_bar_overlay(layer, area, P);
@@ -4403,7 +4460,7 @@ static void update_nav_widgets(const NavData& d) {
     static char last_alt[24] = "", last_tmp[24] = "";
     char ab[24], tb[24];
     bool alt_approx = false;
-    if (d.phone_data) {
+    if (d.phone_data && d.alt > -150 && d.alt < 9000) {
         snprintf(ab, sizeof(ab), "%dm", d.alt);
     } else {
         int da = 0; bool ap = false;
@@ -6096,6 +6153,43 @@ static void parse_map_json(const char* body) {
         g_map->area_cnt = (uint8_t)area_cnt;
     }
 
+    // v41.55 收藏点标记：[{"n":"公司","x":120,"y":-45}, ...]（相对自车东/北米）
+    if (json_has_key(body, "favs")) {
+        const char* fp = find_val(body, "favs");
+        int fc = 0;
+        if (fp && *fp == '[') {
+            const char* p = fp + 1;
+            while (fc < MAP_MAX_FAVS) {
+                const char* obj = strchr(p, '{');
+                if (!obj) break;
+                const char* close = strchr(obj, '}');
+                if (!close) break;
+                const char* nx = strstr(obj, "\"n\"");
+                const char* xx = strstr(obj, "\"x\"");
+                const char* yy = strstr(obj, "\"y\"");
+                if (nx && xx && yy && nx < close && xx < close && yy < close) {
+                    const char* col = strchr(nx, ':');
+                    const char* q0 = col ? strchr(col + 1, '"') : nullptr;
+                    const char* q1 = q0 ? strchr(q0 + 1, '"') : nullptr;
+                    const char* xc = strchr(xx, ':');
+                    const char* yc = strchr(yy, ':');
+                    if (q0 && q1 && q1 < close && xc && yc) {
+                        int len = (int)(q1 - q0 - 1);
+                        if (len < 0) len = 0;
+                        if (len >= (int)sizeof(g_map->favs[fc].n)) len = (int)sizeof(g_map->favs[fc].n) - 1;
+                        memcpy(g_map->favs[fc].n, q0 + 1, (size_t)len);
+                        g_map->favs[fc].n[len] = '\0';
+                        g_map->favs[fc].x = (int16_t)atoi(xc + 1);
+                        g_map->favs[fc].y = (int16_t)atoi(yc + 1);
+                        fc++;
+                    }
+                }
+                p = close + 1;
+            }
+        }
+        g_map->fav_cnt = (uint8_t)fc;
+    }
+
     g_map->has_data = (g_map->road_cnt > 0 || g_map->route_n >= 2 || g_map->area_cnt > 0);
     g_map->rev++;
     xSemaphoreGive(g_map_mux);
@@ -6258,6 +6352,23 @@ static void parse_weather_json(const char* body) {
     utf8_trim_partial(nw.alert_text);
     utf8_trim_partial(nw.loc);
     utf8_trim_partial(nw.lmk);
+    // 天气同源海拔与经纬度：APP 计算天气所用的坐标与 Open-Meteo 地形海拔一起下发，杜绝地名与海拔来自两地
+    {
+        int welev = json_get_int(wp, "welev", -99999);
+        float wlat = json_get_float(wp, "wlat", 0.0f);
+        float wlon = json_get_float(wp, "wlon", 0.0f);
+        if (welev > -1000 && welev < 9000) {
+            s_wx_elev_m = welev;
+            s_wx_elev_ok = true;
+            s_wx_elev_ms = now_ms();
+            s_wx_elev_lat = wlat;
+            s_wx_elev_lon = wlon;
+        }
+        if ((wlat != 0.0f || wlon != 0.0f) && wlat > -85.0f && wlat < 85.0f && wlon > -180.0f && wlon < 180.0f) {
+            s_self_lat = wlat;
+            s_self_lon = wlon;
+        }
+    }
     note_app_loc_if_valid(nw.loc, nw.lmk);
     preserve_w_loc_lmk(nw);
     commit_weather_state(nw);
@@ -6280,7 +6391,7 @@ static void handle_nav_json(const char* body) {
         json_get_str(body, "road", d.road, sizeof(d.road));
         json_get_str(body, "eta",  d.eta,  sizeof(d.eta));
         d.dist     = json_get_int(body, "dist", 0);
-        d.alt      = json_get_int(body, "alt", 0);
+        d.alt      = json_has_key(body, "alt") ? json_get_int(body, "alt", 0) : -9999;
         d.speed    = json_get_int(body, "speed", 0);
         d.temp     = json_get_int(body, "temp", 0);
         d.has_temp = json_has_key(body, "temp");
@@ -6897,7 +7008,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.54\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.55\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -7095,7 +7206,11 @@ static void process_request(int fd, const char* req, int req_len) {
     if (strncmp(req, "GET /aiconfig", 13) == 0) {
         char u[160];
         if (query_param(req, "url", u, sizeof(u)) && u[0]) {
-            if (strncmp(u, "http://", 7) == 0) snprintf(g_ai_url, sizeof(g_ai_url), "%.159s", u);
+            if (strncmp(u, "http://", 7) == 0) {
+                snprintf(g_ai_url, sizeof(g_ai_url), "%.159s", u);
+                Settings st("nav_ui", true);
+                st.SetString("ai_url", g_ai_url);
+            }
         }
         int opn = query_int(req, "open", 0);
         if (opn == 1) g_req_lch_app.store(5);
@@ -11600,6 +11715,76 @@ static void start_nav_tcp_once(void) {
     }
 }
 
+// ---- v41.55 局域网服务自动发现（换 WiFi / 换电脑无需改固件）----
+// UDP 8769：板子应答电脑/APP 的 "NAV_DISCOVER" -> "NAV_BOARD=http://<板IP>:8080"
+// UDP 8768：板子每 20s 广播 "NAV_DISCOVER"，电脑端回 "NAV_SERVICE=http://<电脑IP>:8767/api/summary"
+static void nav_lan_discover_task(void* /*arg*/) {
+    while (!board_has_wifi_ip()) vTaskDelay(pdMS_TO_TICKS(1500));
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) { vTaskDelete(nullptr); return; }
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
+    struct timeval tv = {0, 500000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in me;
+    memset(&me, 0, sizeof(me));
+    me.sin_family = AF_INET;
+    me.sin_addr.s_addr = htonl(INADDR_ANY);
+    me.sin_port = htons(8769);
+    if (bind(fd, (struct sockaddr*)&me, sizeof(me)) != 0) { close(fd); vTaskDelete(nullptr); return; }
+
+    struct sockaddr_in bcast;
+    memset(&bcast, 0, sizeof(bcast));
+    bcast.sin_family = AF_INET;
+    bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    bcast.sin_port = htons(8768);
+
+    uint32_t last_send = 0;
+    while (true) {
+        uint32_t now = now_ms();
+        if (last_send == 0 || now - last_send >= 20000u) {
+            last_send = now;
+            const char* q = "NAV_DISCOVER";
+            ssize_t sr = sendto(fd, q, strlen(q), 0, (struct sockaddr*)&bcast, sizeof(bcast));
+            (void)sr;
+        }
+        struct sockaddr_in from;
+        socklen_t flen = sizeof(from);
+        char buf[256];
+        int len = recvfrom(fd, buf, sizeof(buf) - 1, 0, (struct sockaddr*)&from, &flen);
+        if (len <= 0) continue;
+        buf[len] = '\0';
+        if (strncmp(buf, "NAV_DISCOVER", 12) == 0) {
+            esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+            esp_netif_ip_info_t ipinfo;
+            if (netif && esp_netif_get_ip_info(netif, &ipinfo) == ESP_OK && ipinfo.ip.addr != 0) {
+                char rep[160];
+                uint32_t a = (uint32_t)ipinfo.ip.addr;
+                int n = snprintf(rep, sizeof(rep), "NAV_BOARD=http://%u.%u.%u.%u:8080",
+                                 (unsigned)(a & 0xFF), (unsigned)((a >> 8) & 0xFF),
+                                 (unsigned)((a >> 16) & 0xFF), (unsigned)((a >> 24) & 0xFF));
+                if (n > 0 && n < (int)sizeof(rep)) {
+                    ssize_t rr = sendto(fd, rep, n, 0, (struct sockaddr*)&from, sizeof(from));
+                    (void)rr;
+                }
+            }
+        } else if (strncmp(buf, "NAV_SERVICE=", 12) == 0) {
+            char u[160];
+            int n = snprintf(u, sizeof(u), "%.159s", buf + 12);
+            while (n > 0 && (u[n - 1] == '\n' || u[n - 1] == '\r' || u[n - 1] == ' ' || u[n - 1] == '\t')) u[--n] = '\0';
+            if (n > 10 && strncmp(u, "http://", 7) == 0 && strcmp(g_ai_url, u) != 0) {
+                snprintf(g_ai_url, sizeof(g_ai_url), "%s", u);
+                Settings st("nav_ui", true);
+                st.SetString("ai_url", g_ai_url);
+                ESP_LOGI(TAG, "lan discover: ai_url -> %s", g_ai_url);
+            }
+            last_send = now_ms() - 19000u;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
 static wifi_ap_record_t s_rescue_aps[32];
 static wifi_config_t s_rescue_cfg;
 
@@ -11712,8 +11897,11 @@ static bool board_ip_geolocate(bool apply_loc, char* city_out, size_t city_cap) 
     }
     size_t L = strlen(city);
     if (L > 6 && L >= 3 && strcmp(city + L - 3, "市") == 0) city[L - 3] = '\0'; // 成都市->成都
-    s_self_lat = lat;
-    s_self_lon = lon;
+    // apply=false（手机 APP 地名权威）时绝不覆盖 s_self_lat/lon，防止地名取手机、坐标/海拔却取 IP 的两地拼接
+    if (apply_loc || (s_self_lat == 0.0f && s_self_lon == 0.0f)) {
+        s_self_lat = lat;
+        s_self_lon = lon;
+    }
     if (city_out && city_cap > 0) { snprintf(city_out, city_cap, "%s", city); }
     if (apply_loc) {
         portENTER_CRITICAL(&g_w_lock);
@@ -11752,9 +11940,9 @@ static void wmo_to_cond_icon(int code, bool is_day, const char** cond_out, int* 
     *cond_out = c; *icon_out = ic;
 }
 
-// 手机 APP 推送天气时不覆盖其天气/地名，仅独立补拉一次地形海拔，保证首页海拔始终有值
+// 手机 APP 推送天气时不覆盖其天气/地名，仅按当前经纬度补拉地形海拔（坐标移动或超 30 分钟允许重拉）
 static void board_self_elevation_fetch(float lat, float lon) {
-    if (s_wx_elev_ok || (lat == 0.0f && lon == 0.0f)) return;
+    if (lat == 0.0f && lon == 0.0f) return;
     char url[384];
     snprintf(url, sizeof(url),
              "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m&forecast_days=1",
@@ -11765,7 +11953,10 @@ static void board_self_elevation_fetch(float lat, float lon) {
     if (elev_f > -1000.0f && elev_f < 9000.0f) {
         s_wx_elev_m = (int)lroundf(elev_f);
         s_wx_elev_ok = true;
-        ESP_LOGI(TAG, "elev-only ok: %d m", s_wx_elev_m);
+        s_wx_elev_ms = now_ms();
+        s_wx_elev_lat = lat;
+        s_wx_elev_lon = lon;
+        ESP_LOGI(TAG, "elev-only ok: %d m (%.4f,%.4f)", s_wx_elev_m, lat, lon);
     }
     heap_caps_free(body);
 }
@@ -11803,6 +11994,9 @@ static bool board_self_weather_fetch(float lat, float lon) {
         if (elev_f > -1000.0f && elev_f < 9000.0f) {
             s_wx_elev_m = (int)lroundf(elev_f);
             s_wx_elev_ok = true;
+            s_wx_elev_ms = now_ms();
+            s_wx_elev_lat = lat;
+            s_wx_elev_lon = lon;
         }
     }
     heap_caps_free(body);
@@ -11909,7 +12103,12 @@ static void nav_loc_weather_task(void* /*arg*/) {
         }
 
         now = now_ms();
-        if (!s_wx_elev_ok && (s_self_lat != 0.0f || s_self_lon != 0.0f)
+        bool elev_moved = (s_wx_elev_lat != 0.0f || s_wx_elev_lon != 0.0f)
+            && (fabsf(s_self_lat - s_wx_elev_lat) > 0.02f || fabsf(s_self_lon - s_wx_elev_lon) > 0.02f);
+        bool elev_stale = !s_wx_elev_ok || elev_moved || (s_wx_elev_ms != 0 && now - s_wx_elev_ms > 30 * 60 * 1000u);
+        // 手机刚推过天气海拔（10分钟内）时以手机同源海拔为准，板端不另拉 IP 地形海拔
+        bool app_elev_fresh = (s_wx_elev_ms != 0 && now - s_wx_elev_ms < 10 * 60 * 1000u && app_fresh);
+        if (elev_stale && !app_elev_fresh && (s_self_lat != 0.0f || s_self_lon != 0.0f)
             && (last_elev_try == 0 || now - last_elev_try > 120000u || force)) {
             last_elev_try = now;
             board_self_elevation_fetch(s_self_lat, s_self_lon);
@@ -11931,6 +12130,9 @@ static void nav_net_bootstrap_task(void* /*arg*/) {
         s_lw_started = true;
         BaseType_t lw_ok = xTaskCreateWithCaps(nav_loc_weather_task, "loc_wx", 16384, nullptr, 3, nullptr, MALLOC_CAP_SPIRAM);
         if (lw_ok != pdPASS) ESP_LOGW(TAG, "loc_wx task create failed");
+        if (xTaskCreate(nav_lan_discover_task, "lan_disc", 4096, nullptr, 3, nullptr) != pdPASS) {
+            ESP_LOGW(TAG, "lan_disc task create failed");
+        }
     }
     uint32_t down_ms = 0;
     uint32_t last_ms = now_ms();
