@@ -63,6 +63,8 @@ static uint16_t s_rx_len = 0;
 static uint16_t s_rx_used = 0;
 static uint32_t s_rx_last_ms = 0;
 
+static volatile uint32_t s_last_evt_tx_ms = 0; // v41.65 非心跳主动发包时间戳（决定心跳 1s 还是 4s）
+static volatile bool s_app_active = true;  // v41.65 手机 APP 是否前台/活跃（BLE 0x28 通知，默认活跃保持兼容）
 static volatile uint32_t s_crc_err = 0;
 static volatile uint32_t s_msg_ok = 0;
 static volatile uint32_t s_last_rx_ms = 0;
@@ -110,6 +112,7 @@ static void ble_send_small(uint8_t type, const uint8_t* payload, uint16_t plen) 
         xSemaphoreGiveRecursive(s_ble_tx_mtx);
         return;
     }
+    if (type != 0x02) s_last_evt_tx_ms = now_ms_ble();
     uint8_t frame[12 + 64 + 2];
     int max_frame = (int)s_mtu - 3;
     if (max_frame > 512) max_frame = 512;
@@ -145,6 +148,7 @@ extern "C" void nav_panel_ble_diag_query(void);
 extern "C" void nav_panel_ble_mem_query(void);
 extern "C" void nav_panel_ble_trace_query(void);
 extern "C" void nav_panel_ble_radio_cmd(const uint8_t* p, int len);
+extern "C" void nav_panel_ble_ai_query(void);
 static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
     s_msg_ok = s_msg_ok + 1;
     s_last_rx_ms = now_ms_ble();
@@ -163,6 +167,10 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
     if (type == 0x1E) { nav_panel_ble_mem_query(); return; }
     if (type == 0x1F) { nav_panel_ble_trace_query(); return; }
     if (type == 0x26) { nav_panel_ble_radio_cmd(p, (int)len); return; } // v41.63 收音机 BLE 控制
+    if (type == 0x28) { // v41.65 手机 APP 活跃状态：[active]，空闲时板端心跳降到 4 秒省电
+        if (len >= 1) s_app_active = (p[0] != 0);
+        return;
+    }
 
     if (type == 0x10) {
         // Snapshot: 固定 16B 头 + road_len 字节 UTF-8
@@ -349,6 +357,7 @@ static void ble_send_chunked(uint8_t type, const uint8_t* payload, uint16_t plen
         xSemaphoreGiveRecursive(s_ble_tx_mtx);
         return;
     }
+    s_last_evt_tx_ms = now_ms_ble();
     int max_frame = (int)s_mtu - 3;
     if (max_frame > 512) max_frame = 512;
     if (max_frame < 20) max_frame = 20;
@@ -404,6 +413,18 @@ void nav_ble_send_mem_payload(const uint8_t* p, uint16_t len) {
 
 void nav_ble_send_trace_payload(const uint8_t* p, uint16_t len) {
     ble_send_small(0x1F, p, len);
+}
+
+// v41.65 省电事件通道：AI 待确认/完成时主动 Notify 手机（0x27），手机收到才去拉 /aistate，替代 2 秒常驻轮询
+void nav_ble_send_ai_alert(uint8_t state, uint32_t seq, uint8_t pct) {
+    uint8_t b[6];
+    b[0] = state;
+    b[1] = pct;
+    b[2] = (uint8_t)(seq & 0xff);
+    b[3] = (uint8_t)((seq >> 8) & 0xff);
+    b[4] = (uint8_t)((seq >> 16) & 0xff);
+    b[5] = (uint8_t)((seq >> 24) & 0xff);
+    ble_send_small(0x27, b, 6);
 }
 
 void nav_ble_handle_music_payload(const uint8_t* p, int len) {
@@ -572,6 +593,7 @@ static int gap_event_cb(struct ble_gap_event* event, void* arg) {
                 if (s_tx_subscribed) {
                     uint8_t hb[3] = {1, (uint8_t)(s_conn_handle != BLE_HS_CONN_HANDLE_NONE), 2};
                     ble_send_small(0x02, hb, 3);
+                    nav_panel_ble_ai_query(); // v41.65 订阅/重连时补发未处理的 AI 待确认/完成事件，防断线漏推
                 }
             }
             break;
@@ -658,8 +680,13 @@ static void nimble_host_task(void* param) {
 
 static void heartbeat_task(void* arg) {
     (void)arg;
-    while (true) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+    for (;;) {
+        // v41.65 省电：手机 APP 活跃/近期有收发时 1 秒心跳；APP 退后台且空闲时降到 4 秒，减少手机 CPU 唤醒
+        uint32_t hnow = now_ms_ble();
+        bool active = s_app_active
+                   || (s_last_evt_tx_ms != 0 && (hnow - s_last_evt_tx_ms) < 3000u)
+                   || (s_last_rx_ms != 0 && (hnow - s_last_rx_ms) < 3000u);
+        vTaskDelay(pdMS_TO_TICKS(active ? 1000 : 4000));
         if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && s_tx_subscribed) {
             // 心跳载荷：[rev, conn_ok, 是否正在竖屏] 由 nav_panel 提供轻量查询（这里简单填 1）
             uint8_t hb[3] = {1, 1, 2};

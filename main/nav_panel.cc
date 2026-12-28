@@ -7036,7 +7036,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.64\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.65\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -9549,7 +9549,7 @@ static void ai_fetch_task(void* /*arg*/) {
         if (now < 25000u) continue; // 启动前 25 秒留给配网/MQTT/OTA 稳定
         if (!ai_has_wifi_ip()) continue;
         if (!ds_ok) continue;
-        if (last_try != 0 && now - last_try < 4000u) continue;
+        if (last_try != 0 && now - last_try < (force ? 1200u : 4000u)) continue; // 手动刷新 1.2s 内可再次拉取
         if (!force && want_open && now - last_try < 12000u) continue;
         force = s_ai_force_fetch.exchange(false);
         last_try = now;
@@ -9808,9 +9808,10 @@ static void ai_touch_gesture_task(void*) {
                     int x = lx, y = ly;
                     if (y < 0 || y > 56) { x = sx; y = sy; }
                     if (y >= 0 && y <= 56) {
-                        if (x >= 234 && x < 327) g_ai_nav_cmd.store(g_ai_page_idx == 1 ? 1 : 2);
-                        else if (x >= 327 && x < 400) g_ai_nav_cmd.store(g_ai_page_idx == 1 ? 5 : 4);
-                        else if (x >= 400 && x <= 480) g_ai_nav_cmd.store(3);
+                        // v41.65 修复 AI 页按钮错位：按当前页真实按钮矩形判定（任务/用量 204..250、刷新/测试 252..298、返回 300..346，留 2px 容差）
+                        if (x >= 201 && x < 251) g_ai_nav_cmd.store(g_ai_page_idx == 0 ? 2 : 1);        // 用量页「任务」/ 任务页「用量」
+                        else if (x >= 251 && x < 299) g_ai_nav_cmd.store(g_ai_page_idx == 0 ? 4 : 5);   // 用量页「刷新」/ 任务页「测试」
+                        else if (x >= 299 && x < 349) g_ai_nav_cmd.store(3);                            // 「返回」
                     }
                 }
             }
@@ -9959,7 +9960,19 @@ static void ai_task_apply_http(int state, int pct, const char* name, const char*
         g_ai_page_idx = 1;
         s_ai_task_popup_pending = true;
     }
+    // v41.65 省电事件通道：进入待确认(1)/完成(3) 即 BLE 主动通知手机，手机收到才拉 /aistate（不再 2 秒常驻轮询）
+    if ((state == 1 || state == 3) && (popup || prev_state != state)) {
+        nav_ble_send_ai_alert((uint8_t)state, (uint32_t)s_ai_task_seq.load(), (uint8_t)pct);
+    }
     // LVGL 只在 UI 线程 ai_ui_tick 中刷新，禁止跨线程直接改控件
+}
+
+// v41.65 手机 BLE 重新订阅/重连后补发当前未处理事件，避免断线期间漏掉待确认/完成
+extern "C" void nav_panel_ble_ai_query(void) {
+    int st = s_ai_task_state;
+    if (st == 1 || st == 3) {
+        nav_ble_send_ai_alert((uint8_t)st, (uint32_t)s_ai_task_seq.load(), (uint8_t)s_ai_task_pct);
+    }
 }
 
 static void ai_ui_tick(void) {
@@ -10077,7 +10090,7 @@ static void ai_ui_tick(void) {
         }
         if (g_ai_hm_obj) lv_obj_invalidate(g_ai_hm_obj);
     }
-    if (s_ai_fetching && !snap.valid) set_label_if_changed(g_ai_upd_lbl, "刷新中…");
+    if (s_ai_fetching) set_label_if_changed(g_ai_upd_lbl, "刷新中…");
     else set_label_if_changed(g_ai_upd_lbl, snap.status[0] ? snap.status : "加载中…");
 }
 
