@@ -144,6 +144,7 @@ static void ble_send_small(uint8_t type, const uint8_t* payload, uint16_t plen) 
 extern "C" void nav_panel_ble_diag_query(void);
 extern "C" void nav_panel_ble_mem_query(void);
 extern "C" void nav_panel_ble_trace_query(void);
+extern "C" void nav_panel_ble_radio_cmd(const uint8_t* p, int len);
 static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
     s_msg_ok = s_msg_ok + 1;
     s_last_rx_ms = now_ms_ble();
@@ -161,6 +162,7 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
     if (type == 0x1D) { nav_panel_ble_diag_query(); return; }
     if (type == 0x1E) { nav_panel_ble_mem_query(); return; }
     if (type == 0x1F) { nav_panel_ble_trace_query(); return; }
+    if (type == 0x26) { nav_panel_ble_radio_cmd(p, (int)len); return; } // v41.63 收音机 BLE 控制
 
     if (type == 0x10) {
         // Snapshot: 固定 16B 头 + road_len 字节 UTF-8

@@ -7034,7 +7034,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.62\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.63\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -7796,7 +7796,7 @@ extern "C" void nav_panel_ble_mem_query(void) {
 }
 
 static void nav_tcp_task(void* /*arg*/) {
-    const int MAX_CONN = 3;
+    const int MAX_CONN = 5; // v41.63：手机高频轮询下减少槽位满直接 close(fd) 丢请求
     const int BUF_CAP  = 280000;  // 支持 480x480 高清徽章 JPEG（最高 260KB）
     int sfd = -1;
     for (int attempt = 0; ; ++attempt) {
@@ -8102,6 +8102,26 @@ void nav_panel_ble_weather(const uint8_t* b, int len) {
 
 void nav_panel_ble_ui_cmd(uint8_t cmd) {
     g_req_w_cmd.store((int)cmd);
+}
+
+// v41.63：收音机控制走 BLE（手机无需与副屏同一 WiFi；与 GET /radio 语义一致）
+// p[0]: 1=open 2=play 3=pause 4=close 5=next 6=prev 7=toggle 8=menu 9=idx
+void nav_panel_ble_radio_cmd(const uint8_t* p, int len) {
+    if (!p || len < 1) return;
+    int cmd = p[0];
+    int arg = len >= 2 ? p[1] : 0;
+    switch (cmd) {
+        case 1: g_req_rad_open.store(true); break;
+        case 2: nav_radio_set_want_play(true); g_req_rad_open.store(true); break;
+        case 3: nav_radio_set_want_play(false); break;
+        case 4: g_req_lch_cmd.store(1); break;
+        case 5: nav_radio_next(); g_req_rad_open.store(true); break;
+        case 6: nav_radio_prev(); g_req_rad_open.store(true); break;
+        case 7: nav_radio_play_pause(); g_req_rad_open.store(true); break;
+        case 8: { int cat = arg; if (cat < 0) cat = 0; if (cat > 4) cat = 4; g_req_rad_view.store(cat + 1); break; }
+        case 9: nav_radio_play_index(arg); g_req_rad_open.store(true); break;
+        default: break;
+    }
 }
 
 // 对外入口
