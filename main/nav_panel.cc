@@ -618,7 +618,7 @@ static bool      g_home_lch_mode = true;
 static uint32_t  s_home_latch_ms = 0;      // 用户主动「返回桌面」后的导航/音乐免打扰锁存时间戳（AI 唤醒不受此限）
 static bool      s_nav_manual_open = false; // 用户是否主动打开导航页（点图标/语音明确命令）；false 时手机导航推送绝不自动弹页
 static std::atomic<int> g_req_lch_cmd{0};   // 1=回桌面 2=去小智对话页
-static std::atomic<int> g_req_lch_app{-1};  // 请求启动桌面第 N 个应用
+static std::atomic<int> g_req_lch_app{-1};  // 请求启动应用：统一传语义 ID（0小智 1音乐 2徽章 3导航 4设置 5AI监控 6收音机 7天气），消费端转格位
 static std::atomic<int> g_req_rad_view{-1}; // 0 主时钟页 1..5 Menu 对应分类(0..4)  （HTTP 跨线程请求由 LVGL tick 消费）
 static std::atomic<int> g_req_rad_vol{-1};  // HTTP 音量请求由 LVGL 线程落到 codec
 static std::atomic<bool> g_req_chat_ev{false};
@@ -628,6 +628,8 @@ static bool      g_music_manual = false;
 // v41.61 用户定稿：APP 推送新会话可唤醒副屏；用户主动退回桌面/叉掉后，本次会话内绝不自动弹回
 static bool      s_music_push_open   = false;
 static bool      s_music_home_latch  = false;
+static bool      s_rad_home_latch    = false; // 收音机回桌面锁存：主动退回桌面后不再自动弹收音机页
+static std::atomic<bool> g_req_rad_open{false}; // HTTP 显式点收音机唤醒请求（LVGL 线程消费）
 static bool      s_music_push_sess   = false;
 static bool      s_nav_push_open     = false;
 static bool      s_nav_home_latch    = false;
@@ -5426,6 +5428,8 @@ static void leave_nav_to_launcher(void) {
     s_nav_push_open = false;
     s_music_home_latch = true;
     s_music_push_open = false;
+    s_rad_home_latch = true;
+    if (g_rad_open) close_radio_page(true);
     g_music_snooze = true; g_music_auto = false; g_music_open = false;
     if (g_weather_open) close_weather_page();
     NavData z;
@@ -7030,7 +7034,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.61\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.62\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -7250,7 +7254,7 @@ static void process_request(int fd, const char* req, int req_len) {
         extern int custom_wake_get_threshold_percent();
         int th = query_int(req, "th", -1);
         if (th >= 15 && th <= 90) custom_wake_set_threshold_percent(th);
-        char wj[200];
+        char wj[512];
         int wn = snprintf(wj, sizeof(wj), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"th\":%d}", CORS_HDR, custom_wake_get_threshold_percent());
         if (wn < 0 || wn >= (int)sizeof(wj)) wn = (int)sizeof(wj) - 1;
         send_all_blocking(fd, wj, wn);
@@ -7261,14 +7265,14 @@ static void process_request(int fd, const char* req, int req_len) {
         char cmd[24] = {0};
         query_param(req, "cmd", cmd, sizeof(cmd));
         if (cmd[0]) {
-            if (strcmp(cmd, "play") == 0) nav_radio_set_want_play(true);
+            if (strcmp(cmd, "play") == 0) { nav_radio_set_want_play(true); g_req_rad_open.store(true); }
             else if (strcmp(cmd, "pause") == 0) nav_radio_set_want_play(false);
-            else if (strcmp(cmd, "toggle") == 0) nav_radio_play_pause();
-            else if (strcmp(cmd, "next") == 0) nav_radio_next();
-            else if (strcmp(cmd, "prev") == 0) nav_radio_prev();
-            else if (strcmp(cmd, "open") == 0) g_req_lch_app.store(6);
+            else if (strcmp(cmd, "toggle") == 0) { nav_radio_play_pause(); g_req_rad_open.store(true); }
+            else if (strcmp(cmd, "next") == 0) { nav_radio_next(); g_req_rad_open.store(true); }
+            else if (strcmp(cmd, "prev") == 0) { nav_radio_prev(); g_req_rad_open.store(true); }
+            else if (strcmp(cmd, "open") == 0) g_req_rad_open.store(true);
             else if (strcmp(cmd, "close") == 0) g_req_lch_cmd.store(1);
-            else if (strcmp(cmd, "idx") == 0) { int ix = query_int(req, "i", query_int(req, "idx", 0)); nav_radio_play_index(ix); }
+            else if (strcmp(cmd, "idx") == 0) { int ix = query_int(req, "i", query_int(req, "idx", 0)); nav_radio_play_index(ix); g_req_rad_open.store(true); }
             else if (strcmp(cmd, "menu") == 0) { int cat = query_int(req, "cat", 0); if (cat < 0) cat = 0; if (cat > 4) cat = 4; g_req_rad_view.store(cat + 1); }
             else if (strcmp(cmd, "view") == 0) g_req_rad_view.store(0);
             else if (strcmp(cmd, "vol") == 0) { int v = query_int(req, "vol", -1); if (v >= 0 && v <= 100) g_req_rad_vol.store(v); }
@@ -7279,7 +7283,7 @@ static void process_request(int fd, const char* req, int req_len) {
             int dur = query_int(req, "dur", 0);
             int pod = query_int(req, "pod", dur > 0 ? 1 : 0);
             nav_radio_play_custom(u, nm[0] ? nm : "自定义 MP3", dur, pod != 0);
-            g_req_lch_app.store(6);
+            g_req_rad_open.store(true);
         }
         static EXT_RAM_BSS_ATTR char rr[2048];
         char en[160], et[24], es[200];
@@ -7325,13 +7329,13 @@ static void process_request(int fd, const char* req, int req_len) {
         json_get_str(body, "cmd", cmd, sizeof(cmd));
         int has_cmd = cmd[0] ? 1 : 0;
         if (has_cmd) {
-            if (strcmp(cmd, "open") == 0) g_req_lch_app.store(6);
+            if (strcmp(cmd, "open") == 0) g_req_rad_open.store(true);
             else if (strcmp(cmd, "close") == 0) g_req_lch_cmd.store(1);
-            else if (strcmp(cmd, "play") == 0) nav_radio_set_want_play(true);
+            else if (strcmp(cmd, "play") == 0) { nav_radio_set_want_play(true); g_req_rad_open.store(true); }
             else if (strcmp(cmd, "pause") == 0) nav_radio_set_want_play(false);
-            else if (strcmp(cmd, "toggle") == 0) nav_radio_play_pause();
-            else if (strcmp(cmd, "next") == 0) nav_radio_next();
-            else if (strcmp(cmd, "prev") == 0) nav_radio_prev();
+            else if (strcmp(cmd, "toggle") == 0) { nav_radio_play_pause(); g_req_rad_open.store(true); }
+            else if (strcmp(cmd, "next") == 0) { nav_radio_next(); g_req_rad_open.store(true); }
+            else if (strcmp(cmd, "prev") == 0) { nav_radio_prev(); g_req_rad_open.store(true); }
             else if (strcmp(cmd, "menu") == 0) { int cat = json_get_int(body, "cat", 0); if (cat < 0) cat = 0; if (cat > 4) cat = 4; g_req_rad_view.store(cat + 1); }
         }
         int pods_set = -1;
@@ -7372,7 +7376,7 @@ static void process_request(int fd, const char* req, int req_len) {
             pods_set = cnt;
             if (json_get_int(body, "podtab", 0) != 0 || json_get_int(body, "open", 0) != 0) {
                 if (json_get_int(body, "podtab", 0) != 0) g_req_rad_view.store(5);
-                else g_req_lch_app.store(6);
+                else g_req_rad_open.store(true);
             }
         } else {
             char u[256] = {0}, nm[80] = {0};
@@ -7384,7 +7388,7 @@ static void process_request(int fd, const char* req, int req_len) {
                 const char* pb = strstr(body, "\"pod\"");
                 if (pb && strstr(pb, "true") && strstr(pb, "true") < pb + 10) pod = 1;
                 nav_radio_play_custom(u, nm[0] ? nm : "播客单集", dur, pod != 0);
-                if (!has_cmd || strcmp(cmd, "play") == 0 || strcmp(cmd, "pod") == 0) g_req_lch_app.store(6);
+                if (!has_cmd || strcmp(cmd, "play") == 0 || strcmp(cmd, "pod") == 0) g_req_rad_open.store(true);
             }
         }
         static EXT_RAM_BSS_ATTR char pr[1024];
@@ -10395,6 +10399,10 @@ static void radio_ui_tick(void) {
     if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle && nav_radio_wants_play()) {
         nav_radio_stop_for_voice();
     }
+    if (g_req_rad_open.exchange(false)) {
+        s_rad_home_latch = false; // 显式点击收音机：解除回桌面锁存并唤醒副屏收音机页
+        open_radio_page();
+    }
     int want_view = g_req_rad_view.exchange(-1);
     if (want_view == 0) {
         if (g_rad_open && g_rad_menu) {
@@ -10403,6 +10411,7 @@ static void radio_ui_tick(void) {
             lv_obj_remove_flag(g_rad_main_box, LV_OBJ_FLAG_HIDDEN);
         }
     } else if (want_view >= 1 && want_view <= 5) {
+        s_rad_home_latch = false;
         if (!g_rad_open) open_radio_page();
         g_rad_cat = want_view - 1;
         g_rad_page = 0;
@@ -10413,6 +10422,7 @@ static void radio_ui_tick(void) {
         if (g_rad_menu_box) radio_refresh_menu_cards();
     }
 
+    if (s_rad_home_latch && g_rad_open) { close_radio_page(false); return; }
     if (!g_rad_open || !g_rad_layer) return;
     if (g_portrait_on || g_set_open || g_music_open) { close_radio_page(true); return; }
     uint32_t now = now_ms();
@@ -11487,6 +11497,7 @@ static void go_launcher_home(void) {
     s_home_latch_ms = now_ms();
     s_nav_home_latch = true; s_nav_push_open = false;
     s_music_home_latch = true; s_music_push_open = false;
+    s_rad_home_latch = true;
     close_ai_page();
     close_radio_page(true);
     close_route_picker_page();
@@ -11555,6 +11566,7 @@ static void launch_app_by_index(int slot) {
         open_ai_page();
         break;
     case 6: // 本机 Wi-Fi 网络收音机（MicroMkr 布局）
+        s_rad_home_latch = false;
         open_radio_page();
         break;
     case 7: // 天气详情页（实况/逐小时/降水/AQI/预警），与导航、选路彻底分离
@@ -11634,7 +11646,11 @@ static void lch_poll_body(void) {
     else if (cmd == 2) go_xiaozhi_chat_now();
 
     int app = g_req_lch_app.exchange(-1);
-    if (app >= 0) launch_app_by_index(app);
+    if (app >= 0) {
+        int slot = -1;
+        for (int s = 0; s < 8; ++s) { if (LCH_IDS[s] == app) { slot = s; break; } }
+        if (slot >= 0) launch_app_by_index(slot);
+    }
     ai_ui_tick();
     radio_ui_tick();
     route_picker_tick();
