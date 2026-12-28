@@ -90,11 +90,12 @@ void nav_music_send_phone_cmd_bridge(int cmd);
 bool nav_music_phone_connected_bridge(void);
 
 // ---- 由 nav_panel.cc 实现、custom_lcd_display.cc 调用的主页模式接口 ----
-// ---- 电子徽章（StopWatch 风格 6 槽位 240x240 展示，替代首页原相册入口）----
-// 存储：PSRAM 常驻解码后像素；有 TF 卡时原 JPEG 另存 /sdcard/badge/slot1..6.jpg 重启自动恢复。
-// 槽位参数 slot0 一律为 0..5（HTTP 接口对外用 1..6 槽号）。全部状态只放 RAM/TF 卡，绝不写 NVS。
+// ---- 电子徽章（StopWatch 风格 8 槽位 320x320 展示，替代首页原相册入口）----
+// 存储：PSRAM 常驻解码后像素；有 TF 卡时原 JPEG 另存 /sdcard/badge/slot1..8.jpg 重启自动恢复。
+// 槽位参数 slot0 一律为 0..7（HTTP 接口对外用 1..8 槽号）。全部状态只放 RAM/TF 卡，绝不写 NVS。
 bool nav_badge_has_slot(int slot0);
-int  nav_badge_active_slot(void);              // 返回 0..5
+int  nav_badge_slot_count(void);             // 槽位总数（v41.64 起为 8）
+int  nav_badge_active_slot(void);              // 返回 0..7
 void nav_badge_set_active(int slot0);
 void nav_badge_delete_slot(int slot0);       // 删除指定槽位图片与 TF 卡文件
 bool nav_badge_ui_open_state(void);          // 由 nav_panel.cc 实现：徽章页当前是否在前台

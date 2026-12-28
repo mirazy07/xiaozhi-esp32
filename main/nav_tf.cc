@@ -1621,13 +1621,13 @@ refresh(false); setInterval(()=>refresh(false), 8000);
 </script></body></html>
 )HTML";
 
-// ===================== 电子徽章（6 槽 320x320 RGB565，全屏 1:1 高清） =====================
-#define BD_SLOTS 6
+// ===================== 电子徽章（8 槽 320x320 RGB565，全屏 1:1 高清） =====================
+#define BD_SLOTS 8
 #define BD_W 320
 #define BD_H 320
 
-static uint16_t* s_bd_px[BD_SLOTS] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-static bool s_bd_has[BD_SLOTS] = {false, false, false, false, false, false};
+static uint16_t* s_bd_px[BD_SLOTS] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+static bool s_bd_has[BD_SLOTS] = {false, false, false, false, false, false, false, false};
 static int s_bd_active = 0;
 static std::atomic<uint32_t> s_bd_rev{1};
 static std::atomic<bool> s_bd_slide{false};
@@ -1738,7 +1738,7 @@ static bool bd_decode_store(int slot0, const uint8_t* jpg, size_t jlen, bool mak
     return true;
 }
 
-static void bd_delete_slots(int slot1 /*1..6 或 0 表示全部*/) {
+static void bd_delete_slots(int slot1 /*1..8 或 0 表示全部*/) {
     ensure_bd_sync();
     if (xSemaphoreTake(s_bd_mu, pdMS_TO_TICKS(500)) == pdTRUE) {
         for (int i = 0; i < BD_SLOTS; i++) {
@@ -1800,6 +1800,8 @@ bool nav_badge_has_slot(int slot0) {
     }
     return r;
 }
+
+int nav_badge_slot_count(void) { return BD_SLOTS; }
 
 int nav_badge_active_slot(void) {
     ensure_bd_sync();

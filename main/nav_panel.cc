@@ -621,6 +621,7 @@ static std::atomic<int> g_req_lch_cmd{0};   // 1=回桌面 2=去小智对话页
 static std::atomic<int> g_req_lch_app{-1};  // 请求启动应用：统一传语义 ID（0小智 1音乐 2徽章 3导航 4设置 5AI监控 6收音机 7天气），消费端转格位
 static std::atomic<int> g_req_rad_view{-1}; // 0 主时钟页 1..5 Menu 对应分类(0..4)  （HTTP 跨线程请求由 LVGL tick 消费）
 static std::atomic<int> g_req_rad_vol{-1};  // HTTP 音量请求由 LVGL 线程落到 codec
+static std::atomic<int> g_req_rad_vol_delta{0}; // v41.64 相对音量（手机音量±，蓝牙/HTTP 共用）
 static std::atomic<bool> g_req_chat_ev{false};
 static bool      g_music_has_cover = false;
 static bool      g_music_dirty = false;
@@ -5701,7 +5702,8 @@ static void touch_poll(lv_timer_t* /*timer*/) {
                 int ady = s_ly - s_sy; if (ady < 0) ady = -ady;
                 if (s_moved && adx > 42 && adx > ady * 1.4f && s_sy > 46 && s_sy < 286) {
                     int cur = nav_badge_active_slot();
-                    nav_badge_set_active(ddx > 0 ? ((cur + 1) % 6) : ((cur + 5) % 6));
+                    int sn = nav_badge_slot_count(); if (sn <= 0) sn = 8;
+                    nav_badge_set_active(ddx > 0 ? ((cur + 1) % sn) : ((cur + sn - 1) % sn));
                     s_bd_slide_ms = now_ms();
                     badge_refresh_view();
                 } else if (s_moved && ady > 60 && ady > adx && s_ly > s_sy) {
@@ -7034,7 +7036,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.63\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.64\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -7276,6 +7278,8 @@ static void process_request(int fd, const char* req, int req_len) {
             else if (strcmp(cmd, "menu") == 0) { int cat = query_int(req, "cat", 0); if (cat < 0) cat = 0; if (cat > 4) cat = 4; g_req_rad_view.store(cat + 1); }
             else if (strcmp(cmd, "view") == 0) g_req_rad_view.store(0);
             else if (strcmp(cmd, "vol") == 0) { int v = query_int(req, "vol", -1); if (v >= 0 && v <= 100) g_req_rad_vol.store(v); }
+            else if (strcmp(cmd, "volup") == 0) g_req_rad_vol_delta.fetch_add(10);
+            else if (strcmp(cmd, "voldown") == 0) g_req_rad_vol_delta.fetch_add(-10);
         }
         char u[240] = {0}, nm[96] = {0};
         if (query_param(req, "url", u, sizeof(u)) && u[0] && strncmp(u, "http", 4) == 0) {
@@ -7336,6 +7340,8 @@ static void process_request(int fd, const char* req, int req_len) {
             else if (strcmp(cmd, "toggle") == 0) { nav_radio_play_pause(); g_req_rad_open.store(true); }
             else if (strcmp(cmd, "next") == 0) { nav_radio_next(); g_req_rad_open.store(true); }
             else if (strcmp(cmd, "prev") == 0) { nav_radio_prev(); g_req_rad_open.store(true); }
+            else if (strcmp(cmd, "volup") == 0) g_req_rad_vol_delta.fetch_add(10);
+            else if (strcmp(cmd, "voldown") == 0) g_req_rad_vol_delta.fetch_add(-10);
             else if (strcmp(cmd, "menu") == 0) { int cat = json_get_int(body, "cat", 0); if (cat < 0) cat = 0; if (cat > 4) cat = 4; g_req_rad_view.store(cat + 1); }
         }
         int pods_set = -1;
@@ -8105,7 +8111,7 @@ void nav_panel_ble_ui_cmd(uint8_t cmd) {
 }
 
 // v41.63：收音机控制走 BLE（手机无需与副屏同一 WiFi；与 GET /radio 语义一致）
-// p[0]: 1=open 2=play 3=pause 4=close 5=next 6=prev 7=toggle 8=menu 9=idx
+// p[0]: 1=open 2=play 3=pause 4=close 5=next 6=prev 7=toggle 8=menu 9=idx 10=vol+ 11=vol-
 extern "C" void nav_panel_ble_radio_cmd(const uint8_t* p, int len) {
     if (!p || len < 1) return;
     int cmd = p[0];
@@ -8120,6 +8126,8 @@ extern "C" void nav_panel_ble_radio_cmd(const uint8_t* p, int len) {
         case 7: nav_radio_play_pause(); g_req_rad_open.store(true); break;
         case 8: { int cat = arg; if (cat < 0) cat = 0; if (cat > 4) cat = 4; g_req_rad_view.store(cat + 1); break; }
         case 9: nav_radio_play_index(arg); g_req_rad_open.store(true); break;
+        case 10: g_req_rad_vol_delta.fetch_add(10); break;
+        case 11: g_req_rad_vol_delta.fetch_add(-10); break;
         default: break;
     }
 }
@@ -10415,6 +10423,16 @@ static void radio_handle_tap(int x, int y) {
 static void radio_ui_tick(void) {
     int rv = g_req_rad_vol.exchange(-1);
     if (rv >= 0) settings_set_vol_pct(rv);
+    int dv = g_req_rad_vol_delta.exchange(0);
+    if (dv != 0) {
+        int cur = g_vol_target_ui;
+        if (cur < 0) { AudioCodec* rc = Board::GetInstance().GetAudioCodec(); cur = rc ? rc->output_volume() : 60; }
+        cur += dv;
+        if (cur < 0) cur = 0;
+        if (cur > 100) cur = 100;
+        settings_set_vol_pct(cur);
+        g_rad_vol_show_until = now_ms() + 2200u;
+    }
     // 语音/OTA 期间无论如何都不允许外放（即便收音机页在后台或被覆盖也守住铁律）
     if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle && nav_radio_wants_play()) {
         nav_radio_stop_for_voice();
@@ -11246,8 +11264,8 @@ static lv_obj_t* s_bd_fs_btn = nullptr;
 static lv_obj_t* s_bd_slide_btn = nullptr;
 static lv_obj_t* s_bd_del_btn = nullptr;
 static lv_obj_t* s_bd_slide_lbl = nullptr;
-static lv_obj_t* s_bd_slot_btn[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-static lv_obj_t* s_bd_slot_lbl[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t* s_bd_slot_btn[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+static lv_obj_t* s_bd_slot_lbl[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 static bool      s_bd_full = false;
 static uint32_t  s_bd_fs_hint_until = 0;
 static uint32_t  s_bd_last_rev = 0xFFFFFFFFu;
@@ -11291,12 +11309,12 @@ static void build_badge_layer(lv_obj_t* scr) {
     s_bd_empty_lbl = moto_make_cjk(s_bd_main_box, 120, 114, 240, 104, "空槽位\nAPP选图上传到本槽", MC_QUIET,
                                    0x0B1018u, true, false, nullptr, nullptr);
 
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 8; i++) {
         int bx = 372 + (i % 2) * 50;
-        int by = 48 + (i / 2) * 48;
+        int by = 44 + (i / 2) * 44;
         char nb[4] = {0};
         snprintf(nb, sizeof(nb), "%d", i + 1);
-        s_bd_slot_btn[i] = bd_btn(s_bd_main_box, bx, by, 46, 42, nb, &s_bd_slot_lbl[i]);
+        s_bd_slot_btn[i] = bd_btn(s_bd_main_box, bx, by, 46, 40, nb, &s_bd_slot_lbl[i]);
     }
     s_bd_slide_btn = bd_btn(s_bd_main_box, 372, 194, 96, 38, "轮播:关", &s_bd_slide_lbl);
     s_bd_del_btn   = bd_btn(s_bd_main_box, 372, 238, 96, 34, "删本槽", nullptr);
@@ -11309,16 +11327,12 @@ static void build_badge_layer(lv_obj_t* scr) {
     s_bd_fs_cv = moto_make_canvas(s_bd_fs_box, &s_bd_fs_cv_buf, &s_bd_fs_stride, 80, 0, 320, 320);
     s_bd_fs_hint = moto_make_cjk(s_bd_fs_box, 120, 292, 240, 26, "点屏幕任意处退出全屏", MC_QUIET, 0x000000u,
                                  true, false, nullptr, nullptr);
-    // 电子徽章纯展示：所有业务操作（选槽/切槽/全屏/轮播/删除）全部移到手机 APP 完成
+    // v41.64 用户定稿：副屏徽章页显示「全屏」切换与 1~8 槽位按钮；轮播/删除仍由手机 APP 控制
     {
-        lv_obj_t* hide_ops[] = { s_bd_prev_btn, s_bd_next_btn, s_bd_fs_btn, s_bd_slide_btn, s_bd_del_btn };
-        for (int i = 0; i < 5; i++) if (hide_ops[i]) {
+        lv_obj_t* hide_ops[] = { s_bd_prev_btn, s_bd_next_btn, s_bd_slide_btn, s_bd_del_btn };
+        for (int i = 0; i < 4; i++) if (hide_ops[i]) {
             lv_obj_add_flag(hide_ops[i], LV_OBJ_FLAG_HIDDEN);
             lv_obj_remove_flag(hide_ops[i], LV_OBJ_FLAG_CLICKABLE);
-        }
-        for (int i = 0; i < 6; i++) if (s_bd_slot_btn[i]) {
-            lv_obj_add_flag(s_bd_slot_btn[i], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_remove_flag(s_bd_slot_btn[i], LV_OBJ_FLAG_CLICKABLE);
         }
     }
     lv_obj_add_flag(s_bd_fs_box, LV_OBJ_FLAG_HIDDEN);
@@ -11332,6 +11346,21 @@ static void bd_draw_fullscreen(int cur) {
     // 320x320 源 1:1 直出全屏画布，彻底消除 240->320 放大模糊
     if (!nav_badge_copy_px(cur, dst, dst_st, 320, 320)) return;
     if (s_bd_fs_cv) lv_obj_invalidate(s_bd_fs_cv);
+}
+
+static void bd_set_fullscreen(bool on) {
+    s_bd_full = on;
+    if (on) {
+        if (s_bd_main_box) lv_obj_add_flag(s_bd_main_box, LV_OBJ_FLAG_HIDDEN);
+        if (s_bd_fs_box) lv_obj_remove_flag(s_bd_fs_box, LV_OBJ_FLAG_HIDDEN);
+        s_bd_fs_hint_until = now_ms() + 2500u;
+        bd_draw_fullscreen(nav_badge_active_slot());
+        if (s_bd_fs_hint) lv_obj_remove_flag(s_bd_fs_hint, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        if (s_bd_fs_box) lv_obj_add_flag(s_bd_fs_box, LV_OBJ_FLAG_HIDDEN);
+        if (s_bd_main_box) lv_obj_remove_flag(s_bd_main_box, LV_OBJ_FLAG_HIDDEN);
+        badge_refresh_view();
+    }
 }
 
 static void badge_refresh_view(void) {
@@ -11358,8 +11387,8 @@ static void badge_refresh_view(void) {
             if (has_cur) lv_obj_add_flag(s_bd_empty_lbl, LV_OBJ_FLAG_HIDDEN);
             else lv_obj_remove_flag(s_bd_empty_lbl, LV_OBJ_FLAG_HIDDEN);
         }
-        if (s_bd_frame) moto_style_obj(s_bd_frame, 0x0B1018u, has_cur ? MC_ICE : MC_GRAF, 2, 14);
-        for (int i = 0; i < 6; i++) {
+        if (s_bd_frame) moto_style_obj(s_bd_frame, 0x0B1018u, 0x0B1018u, 0, 14); // v41.64 去掉徽章边框
+        for (int i = 0; i < 8; i++) {
             bool hi = nav_badge_has_slot(i);
             if (s_bd_slot_btn[i]) {
                 uint32_t bg = (i == cur) ? 0x14304Au : 0x162230u;
@@ -11372,7 +11401,7 @@ static void badge_refresh_view(void) {
         }
         if (s_bd_hint_lbl) {
             char hb[64];
-            snprintf(hb, sizeof(hb), "槽位 %d/6 · %s", cur + 1, nav_badge_sd_mode() ? "TF卡自动保存" : "内存断电清空");
+            snprintf(hb, sizeof(hb), "槽位 %d/8 · %s", cur + 1, nav_badge_sd_mode() ? "TF卡自动保存" : "内存断电清空");
             set_label_if_changed(s_bd_hint_lbl, hb);
         }
         if (s_bd_full) bd_draw_fullscreen(cur);
@@ -11482,10 +11511,7 @@ static void badge_tick(void) {
 static void badge_handle_tap(int x, int y) {
     if (!g_bd_open) return;
     if (s_bd_full) {
-        s_bd_full = false;
-        if (s_bd_fs_box) lv_obj_add_flag(s_bd_fs_box, LV_OBJ_FLAG_HIDDEN);
-        if (s_bd_main_box) lv_obj_remove_flag(s_bd_main_box, LV_OBJ_FLAG_HIDDEN);
-        badge_refresh_view();
+        bd_set_fullscreen(false);
         return;
     }
     if (obj_hit(s_bd_back_btn, x, y, 8)) {
@@ -11493,7 +11519,18 @@ static void badge_handle_tap(int x, int y) {
         go_launcher_home();
         return;
     }
-    // 纯展示：除系统返回桌面外，副屏不响应任何徽章业务操作
+    if (obj_hit(s_bd_fs_btn, x, y, 8)) {
+        bd_set_fullscreen(true);
+        return;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (s_bd_slot_btn[i] && obj_hit(s_bd_slot_btn[i], x, y, 4)) {
+            nav_badge_set_active(i);
+            s_bd_slide_ms = now_ms();
+            badge_refresh_view();
+            return;
+        }
+    }
 }
 
 static void go_xiaozhi_chat_now(void) {
