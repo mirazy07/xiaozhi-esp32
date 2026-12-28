@@ -625,6 +625,13 @@ static std::atomic<bool> g_req_chat_ev{false};
 static bool      g_music_has_cover = false;
 static bool      g_music_dirty = false;
 static bool      g_music_manual = false;
+// v41.61 用户定稿：APP 推送新会话可唤醒副屏；用户主动退回桌面/叉掉后，本次会话内绝不自动弹回
+static bool      s_music_push_open   = false;
+static bool      s_music_home_latch  = false;
+static bool      s_music_push_sess   = false;
+static bool      s_nav_push_open     = false;
+static bool      s_nav_home_latch    = false;
+static bool      s_nav_push_sess     = false;
 static lv_obj_t* s_set_btns[8] = {nullptr};
 static int       s_set_btn_cnt = 0;
 static lv_obj_t* s_music_btns[3] = {nullptr, nullptr, nullptr};
@@ -5405,6 +5412,8 @@ static void close_settings_now() {
 
 static void close_music_now() {
     g_music_snooze = true; // 叉掉/切应用：本次连续播放内不再自动弹出
+    s_music_home_latch = true;
+    s_music_push_open = false;
     g_music_manual = false;
     g_music_auto = false;
     g_music_open = false;
@@ -5413,6 +5422,10 @@ static void close_music_now() {
 }
 
 static void leave_nav_to_launcher(void) {
+    s_nav_home_latch = true;
+    s_nav_push_open = false;
+    s_music_home_latch = true;
+    s_music_push_open = false;
     g_music_snooze = true; g_music_auto = false; g_music_open = false;
     if (g_weather_open) close_weather_page();
     NavData z;
@@ -5917,10 +5930,17 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     }
 
     uint32_t now = now_ms();
-    // 用户铁律：音乐和导航绝不自动唤醒（不随手机心跳/切歌/暂停恢复/导航推送自动弹页）；
-    // 只有用户主动点图标、语音明确说“打开导航”或点 APP 手动打开按钮才显示，手机数据仅用于刷新内容。
+    // v41.61 用户定稿规则：
+    // 1) APP 新会话推送（开播音乐/新导航会话）允许唤醒副屏对应页；
+    // 2) 用户主动退回桌面/叉掉后（home_latch=true），本次会话内的切歌/暂停恢复/导航心跳绝不自动弹回；
+    // 3) 只有用户手动再点开、语音命令、APP 明确 open=1 或下一段全新会话才解除锁存。
+    if (s_nav_push_sess && !s_nav_manual_open && d.fresh && (now - d.stamp_ms > 20000u)) {
+        s_nav_push_sess = false;
+        s_nav_push_open = false;
+        s_nav_home_latch = false;
+    }
     static uint32_t s_manual_empty_ms = 0;
-    if (g_music_manual && g_music_title[0] == '\0') {
+    if ((g_music_manual || s_music_push_open) && g_music_title[0] == '\0') {
         if (s_manual_empty_ms == 0) s_manual_empty_ms = now;
         if (now - s_manual_empty_ms > 12000u) close_music_now();
     } else {
@@ -5928,14 +5948,14 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     }
     bool other_app_focus = (g_rad_open || g_bd_open || g_rp_open || g_ai_open || g_set_open || g_weather_open || nav_tf_gallery_open());
     g_music_auto = false;
-    bool music_live = (g_music_manual && !other_app_focus);
-    bool show = (s_nav_manual_open && !other_app_focus);
+    bool music_live = ((g_music_manual || s_music_push_open) && !s_music_home_latch && !other_app_focus);
+    bool show = ((s_nav_manual_open || s_nav_push_open) && !s_nav_home_latch && !other_app_focus);
 
     if (!show && !music_live) {
-        if (g_music_open && !g_music_manual) g_music_open = false;
+        if (g_music_open && !(g_music_manual || s_music_push_open)) g_music_open = false;
         if (other_app_focus) {
             if (g_music_layer) lv_obj_add_flag(g_music_layer, LV_OBJ_FLAG_HIDDEN);
-            if (g_music_open && !g_music_manual) g_music_open = false;
+            if (g_music_open && !(g_music_manual || s_music_push_open)) g_music_open = false;
             if (g_portrait_on && !s_nav_manual_open) leave_portrait();
             return;
         }
@@ -6403,6 +6423,12 @@ static void handle_nav_json(const char* body) {
             d.progress = (uint8_t)pr;
         }
         uint32_t old_rem = g_nav.rem_m;
+        if (d.stop) {
+            s_nav_push_sess = false; s_nav_push_open = false; s_nav_home_latch = false;
+        } else if (!s_nav_push_sess) {
+            s_nav_push_sess = true;
+            if (!s_nav_home_latch) s_nav_push_open = true;
+        }
         nav_set(d);
         (void)old_rem;
         if (d.stop) clear_map_scene();
@@ -7004,7 +7030,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.60\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.61\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -7219,6 +7245,18 @@ static void process_request(int fd, const char* req, int req_len) {
         return;
     }
     // ---------------- 本机网络收音机 / MP3 播客 HTTP 接口 ----------------
+    if (strncmp(req, "GET /wakecfg", 12) == 0) {
+        extern void custom_wake_set_threshold_percent(int pct);
+        extern int custom_wake_get_threshold_percent();
+        int th = query_int(req, "th", -1);
+        if (th >= 15 && th <= 90) custom_wake_set_threshold_percent(th);
+        char wj[200];
+        int wn = snprintf(wj, sizeof(wj), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"th\":%d}", CORS_HDR, custom_wake_get_threshold_percent());
+        if (wn < 0 || wn >= (int)sizeof(wj)) wn = (int)sizeof(wj) - 1;
+        send_all_blocking(fd, wj, wn);
+        return;
+    }
+
     if (strncmp(req, "GET /radio", 10) == 0) {
         char cmd[24] = {0};
         query_param(req, "cmd", cmd, sizeof(cmd));
@@ -7472,7 +7510,9 @@ static void process_request(int fd, const char* req, int req_len) {
             nav_panel_ble_music(mt, ma, "", mplay != 0, nullptr);
         }
         if (mopen_q == 1) {
-            // 明确 open=1 请求（APP 手动推送按钮）视为用户主动打开，不自动跟随后续心跳
+            // 明确 open=1 请求（APP 手动推送按钮）视为用户主动打开，解除回桌面锁存
+            s_music_home_latch = false;
+            s_music_push_open = false;
             g_music_snooze = false;
             g_music_auto = false;
             g_music_manual = true;
@@ -7612,6 +7652,8 @@ static void process_request(int fd, const char* req, int req_len) {
         d.manual = true;
         d.fresh  = true;
         d.stamp_ms = now_ms();
+        s_nav_home_latch = false;
+        s_nav_push_open = false;
         s_nav_manual_open = true;
         nav_set(d);
         if (d.stop) clear_map_scene();
@@ -7891,7 +7933,13 @@ void nav_panel_ble_snapshot_ex(const char* turn, int dist, int speed, int alt, i
     d.eta_h = eta_h;
     d.eta_m = eta_m;
     d.stamp_ms = now_ms();
-    if (stop) clear_map_scene();
+    if (stop) {
+        clear_map_scene();
+        s_nav_push_sess = false; s_nav_push_open = false; s_nav_home_latch = false;
+    } else if (!s_nav_push_sess) {
+        s_nav_push_sess = true;
+        if (!s_nav_home_latch) s_nav_push_open = true;
+    }
     nav_set(d);
 }
 
@@ -7922,10 +7970,17 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
     }
     g_music_dirty = true;
     g_music_last_ms = now_ms();
-    // 用户铁律：音乐绝不自动唤醒——手机推送/心跳/切歌/暂停后恢复播放只更新歌名歌词封面元数据，
-    // 绝不改 g_music_manual / g_music_snooze / g_music_open，只有用户手动打开（g_music_manual=true）才显示音乐页。
+    // v41.61：APP 推送新音乐会话可打开音乐页；用户叉掉/回桌面置 s_music_home_latch 后本次播放不再自动弹回。
+    if (!title || title[0] == '\0') {
+        s_music_push_sess = false;
+        s_music_push_open = false;
+        s_music_home_latch = false;
+    } else if (!s_music_push_sess) {
+        s_music_push_sess = true;
+        if (!s_music_home_latch) s_music_push_open = true;
+    }
     g_music_auto = false;
-    if (!g_music_manual && g_music_open) g_music_open = false;
+    if (!(g_music_manual || s_music_push_open) && g_music_open) g_music_open = false;
     ESP_LOGI(TAG, "music: %s - %s playing=%d cover=%d",
              g_music_title, g_music_artist, (int)g_music_playing, (int)g_music_has_cover);
 }
@@ -7933,9 +7988,11 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
 bool nav_music_toggle(void) {
     if (!g_ready || !g_music_layer) return false;
     g_music_manual = !g_music_manual;
-    if (g_music_manual) {
-        s_home_latch_ms = 0;
-        g_music_open = true;
+        if (g_music_manual) {
+            s_home_latch_ms = 0;
+            s_music_home_latch = false;
+            s_music_push_open = false;
+            g_music_open = true;
         g_music_dirty = true;
         g_music_snooze = false;
         nav_tf_yield_to_phone();
@@ -11428,6 +11485,8 @@ static void go_xiaozhi_chat_now(void) {
 
 static void go_launcher_home(void) {
     s_home_latch_ms = now_ms();
+    s_nav_home_latch = true; s_nav_push_open = false;
+    s_music_home_latch = true; s_music_push_open = false;
     close_ai_page();
     close_radio_page(true);
     close_route_picker_page();
@@ -11464,6 +11523,7 @@ static void launch_app_by_index(int slot) {
         nav_tf_close_gallery();
         nav_tf_yield_to_phone();
         g_home_lch_mode = true;
+        s_music_home_latch = false; s_music_push_open = false;
         g_music_snooze = false; g_music_manual = true; g_music_open = true; g_music_dirty = true;
         if (!g_portrait_on) enter_portrait();
         break;
@@ -11473,6 +11533,7 @@ static void launch_app_by_index(int slot) {
     case 3: { // 导航
         close_music_now();
         g_home_lch_mode = true;
+        s_nav_home_latch = false; s_nav_push_open = false;
         s_nav_manual_open = true;
         NavData d;
         memset(&d, 0, sizeof(d));
@@ -11601,6 +11662,8 @@ static void lch_poll_body(void) {
 
 void nav_music_open_manual_bridge(void) {
     s_home_latch_ms = 0;
+    s_music_home_latch = false;
+    s_music_push_open = false;
     g_music_snooze = false; g_music_manual = true; g_music_open = true; g_music_dirty = true;
 }
 void nav_music_close_all_bridge(void) {
@@ -12283,6 +12346,7 @@ void nav_panel_init(void) {
             d.fresh = true;
             d.phone_data = false;
             d.stamp_ms = now_ms();
+            s_nav_home_latch = false; s_nav_push_open = false;
             s_nav_manual_open = true; // 用户语音明确“打开导航”属于主动命令
             clear_map_scene();
             g_zoom = 1.0f;

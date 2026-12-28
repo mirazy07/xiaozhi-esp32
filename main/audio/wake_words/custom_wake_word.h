@@ -36,6 +36,9 @@ public:
     bool GetWakeWordOpus(std::vector<uint8_t>& opus);
     const std::string& GetLastDetectedWakeWord() const { return last_detected_wake_word_; }
     std::vector<std::string> GetWakeWords() const override;
+    // v41.61 防误唤醒：阈值持久化到 NVS（wake_cfg.th_pct），支持运行时实时调节免重刷
+    void SetThresholdPercent(int pct);
+    int GetThresholdPercent() const { return (int)(threshold_ * 100.0f + 0.5f); }
 
 private:
     struct Command {
