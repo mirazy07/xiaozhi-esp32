@@ -6610,7 +6610,7 @@ static bool wifi_start_scan(void) {
         if (e == ESP_ERR_WIFI_STATE && !s_wifi_scan_retry_busy) {
             s_wifi_scan_retry_busy = true;
             s_wifi_last_err[0] = '\0';
-            if (xTaskCreateWithCaps(wifi_scan_retry_task, "wf_scan_rt", 6144, nullptr, 5, nullptr, MALLOC_CAP_SPIRAM) == pdPASS) {
+            if (xTaskCreate(wifi_scan_retry_task, "wf_scan_rt", 4096, nullptr, 5, nullptr) == pdPASS) {
                 return true; // 后台自动断开后重试，UI 显示扫描中
             }
             s_wifi_scan_retry_busy = false;
@@ -7004,7 +7004,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.57\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.58\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -9770,7 +9770,7 @@ static void open_ai_page(void) {
     g_ai_open = true;
     if (!s_ai_touch_task_on.load()) {
         s_ai_touch_task_on.store(true);
-        if (xTaskCreateWithCaps(ai_touch_gesture_task, "ai_touch", 4096, nullptr, 4, nullptr, MALLOC_CAP_SPIRAM) != pdPASS) {
+        if (xTaskCreate(ai_touch_gesture_task, "ai_touch", 3072, nullptr, 4, nullptr) != pdPASS) {
             s_ai_touch_task_on.store(false);
         }
     }
@@ -11643,7 +11643,7 @@ static void nav_ui_watchdog_task(void* arg) {
 static void nav_tcp_init_check_task(void* /*arg*/) {
     for (int i = 0; i < 30; ++i) {
         if (g_tcp_created) break;
-        if (xTaskCreateWithCaps(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr, MALLOC_CAP_SPIRAM) == pdPASS) {
+        if (xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr) == pdPASS) {
             g_tcp_created = 2;
             break;
         }
@@ -11663,7 +11663,7 @@ static bool board_has_wifi_ip(void) {
 
 static void start_nav_tcp_once(void) {
     if (g_tcp_created > 0) return;
-    BaseType_t ok = xTaskCreateWithCaps(nav_tcp_task, "nav_tcp", 12288, nullptr, 5, nullptr, MALLOC_CAP_SPIRAM);
+    BaseType_t ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
     if (ok == pdPASS) g_tcp_created = 3;
     else {
         ok = xTaskCreate(nav_tcp_task, "nav_tcp", 8192, nullptr, 5, nullptr);
@@ -12087,7 +12087,7 @@ static void nav_net_bootstrap_task(void* /*arg*/) {
         s_lw_started = true;
         BaseType_t lw_ok = xTaskCreateWithCaps(nav_loc_weather_task, "loc_wx", 16384, nullptr, 3, nullptr, MALLOC_CAP_SPIRAM);
         if (lw_ok != pdPASS) ESP_LOGW(TAG, "loc_wx task create failed");
-        if (xTaskCreateWithCaps(nav_lan_discover_task, "lan_disc", 6144, nullptr, 3, nullptr, MALLOC_CAP_SPIRAM) != pdPASS) {
+        if (xTaskCreate(nav_lan_discover_task, "lan_disc", 4096, nullptr, 3, nullptr) != pdPASS) {
             ESP_LOGW(TAG, "lan_disc task create failed");
         }
     }
@@ -12312,7 +12312,7 @@ void nav_panel_init(void) {
     g_nav_init_stage = 4;
     // HTTP 服务延后到 WiFi 拿到 IP 后由 net_bootstrap 拉起，避免启动期占用内部 SRAM 栈挤占 WiFi/BLE
     g_nav_init_done = 1;
-    xTaskCreateWithCaps(nav_net_bootstrap_task, "nav_net_boot", 12288, nullptr, 5, nullptr, MALLOC_CAP_SPIRAM);
+    xTaskCreate(nav_net_bootstrap_task, "nav_net_boot", 4096, nullptr, 5, nullptr);
     nav_diag_mark(24, 0);
     nav_tf_init();
     nav_diag_mark(25, 0);
