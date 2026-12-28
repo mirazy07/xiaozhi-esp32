@@ -172,7 +172,7 @@ private:
     i2c_master_bus_handle_t i2c_bus_;
     esp_io_expander_handle_t io_expander = NULL;
     LcdDisplay* display_;
-    PowerSaveTimer* power_save_timer_;
+    PowerSaveTimer* power_save_timer_ = nullptr;
     EspVideo* camera_;
 
     void InitializePowerSaveTimer() {
@@ -445,7 +445,7 @@ public:
     }
 
 virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
-        if (level != PowerSaveLevel::LOW_POWER) {
+        if (level != PowerSaveLevel::LOW_POWER && power_save_timer_ != nullptr) {
             power_save_timer_->WakeUp();
         }
         WifiBoard::SetPowerSaveLevel(level);
@@ -504,7 +504,7 @@ virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
     }
 
 virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
-        if (level != PowerSaveLevel::LOW_POWER) {
+        if (level != PowerSaveLevel::LOW_POWER && power_save_timer_ != nullptr) {
             power_save_timer_->WakeUp();
         }
         WifiBoard::SetPowerSaveLevel(level);
