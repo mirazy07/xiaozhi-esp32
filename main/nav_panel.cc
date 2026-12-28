@@ -635,6 +635,7 @@ static bool      s_music_push_sess   = false;
 static bool      s_nav_push_open     = false;
 static bool      s_nav_home_latch    = false;
 static bool      s_nav_push_sess     = false;
+static volatile uint32_t s_nav_last_push_ms = 0; // v41.66 最近一次手机导航推送时间：会话空闲 20s 即结束，下一轮推送按新会话唤醒
 static lv_obj_t* s_set_btns[8] = {nullptr};
 static int       s_set_btn_cnt = 0;
 static lv_obj_t* s_music_btns[3] = {nullptr, nullptr, nullptr};
@@ -5940,10 +5941,14 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     // 1) APP 新会话推送（开播音乐/新导航会话）允许唤醒副屏对应页；
     // 2) 用户主动退回桌面/叉掉后（home_latch=true），本次会话内的切歌/暂停恢复/导航心跳绝不自动弹回；
     // 3) 只有用户手动再点开、语音命令、APP 明确 open=1 或下一段全新会话才解除锁存。
-    if (s_nav_push_sess && !s_nav_manual_open && d.fresh && (now - d.stamp_ms > 20000u)) {
+    // v41.66：推送会话是否结束只看「最近一次手机推送」是否已静默 20s；不得依赖 g_nav.fresh/stamp
+    // （回桌面清零 g_nav 后原判据永不成立，导致会话永远不结束、新一轮导航推送永远被旧锁存挡住）
+    if (s_nav_push_sess && !s_nav_manual_open && s_nav_last_push_ms != 0 &&
+        (uint32_t)(now - s_nav_last_push_ms) > 20000u) {
         s_nav_push_sess = false;
         s_nav_push_open = false;
         s_nav_home_latch = false;
+        s_nav_last_push_ms = 0;
     }
     static uint32_t s_manual_empty_ms = 0;
     if ((g_music_manual || s_music_push_open) && g_music_title[0] == '\0') {
@@ -6431,9 +6436,15 @@ static void handle_nav_json(const char* body) {
         uint32_t old_rem = g_nav.rem_m;
         if (d.stop) {
             s_nav_push_sess = false; s_nav_push_open = false; s_nav_home_latch = false;
-        } else if (!s_nav_push_sess) {
-            s_nav_push_sess = true;
-            if (!s_nav_home_latch) s_nav_push_open = true;
+            s_nav_last_push_ms = 0;
+        } else {
+            s_nav_last_push_ms = d.stamp_ms;
+            if (!s_nav_push_sess) {
+                // v41.66：上一轮推送会话已结束 → 本轮是全新导航会话，清除上一轮的回桌面锁存并唤醒导航页
+                s_nav_push_sess = true;
+                s_nav_home_latch = false;
+                s_nav_push_open = true;
+            }
         }
         nav_set(d);
         (void)old_rem;
@@ -7036,7 +7047,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.65\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.66\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -7946,9 +7957,15 @@ void nav_panel_ble_snapshot_ex(const char* turn, int dist, int speed, int alt, i
     if (stop) {
         clear_map_scene();
         s_nav_push_sess = false; s_nav_push_open = false; s_nav_home_latch = false;
-    } else if (!s_nav_push_sess) {
-        s_nav_push_sess = true;
-        if (!s_nav_home_latch) s_nav_push_open = true;
+        s_nav_last_push_ms = 0;
+    } else {
+        s_nav_last_push_ms = d.stamp_ms;
+        if (!s_nav_push_sess) {
+            // v41.66：上一轮推送会话已结束 → 全新导航会话，清除旧的回桌面锁存并唤醒导航页
+            s_nav_push_sess = true;
+            s_nav_home_latch = false;
+            s_nav_push_open = true;
+        }
     }
     nav_set(d);
 }
