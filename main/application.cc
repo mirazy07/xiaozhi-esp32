@@ -9,6 +9,7 @@ extern "C" void nav_diag_mark(int step, uint32_t arg);
 #include "display.h"
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
+#include "nav_ble.h" // v41.71 AI 对话/表情镜像到手机（BLE + MQTT 远程）
 #include "settings.h"
 #include "system_info.h"
 #include "text_glyph_payload.h"
@@ -775,6 +776,7 @@ void Application::InitializeProtocol() {
                               glyphs = std::move(glyphs), bpp]() {
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
+                        nav_mirror_chat("assistant", message.c_str()); // v41.71
                     });
                 }
             }
@@ -791,6 +793,7 @@ void Application::InitializeProtocol() {
                           glyphs = std::move(glyphs), bpp]() {
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
+                    nav_mirror_chat("user", message.c_str()); // v41.71
                 });
             }
         } else if (strcmp(type->valuestring, "llm") == 0) {
@@ -798,6 +801,7 @@ void Application::InitializeProtocol() {
             if (cJSON_IsString(emotion)) {
                 Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
                     display->SetEmotion(emotion_str.c_str());
+                    nav_mirror_emotion(emotion_str.c_str()); // v41.71
                 });
             }
         } else if (strcmp(type->valuestring, "mcp") == 0) {
@@ -851,6 +855,7 @@ void Application::InitializeProtocol() {
                 if (payload_json) {
                     Schedule([this, display, payload_str = std::string(payload_json.get())]() {
                         display->SetChatMessage("system", payload_str.c_str());
+                        nav_mirror_chat("system", payload_str.c_str()); // v41.71
                     });
                 }
             } else {
@@ -896,6 +901,8 @@ void Application::Alert(const char* status, const char* message, const char* emo
     display->SetStatus(status);
     display->SetEmotion(emotion);
     display->SetChatMessage("system", message);
+    nav_mirror_emotion(emotion); // v41.71
+    nav_mirror_chat("system", message);
     if (!sound.empty()) {
         audio_service_.PlaySound(sound);
     }
@@ -1257,6 +1264,7 @@ void Application::ShowStartupWakeWordHint() {
     }
     ESP_LOGI(TAG, "Startup wake word hint: %s", message.c_str());
     Board::GetInstance().GetDisplay()->SetChatMessage("assistant", message.c_str());
+    nav_mirror_chat("assistant", message.c_str()); // v41.71
     startup_wake_word_hint_message_ = std::move(message);
     ESP_ERROR_CHECK(esp_timer_start_once(startup_wake_word_hint_timer_, 5000 * 1000));
 }
@@ -1334,6 +1342,7 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
             Schedule([this, id, text]() {
                 if (GetDeviceState() == kDeviceStateNotifying && notification_playback_id_ == id) {
                     Board::GetInstance().GetDisplay()->SetChatMessage("assistant", text.c_str());
+                    nav_mirror_chat("assistant", text.c_str()); // v41.71
                 }
             });
         },

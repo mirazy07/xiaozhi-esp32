@@ -211,7 +211,14 @@ static lv_obj_t* g_ai_task_hint = nullptr;
 static lv_obj_t* g_ai_task_to_usage_btn = nullptr;
 static lv_obj_t* g_ai_task_back_btn = nullptr;
 static lv_obj_t* g_ai_task_test_btn = nullptr;
-static int g_ai_page_idx = 1; // 默认进入「任务进行」页，左右滑或点「用量」切到 Token 总览
+// v41.72 Glance 大字三态页（页 2）：on it.(绿) / your turn.(琥珀闪) / all set.(蓝) / idle.(灰)
+static lv_obj_t* g_ai_glance_layer = nullptr;
+static lv_obj_t* g_ai_glance_word = nullptr;
+static lv_obj_t* g_ai_glance_sub = nullptr;
+static lv_obj_t* g_ai_glance_hint = nullptr;
+static lv_obj_t* g_ai_glance_task_btn = nullptr;
+static lv_obj_t* g_ai_glance_back_btn = nullptr;
+static int g_ai_page_idx = 1; // 默认进入「任务进行」页，0=用量 1=任务 2=Glance
 static volatile int s_ai_task_state = 0;   // 0=空闲 1=待确认(橙闪) 2=进行中 3=完成(绿)
 static volatile int s_ai_task_pct = 0;     // 0..100
 static char s_ai_task_name[64] = "暂无进行中的任务";
@@ -234,6 +241,8 @@ static void ai_task_ui_tick(uint32_t now);
 static void build_bat_overlay(lv_obj_t* scr);
 static void bat_ov_poll(uint32_t nowm);
 static void ai_task_apply_http(int state, int pct, const char* name, const char* model, bool popup);
+void nav_mirror_ai_state(void);   // v41.71 AI 状态镜像上行（实现在 ai_task_apply_http 后）
+extern const char* nav_mirror_topic(void);
 static void close_ai_page(void);
 static void ai_ui_tick(void);
 static void ai_request_fetch(bool force);
@@ -456,6 +465,10 @@ static lv_obj_t* w_al_title      = nullptr;
 static lv_obj_t* w_al_text       = nullptr;
 static std::atomic<int> g_req_w_cmd{-1};
 static std::atomic<bool> g_req_mu_close{false};
+// v41.67：手机显式唤醒导航页（第一优先级），由 BLE TYPE_UI cmd=6 / HTTP /nav/wake 调用
+void nav_panel_ble_wake_nav(void);
+// v41.70：手机显式唤醒音乐页（第一优先级），由 BLE TYPE_UI cmd=7 / HTTP /music?open=1 调用
+void nav_panel_ble_wake_music(void);
 
 // BikeHud 仪表模式借鉴（纯用我们的 SmoothFont + 曜石黑微光 + 主题色渲染）：大速度进度圆环页
 static bool      g_dash_open     = false;
@@ -496,6 +509,7 @@ static void close_dash_page(void);
 static void dash_poll(lv_timer_t* timer);
 static void close_info_panel(void);
 static void close_music_now(void);
+void nav_settings_set(bool open);
 static void parse_weather_json(const char* body);
 static void weather_store_from_ble(const uint8_t* b, int len);
 static void close_settings_now();
@@ -636,6 +650,7 @@ static bool      s_nav_push_open     = false;
 static bool      s_nav_home_latch    = false;
 static bool      s_nav_push_sess     = false;
 static volatile uint32_t s_nav_last_push_ms = 0; // v41.66 最近一次手机导航推送时间：会话空闲 20s 即结束，下一轮推送按新会话唤醒
+static std::atomic<bool> s_phone_wake_close_others{false}; // v41.68 手机显式唤醒：由 LVGL 线程关闭其它前台页
 static lv_obj_t* s_set_btns[8] = {nullptr};
 static int       s_set_btn_cnt = 0;
 static lv_obj_t* s_music_btns[3] = {nullptr, nullptr, nullptr};
@@ -1786,8 +1801,12 @@ static void draw_poly_arrow(lv_layer_t* layer, uint32_t hex, lv_opa_t opa,
 }
 
 // 带朝向光束与白色描边的导航自车箭头（替代旧版四圈同心圆靶心）
+// v41.67 实机反馈：北朝上模式下蓝色车头箭头与实际行驶方向相反，
+// 增加 180° 航向补偿；默认启用，可通过 GET /arrowflip?on=0|1 实时切换验证，无需重刷固件。
+static volatile bool s_car_arrow_flip = true;
+
 static void draw_nav_car_blip(lv_layer_t* layer, float bx, float by, float hdg_rad, bool north_up, const MapPreset& P) {
-    float ang = north_up ? hdg_rad : 0.0f;
+    float ang = north_up ? (hdg_rad + (s_car_arrow_flip ? 3.14159265f : 0.0f)) : 0.0f;
     float ca = cosf(ang), sa = sinf(ang);
     // 前向柔和光束（两层低透明度扇形三角）
     map_tri(layer, P.blip, LV_OPA_10,
@@ -5464,6 +5483,7 @@ static void touch_poll(lv_timer_t* /*timer*/) {
     else if (ai_cmd == 2 && g_ai_open) { ai_task_show_page(1); }
     else if (ai_cmd == 4 && g_ai_open) { ai_request_fetch(true); }
     else if (ai_cmd == 5 && g_ai_open) { g_ai_test_until_ms = now_ms() + 6000u; ai_task_ui_tick(now_ms()); }
+    else if (ai_cmd == 6 && g_ai_open) { ai_task_show_page(2); } // v41.72 Glance 大字页
     bool gal_open = nav_tf_gallery_open();
     bool lch_vis = (g_home_lch_mode && !g_portrait_on && !g_set_open && !g_music_open && !g_music_manual && !gal_open && !g_weather_open && !g_rad_open && !g_rp_open);
     bool info_vis = (g_info_layer != nullptr && !lv_obj_has_flag(g_info_layer, LV_OBJ_FLAG_HIDDEN) && !g_portrait_on);
@@ -5883,6 +5903,26 @@ static void nav_poll(lv_timer_t* /*timer*/) {
         else open_weather_page();
     } else if (wcmd == 4) { if (!g_dash_open) open_dash_page(); }
     else if (wcmd == 5) { if (g_dash_open) close_dash_page(); }
+    // v41.67 用户定稿：BLE TYPE_UI cmd=6 是手机显式唤醒导航页（第一优先级，无条件解除回桌面锁存）
+    else if (wcmd == 6) { nav_panel_ble_wake_nav(); }
+    // v41.70 用户定稿：BLE TYPE_UI cmd=7 是手机显式唤醒音乐页（第一优先级，无条件解除回桌面锁存）
+    else if (wcmd == 7) { nav_panel_ble_wake_music(); }
+    // v41.68：手机发起第一优先级，在 LVGL 线程内关闭其它前台页并置顶导航层，确保推送真正可见
+    if (s_phone_wake_close_others.exchange(false)) {
+        if (g_weather_open) close_weather_page();
+        nav_settings_set(false);
+        close_info_panel();
+        close_ai_page();
+        close_radio_page(true);
+        close_route_picker_page();
+        close_badge_page();
+        close_music_now();
+        s_nav_home_latch = false;
+        s_nav_push_open = true;
+        s_nav_push_sess = true;
+        s_nav_last_push_ms = now_ms();
+        s_home_latch_ms = 0;
+    }
     if (g_req_mu_close.exchange(false)) close_music_now();
     static uint32_t s_last_cfg_seq = 0;
     uint32_t cfg_seq_now = g_cfg_seq.load();
@@ -5945,9 +5985,10 @@ static void nav_poll(lv_timer_t* /*timer*/) {
     // （回桌面清零 g_nav 后原判据永不成立，导致会话永远不结束、新一轮导航推送永远被旧锁存挡住）
     if (s_nav_push_sess && !s_nav_manual_open && s_nav_last_push_ms != 0 &&
         (uint32_t)(now - s_nav_last_push_ms) > 20000u) {
+        // v41.67 用户定稿：超时只结束旧推送会话，绝不在此自主清除 s_nav_home_latch；
+        // 回桌面后由板端自行解锁 = 自主弹回唤醒界面，必须等手机再次发起（首包/显式唤醒）才解锁。
         s_nav_push_sess = false;
         s_nav_push_open = false;
-        s_nav_home_latch = false;
         s_nav_last_push_ms = 0;
     }
     static uint32_t s_manual_empty_ms = 0;
@@ -6438,9 +6479,10 @@ static void handle_nav_json(const char* body) {
             s_nav_push_sess = false; s_nav_push_open = false; s_nav_home_latch = false;
             s_nav_last_push_ms = 0;
         } else {
+            // v41.69：仅「新导航会话首包」解锁唤醒（首包=上一会话静默20s结束后的第一包，或显式唤醒后）；
+            // 同会话心跳绝不调用 wake，绝不翻转用户在副屏退回桌面的操作。显式唤醒仍走 /nav/wake 与 BLE cmd=6。
             s_nav_last_push_ms = d.stamp_ms;
             if (!s_nav_push_sess) {
-                // v41.66：上一轮推送会话已结束 → 本轮是全新导航会话，清除上一轮的回桌面锁存并唤醒导航页
                 s_nav_push_sess = true;
                 s_nav_home_latch = false;
                 s_nav_push_open = true;
@@ -7047,7 +7089,7 @@ static void process_request(int fd, const char* req, int req_len) {
         int time_ok = (localtime_r(&tn, &tti) && tti.tm_year + 1900 >= 2024) ? 1 : 0;
         int n = snprintf(r, sizeof(r),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"ver\":\"v41.66\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
+            "{\"ok\":true,\"ver\":\"v41.72\",\"nav_portrait\":%d,\"roads\":%d,\"route_n\":%d,"
             "\"ble_conn\":%d,\"ble_mtu\":%d,\"ble_crc_err\":%lu,\"ble_msg_ok\":%lu,\"ble_rx_age_ms\":%lu,"
             "\"settings_open\":%d,\"vol\":%d,\"bri\":%d,\"t_ok\":%lu,\"t_err\":%lu,\"t_frames\":%lu,\"t_lx\":%d,\"t_ly\":%d,\"drag\":%d,\"music_open\":%d,\"music_manual\":%d,\"music_snooze\":%d,\"music_auto\":%d,\"lane_n\":%d,\"alt_now\":%d,\"wx_elev\":%d,\"north_up\":%d,\"m_rx\":%lu,\"m_len\":%d,"
             "\"lch_mode\":%d,\"ble_init_rc\":%d,\"ble_adv_rc\":%d,\"ble_sync\":%d,\"ble_mem\":%d,\"ble_blk\":%d,"
@@ -7085,9 +7127,9 @@ static void process_request(int fd, const char* req, int req_len) {
         int an = snprintf(asb, sizeof(asb),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
             "{\"ok\":true,\"seq\":%lu,\"state\":%d,\"pct\":%d,\"name\":\"%s\",\"model\":\"%s\",\"detail\":\"%s\""
-            ",\"opts\":\"%s\",\"optsig\":\"%s\",\"pick\":\"%s\",\"pick_seq\":%lu,\"pmsg\":\"%s\"}",
+            ",\"opts\":\"%s\",\"optsig\":\"%s\",\"pick\":\"%s\",\"pick_seq\":%lu,\"pmsg\":\"%s\",\"mqtop\":\"%s\"}",
             CORS_HDR, (unsigned long)s_ai_task_seq.load(), (int)s_ai_task_state, (int)s_ai_task_pct, en, em, ed,
-            eo, esig, epick, (unsigned long)s_ai_pick_seq.load(), epm);
+            eo, esig, epick, (unsigned long)s_ai_pick_seq.load(), epm, nav_mirror_topic());
         if (an < 0 || an >= (int)sizeof(asb)) an = (int)sizeof(asb) - 1;
         send_all_blocking(fd, asb, an);
         return;
@@ -7115,12 +7157,14 @@ static void process_request(int fd, const char* req, int req_len) {
             if (pm[0]) {
                 snprintf(s_ai_pick_pmsg, sizeof(s_ai_pick_pmsg), "%.240s", pm);
                 utf8_trim_partial(s_ai_pick_pmsg);
+                nav_mirror_ai_state(); // v41.71 PC 回执镜像上行
             }
             if (pk[0]) {
                 snprintf(s_ai_pick, sizeof(s_ai_pick), "%.40s#%.10s", sig, pk);
                 utf8_trim_partial(s_ai_pick);
                 s_ai_pick_pmsg[0] = '\0';
                 s_ai_pick_seq.fetch_add(1);
+                nav_mirror_ai_state(); // v41.71 手机/PC 点选结果镜像上行
             }
             static EXT_RAM_BSS_ATTR char mpb[640];
             int mn = snprintf(mpb, sizeof(mpb),
@@ -7171,16 +7215,27 @@ static void process_request(int fd, const char* req, int req_len) {
 
     if (strncmp(req, "GET /timesync", 13) == 0) {
         long long ts = (long long)query_int(req, "t", 0);
-        if (ts > 1700000000LL && ts < 2147000000LL) {
+        time_t nowt = time(nullptr);
+        bool ts_ok = (ts > 1700000000LL && ts < 2147000000LL);
+        bool clock_ok = ((long long)nowt > 1700000000LL && (long long)nowt < 2147000000LL);
+        long long diff = (long long)nowt - ts;
+        if (diff < 0) diff = -diff;
+        // v41.67：已对时的板子只接受与当前时间相差 ≤5 分钟的对时戳（时钟未对时则首包无条件接受）。
+        // 旧逻辑任意 1700000000..2147000000 的戳都直接 settimeofday，外部误传「本地时间(+8h)」会让副屏时钟快进几个小时。
+        bool applied = false;
+        if (ts_ok && (!clock_ok || diff <= 300LL)) {
             struct timeval tv;
             tv.tv_sec = (time_t)ts;
             tv.tv_usec = 0;
             settimeofday(&tv, nullptr);
+            applied = true;
+        } else if (ts_ok) {
+            ESP_LOGW(TAG, "timesync rejected: ts=%lld now=%lld diff=%lld", ts, (long long)nowt, diff);
         }
         static EXT_RAM_BSS_ATTR char tsb[512];
         int tn = snprintf(tsb, sizeof(tsb),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n"
-            "{\"ok\":true,\"now\":%lld}", CORS_HDR, (long long)time(nullptr));
+            "{\"ok\":true,\"applied\":%d,\"now\":%lld}", CORS_HDR, (int)applied, (long long)time(nullptr));
         if (tn < 0 || tn >= (int)sizeof(tsb)) tn = (int)sizeof(tsb) - 1;
         send_all_blocking(fd, tsb, tn);
         return;
@@ -7531,16 +7586,9 @@ static void process_request(int fd, const char* req, int req_len) {
             nav_panel_ble_music(mt, ma, "", mplay != 0, nullptr);
         }
         if (mopen_q == 1) {
-            // 明确 open=1 请求（APP 手动推送按钮）视为用户主动打开，解除回桌面锁存
-            s_music_home_latch = false;
-            s_music_push_open = false;
-            g_music_snooze = false;
-            g_music_auto = false;
-            g_music_manual = true;
-            g_music_open = true;
-            g_music_dirty = true;
-            nav_tf_yield_to_phone();
-            // 禁止在 HTTP TCP 线程直接 enter_portrait：竖屏切换由 LVGL 线程 nav_poll 统一执行
+            // v41.70：明确 open=1（APP 手动强制唤醒按钮）统一走 LVGL 线程显式唤醒：
+            // 解除回桌面锁存 + 关其它前台页 + 竖屏显示音乐页，与 BLE TYPE_UI cmd=7 完全一致
+            g_req_w_cmd.store(7);
         }
         if (query_int(req, "close", 0) == 1) g_req_mu_close.store(true);
         char r[512];
@@ -7653,6 +7701,27 @@ static void process_request(int fd, const char* req, int req_len) {
         g_req_lch_app.store(app_id);
         char r[384];
         int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"id\":%d}", CORS_HDR, app_id);
+        send_all_blocking(fd, r, n);
+        return;
+    }
+
+    if (strncmp(req, "GET /arrowflip", 14) == 0) {
+        // v41.67：北朝上车头箭头 180° 补偿开关，on=0 关 / on=1 开，实时生效
+        if (strstr(req, "on=0") != nullptr) s_car_arrow_flip = false;
+        else if (strstr(req, "on=1") != nullptr) s_car_arrow_flip = true;
+        char r[384];
+        int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"flip\":%d}", CORS_HDR, (int)s_car_arrow_flip);
+        if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
+        send_all_blocking(fd, r, n);
+        return;
+    }
+
+    if (strncmp(req, "GET /nav/wake", 13) == 0) {
+        // v41.67：手机显式唤醒导航页（第一优先级），无条件解除回桌面锁存
+        nav_panel_ble_wake_nav();
+        char r[384];
+        int n = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sConnection: close\r\n\r\n{\"ok\":true,\"wake\":1}", CORS_HDR);
+        if (n < 0 || n >= (int)sizeof(r)) n = (int)sizeof(r) - 1;
         send_all_blocking(fd, r, n);
         return;
     }
@@ -7926,6 +7995,42 @@ static void nav_tcp_task(void* /*arg*/) {
 // ---------------------------------------------------------------------------
 // BLE 显示投影入口（由 nav_ble.cc 解码重组后调用，与 HTTP 共用同一套状态机）
 // ---------------------------------------------------------------------------
+// v41.67 用户定稿原则：手机发起的任何唤醒都是第一优先级；屏幕回到桌面后板端绝不自主弹回，
+// 必须等手机再次发起才解锁。本函数即手机显式唤醒导航页的唯一板端入口。
+void nav_panel_ble_wake_nav(void) {
+    bool need_close = s_nav_home_latch || s_home_latch_ms != 0 || g_ai_open || g_rad_open ||
+                      g_set_open || g_weather_open || g_bd_open || g_rp_open || g_music_open;
+    s_nav_home_latch = false;
+    s_nav_push_open = true;
+    s_nav_push_sess = true;
+    s_nav_last_push_ms = now_ms();
+    s_home_latch_ms = 0;
+    if (need_close) s_phone_wake_close_others.store(true);
+    ESP_LOGI(TAG, "phone wake nav: first priority, home latch cleared");
+}
+
+// v41.70：手机显式唤醒音乐页（BLE TYPE_UI cmd=7，LVGL 线程执行）。
+// 与导航唤醒对称：无条件解除回桌面锁存、关闭其它前台页，但绝不随之打开导航页。
+void nav_panel_ble_wake_music(void) {
+    if (g_weather_open) close_weather_page();
+    nav_settings_set(false);
+    close_info_panel();
+    close_ai_page();
+    close_radio_page(true);
+    close_route_picker_page();
+    close_badge_page();
+    if (g_dash_open) close_dash_page();
+    s_nav_home_latch = false;
+    s_nav_push_open = false;
+    s_music_home_latch = false;
+    s_music_push_open = true;
+    s_music_push_sess = true;
+    g_music_snooze = false;
+    g_music_auto = false;
+    s_home_latch_ms = 0;
+    ESP_LOGI(TAG, "phone wake music: first priority, home latch cleared");
+}
+
 void nav_panel_ble_snapshot_ex(const char* turn, int dist, int speed, int alt, int temp,
                                bool has_temp, float hdg, float mpp, const char* road, bool stop,
                                uint32_t rem_m, uint32_t rem_s, uint8_t progress,
@@ -7959,9 +8064,9 @@ void nav_panel_ble_snapshot_ex(const char* turn, int dist, int speed, int alt, i
         s_nav_push_sess = false; s_nav_push_open = false; s_nav_home_latch = false;
         s_nav_last_push_ms = 0;
     } else {
+        // v41.69：仅「新导航会话首包」解锁唤醒；同会话心跳绝不翻转用户退回桌面的操作
         s_nav_last_push_ms = d.stamp_ms;
         if (!s_nav_push_sess) {
-            // v41.66：上一轮推送会话已结束 → 全新导航会话，清除旧的回桌面锁存并唤醒导航页
             s_nav_push_sess = true;
             s_nav_home_latch = false;
             s_nav_push_open = true;
@@ -7997,14 +8102,17 @@ void nav_panel_ble_music(const char* title, const char* artist, const char* lyri
     }
     g_music_dirty = true;
     g_music_last_ms = now_ms();
-    // v41.61：APP 推送新音乐会话可打开音乐页；用户叉掉/回桌面置 s_music_home_latch 后本次播放不再自动弹回。
+    // v41.68：手机发起第一优先级——推送新歌（新会话）无条件解除回桌面锁存并唤醒音乐页；
+    // 同一首歌的进度/心跳仍受 s_music_home_latch 约束，回桌面后不自主弹回。
     if (!title || title[0] == '\0') {
         s_music_push_sess = false;
         s_music_push_open = false;
         s_music_home_latch = false;
-    } else if (!s_music_push_sess) {
+    } else if (!s_music_push_sess || !same_title) {
         s_music_push_sess = true;
-        if (!s_music_home_latch) s_music_push_open = true;
+        s_music_home_latch = false;
+        s_music_push_open = true;
+        s_home_latch_ms = 0;
     }
     g_music_auto = false;
     if (!(g_music_manual || s_music_push_open) && g_music_open) g_music_open = false;
@@ -9390,8 +9498,26 @@ static void ensure_ai_mutex(void) {
 static void slice_object(const char* start, const char* end_limit, char* out, size_t cap) {
     out[0] = '\0';
     if (!start || start >= end_limit || *start != '{') return;
-    const char* end = strchr(start, '}');
-    if (!end || end > end_limit) return;
+    // v41.67：按大括号深度配对（跳过字符串内括号），旧实现取第一个 '}' 会在嵌套对象/转义引号处截断
+    int depth = 0;
+    bool in_str = false, esc = false;
+    const char* end = nullptr;
+    for (const char* p = start; p < end_limit && *p; ++p) {
+        char ch = *p;
+        if (in_str) {
+            if (esc) esc = false;
+            else if (ch == '\\') esc = true;
+            else if (ch == '"') in_str = false;
+        } else if (ch == '"') {
+            in_str = true;
+        } else if (ch == '{') {
+            depth++;
+        } else if (ch == '}') {
+            depth--;
+            if (depth == 0) { end = p; break; }
+        }
+    }
+    if (!end) return;
     size_t len = (size_t)(end - start + 1);
     if (len >= cap) len = cap - 1;
     memcpy(out, start, len);
@@ -9399,10 +9525,10 @@ static void slice_object(const char* start, const char* end_limit, char* out, si
 }
 
 static bool ai_parse_summary(char* buf) {
-    if (!buf || !strstr(buf, "\"cards\"") || json_get_bool(buf, "warming_up")) return false;
+    if (!buf) return false;
+    bool warm = json_get_bool(buf, "warming_up");
     static AiMonData tmp; // static 避免大结构体占栈触发 -Werror=frame-larger-than
     memset(&tmp, 0, sizeof(tmp));
-    tmp.valid = true;
     tmp.alert_all = json_get_bool(buf, "alert_all");
     json_get_str(buf, "stamp", tmp.stamp, sizeof(tmp.stamp));
     tmp.stamp[11] = '\0';
@@ -9415,9 +9541,9 @@ static bool ai_parse_summary(char* buf) {
         tmp.wb_conn = json_get_bool(wseg, "connected");
     }
 
-    const char* cp = strstr(buf, "\"cards\":[");
-    if (!cp) cp = strstr(buf, "\"cards\": [");
-    if (!cp) cp = strchr(buf, '[');
+    // v41.67：不再按「首个 [」兜底，只在 cards 键存在时解析卡片；总量解析不依赖 cards 是否存在
+    const char* cp = strstr(buf, "\"cards\"");
+    if (cp) cp = strchr(cp, '[');
     for (int i = 0; i < 3; i++) {
         if (cp) cp = strchr(cp, '{');
         if (!cp) break;
@@ -9489,8 +9615,14 @@ static bool ai_parse_summary(char* buf) {
         mp = strchr(mp, '}');
         if (mp) mp++;
     }
-    if (tmp.cards[0].name[0] == '\0') return false;
-    snprintf(tmp.status, sizeof(tmp.status), "连接 %s", tmp.stamp[0] ? tmp.stamp : "--:--");
+    // v41.67：只要拿到总量(usage)或任一卡片就接受；预热包(warming_up)无数据才丢弃，避免整包被拒导致总量一直 "--"
+    bool has_cards = (tmp.cards[0].name[0] != '\0');
+    bool has_usage = (tmp.t_num[0] != '\0' || tmp.d7_num[0] != '\0' || tmp.d30_num[0] != '\0');
+    if (!has_cards && !has_usage) return false;
+    if (warm && !has_usage) return false;
+    tmp.valid = true;
+    snprintf(tmp.status, sizeof(tmp.status), "%s %s",
+             warm ? "预热中" : "连接", tmp.stamp[0] ? tmp.stamp : "--:--");
     ensure_ai_mutex();
     if (g_ai_mux && xSemaphoreTake(g_ai_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
         uint32_t r = s_ai.rev + 1;
@@ -9513,7 +9645,9 @@ static bool ai_has_wifi_ip(void) {
 static bool ai_http_fetch_once(void) {
     size_t total = 0;
     bool ok = false;
-    char* buf = (char*)heap_caps_malloc(24576, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    bool warm_only = false;
+    const size_t cap = 32768; // v41.67：24KB 在 usage.days/models 变长时会截断响应尾部（总量字段丢失），扩到 32KB
+    char* buf = (char*)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!buf) return false;
     auto net = Board::GetInstance().GetNetwork();
     if (net) {
@@ -9526,8 +9660,8 @@ static bool ai_http_fetch_once(void) {
             if (http->Open("GET", g_ai_url)) {
                 auto sc = http->GetStatusCode();
                 if (sc && *sc == 200) {
-                    while (total + 1 < 24576) {
-                        auto r = http->Read(buf + total, 24576 - 1 - total);
+                    while (total + 1 < cap) {
+                        auto r = http->Read(buf + total, cap - 1 - total);
                         if (!r || *r <= 0) break;
                         total += (size_t)(*r);
                     }
@@ -9540,12 +9674,15 @@ static bool ai_http_fetch_once(void) {
     if (ok) {
         buf[total] = '\0';
         ok = ai_parse_summary(buf);
+        if (!ok && (strstr(buf, "\"warming_up\"") != nullptr || strstr(buf, "\"cards\"") != nullptr)) {
+            warm_only = true; // 200 且是预热/结构未就绪，不是断网
+        }
     }
     heap_caps_free(buf);
     if (!ok) {
         ensure_ai_mutex();
         if (g_ai_mux && xSemaphoreTake(g_ai_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
-            snprintf(s_ai.status, sizeof(s_ai.status), "未连接");
+            snprintf(s_ai.status, sizeof(s_ai.status), "%s", warm_only ? "预热中…" : "未连接");
             s_ai.rev++;
             xSemaphoreGive(g_ai_mux);
         }
@@ -9766,13 +9903,17 @@ static void build_ai_task_layer(lv_obj_t* scr) {
     lv_obj_t* ml = moto_make_cjk(mc, 12, 6, 92, 22, "所在模型", MC_QUIET, 0x0F1520u,
                                  false, false, nullptr, nullptr);
     set_label_font(ml, &nav_smooth_16, 22);
-    g_ai_task_model = moto_make_cjk(mc, 12, 30, 290, 28, "WorkBuddy", MC_WHITE, 0x0F1520u,
+    g_ai_task_model = moto_make_cjk(mc, 12, 30, 268, 28, "WorkBuddy", MC_WHITE, 0x0F1520u,
                                     false, true, nullptr, nullptr);
     set_label_font(g_ai_task_model, &nav_smooth_22, 28);
     lv_label_set_long_mode(g_ai_task_model, LV_LABEL_LONG_DOT);
-    g_ai_task_pct = moto_make_cjk(mc, 306, 10, 76, 44, "0%", MC_WHITE, 0x0F1520u,
-                                  true, true, nullptr, nullptr);
+    // v41.67 修复百分比截断：nav_smooth_40 的 "100%" 约 120px，原 76px 框必裁；
+    // 模型名让位到 268px（到 x=280），百分比框右对齐到卡片内右边界 x=444（宽 158px）
+    g_ai_task_pct = moto_make_cjk(mc, 286, 10, 158, 44, "0%", MC_WHITE, 0x0F1520u,
+                                  false, true, nullptr, nullptr);
     set_label_font(g_ai_task_pct, &nav_smooth_40, 44);
+    lv_obj_set_style_text_align(g_ai_task_pct, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_long_mode(g_ai_task_pct, LV_LABEL_LONG_CLIP);
     lv_obj_t* tr = make_rect_simple(mc, 12, 65, 432, 7, 0x202B3Bu, 3);
     lv_obj_remove_flag(tr, LV_OBJ_FLAG_CLICKABLE);
     g_ai_task_bar = make_rect_simple(mc, 12, 65, 1, 7, MC_ICE, 3);
@@ -9784,6 +9925,41 @@ static void build_ai_task_layer(lv_obj_t* scr) {
     set_label_font(g_ai_task_hint, &nav_smooth_16, 28);
     lv_label_set_long_mode(g_ai_task_hint, LV_LABEL_LONG_DOT);
     lv_obj_add_flag(g_ai_task_layer, LV_OBJ_FLAG_HIDDEN);
+}
+
+// v41.72 Glance 大字三态页：全屏一个词 + 任务名一行 + 选项提示（参考 Glance Box 三态）
+static void build_ai_glance_layer(lv_obj_t* scr) {
+    if (g_ai_glance_layer || !scr) return;
+    g_ai_glance_layer = make_rect_simple(scr, 0, 0, 480, 320, 0x06090Fu, 0);
+    lv_obj_add_event_cb(g_ai_glance_layer, on_glow_bg_draw, LV_EVENT_DRAW_MAIN, nullptr);
+    lv_obj_add_flag(g_ai_glance_layer, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t* dot = make_rect_simple(g_ai_glance_layer, 14, 19, 10, 10, MC_AMBER, LV_RADIUS_CIRCLE);
+    lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t* ti = moto_make_cjk(g_ai_glance_layer, 32, 9, 166, 30, "AI Glance", MC_WHITE, 0x06090Fu,
+                                 false, true, nullptr, nullptr);
+    set_label_font(ti, &nav_smooth_16, 30);
+    lv_label_set_long_mode(ti, LV_LABEL_LONG_CLIP);
+    g_ai_glance_task_btn = ai_make_btn(g_ai_glance_layer, 204, 10, 46, 32, UI_BTN_BD_HEX, "任务", MC_WHITE);
+    g_ai_glance_back_btn = ai_make_btn(g_ai_glance_layer, 300, 10, 46, 32, UI_BTN_BD_HEX, "返回", MC_WHITE);
+
+    g_ai_glance_word = moto_make_cjk(g_ai_glance_layer, 0, 84, 480, 110, "on it.", MC_WHITE, 0x06090Fu,
+                                     true, true, nullptr, nullptr);
+    set_label_font(g_ai_glance_word, &nav_smooth_40, 110);
+    lv_obj_set_style_text_align(g_ai_glance_word, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(g_ai_glance_word, LV_LABEL_LONG_CLIP);
+    g_ai_glance_sub = moto_make_cjk(g_ai_glance_layer, 0, 206, 480, 32, "AI 待机", MC_QUIET, 0x06090Fu,
+                                    true, true, nullptr, nullptr);
+    set_label_font(g_ai_glance_sub, &nav_smooth_22, 30);
+    lv_obj_set_style_text_align(g_ai_glance_sub, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(g_ai_glance_sub, LV_LABEL_LONG_DOT);
+    g_ai_glance_hint = moto_make_cjk(g_ai_glance_layer, 0, 282, 480, 26,
+                                     "任务页左滑进 Glance · 右滑回任务页", MC_QUIET, 0x06090Fu,
+                                     true, false, nullptr, nullptr);
+    set_label_font(g_ai_glance_hint, &nav_smooth_16, 24);
+    lv_obj_set_style_text_align(g_ai_glance_hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(g_ai_glance_hint, LV_LABEL_LONG_DOT);
+    lv_obj_add_flag(g_ai_glance_layer, LV_OBJ_FLAG_HIDDEN);
 }
 
 // AI 监控页独立触摸采样：不依赖 LVGL 定时器帧率（全屏重绘慢时仍能 40Hz 采样滑动与轻点），只投递原子命令
@@ -9810,7 +9986,8 @@ static void ai_touch_gesture_task(void*) {
                 int dx = lx - sx, adx = dx < 0 ? -dx : dx;
                 int dy = ly - sy, ady = dy < 0 ? -dy : dy;
                 if (adx >= 50 && adx > ady * 2) {
-                    g_ai_nav_cmd.store(dx < 0 ? 1 : 2);
+                    // v41.72 翻页环：任务页(1) 左滑进 Glance(6)；Glance 页(2) 左滑到用量页(1)、右滑回任务页(2)；其余保持原语义
+                    g_ai_nav_cmd.store(dx < 0 ? (g_ai_page_idx == 1 ? 6 : 1) : 2);
                     swiped = true;
                 }
             }
@@ -9826,7 +10003,10 @@ static void ai_touch_gesture_task(void*) {
                     if (y < 0 || y > 56) { x = sx; y = sy; }
                     if (y >= 0 && y <= 56) {
                         // v41.65 修复 AI 页按钮错位：按当前页真实按钮矩形判定（任务/用量 204..250、刷新/测试 252..298、返回 300..346，留 2px 容差）
-                        if (x >= 201 && x < 251) g_ai_nav_cmd.store(g_ai_page_idx == 0 ? 2 : 1);        // 用量页「任务」/ 任务页「用量」
+                        // v41.72：Glance 页(2) 头部只有「任务」204..250 与「返回」299..348
+                        if (g_ai_page_idx == 2 && x >= 201 && x < 251) g_ai_nav_cmd.store(2);
+                        else if (g_ai_page_idx == 2 && x >= 299 && x < 349) g_ai_nav_cmd.store(3);
+                        else if (x >= 201 && x < 251) g_ai_nav_cmd.store(g_ai_page_idx == 0 ? 2 : 1);        // 用量页「任务」/ 任务页「用量」
                         else if (x >= 251 && x < 299) g_ai_nav_cmd.store(g_ai_page_idx == 0 ? 4 : 5);   // 用量页「刷新」/ 任务页「测试」
                         else if (x >= 299 && x < 349) g_ai_nav_cmd.store(3);                            // 「返回」
                     }
@@ -9838,7 +10018,7 @@ static void ai_touch_gesture_task(void*) {
 }
 
 static void ai_task_show_page(int idx) {
-    if (idx != 0 && idx != 1) return;
+    if (idx < 0 || idx > 2) return; // v41.72：2=Glance 大字页
     g_ai_page_idx = idx;
     if (g_ai_layer) {
         if (idx == 0) { lv_obj_remove_flag(g_ai_layer, LV_OBJ_FLAG_HIDDEN); lv_obj_move_to_index(g_ai_layer, -1); }
@@ -9852,6 +10032,14 @@ static void ai_task_show_page(int idx) {
             lv_obj_add_flag(g_ai_task_layer, LV_OBJ_FLAG_HIDDEN);
         }
         ai_task_ui_tick(now_ms());
+    }
+    if (g_ai_glance_layer) { // v41.72 Glance 页显隐
+        if (idx == 2) {
+            lv_obj_remove_flag(g_ai_glance_layer, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_to_index(g_ai_glance_layer, -1);
+        } else {
+            lv_obj_add_flag(g_ai_glance_layer, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 }
 
@@ -9870,6 +10058,7 @@ static void open_ai_page(void) {
     apply_home_wallpaper(scr);
     build_ai_layer(scr);
     build_ai_task_layer(scr);
+    build_ai_glance_layer(scr); // v41.72
     if (!g_ai_layer) return;
     if (lv_obj_get_parent(g_ai_layer) != scr) lv_obj_set_parent(g_ai_layer, scr);
     lv_obj_set_size(g_ai_layer, 480, 320);
@@ -9892,6 +10081,7 @@ static void close_ai_page(void) {
     g_ai_open = false;
     if (g_ai_layer) lv_obj_add_flag(g_ai_layer, LV_OBJ_FLAG_HIDDEN);
     if (g_ai_task_layer) lv_obj_add_flag(g_ai_task_layer, LV_OBJ_FLAG_HIDDEN);
+    if (g_ai_glance_layer) lv_obj_add_flag(g_ai_glance_layer, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void ai_task_ui_tick(uint32_t now) {
@@ -9952,6 +10142,35 @@ static void ai_task_ui_tick(uint32_t now) {
             lv_color_hex(st == 1 || test_alert ? 0xFFB300u : (st == 3 ? 0x22C55Eu : MC_ICE)), 0);
         lv_obj_set_style_bg_opa(g_ai_task_bar, w > 0 ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
     }
+    // v41.72 Glance 大字页跟随状态（仅 Glance 页可见时刷，省电）
+    if (g_ai_glance_word && g_ai_glance_layer && !lv_obj_has_flag(g_ai_glance_layer, LV_OBJ_FLAG_HIDDEN)) {
+        const char* gw; uint32_t gwc;
+        if (st == 1 || test_alert) { gw = "your turn."; gwc = 0xFFB300u; }
+        else if (st == 3) { gw = "all set."; gwc = 0x3B82F6u; }
+        else if (st == 2) { gw = "on it."; gwc = 0x22C55Eu; }
+        else { gw = "idle."; gwc = 0x64748Bu; }
+        set_label_if_changed(g_ai_glance_word, gw);
+        lv_obj_set_style_text_color(g_ai_glance_word, lv_color_hex(gwc), 0);
+        lv_obj_set_style_text_opa(g_ai_glance_word,
+            (st == 1 || test_alert) ? (flash ? LV_OPA_COVER : (lv_opa_t)LV_OPA_30) : LV_OPA_COVER, 0);
+        char sb[128];
+        if (st == 2) snprintf(sb, sizeof(sb), "%s · %d%% · %s", s_ai_task_name, pct, s_ai_task_model);
+        else if (st == 1) snprintf(sb, sizeof(sb), "%s 等你确认", s_ai_task_name);
+        else if (st == 3) snprintf(sb, sizeof(sb), "完成 · %s", s_ai_task_name);
+        else snprintf(sb, sizeof(sb), "AI 待机 · 无进行中任务");
+        set_label_if_changed(g_ai_glance_sub, sb);
+        if (g_ai_glance_hint) {
+            if ((st == 1) && s_ai_opts[0]) {
+                char obuf[400]; char hb[460];
+                snprintf(obuf, sizeof(obuf), "%.390s", s_ai_opts);
+                for (char* p = obuf; *p; ++p) { if (*p == '|') *p = ' '; }
+                snprintf(hb, sizeof(hb), "选项: %s · 手机 APP 同步可点", obuf);
+                set_label_if_changed(g_ai_glance_hint, hb);
+            } else {
+                set_label_if_changed(g_ai_glance_hint, "任务页左滑进 Glance · 右滑回任务页");
+            }
+        }
+    }
 }
 
 static void ai_task_apply_http(int state, int pct, const char* name, const char* model, bool popup) {
@@ -9981,7 +10200,80 @@ static void ai_task_apply_http(int state, int pct, const char* name, const char*
     if ((state == 1 || state == 3) && (popup || prev_state != state)) {
         nav_ble_send_ai_alert((uint8_t)state, (uint32_t)s_ai_task_seq.load(), (uint8_t)pct);
     }
+    // v41.71 状态/选项变更 → 镜像到手机（MQTT 上行，远程可见）
+    if (changed) nav_mirror_ai_state();
     // LVGL 只在 UI 线程 ai_ui_tick 中刷新，禁止跨线程直接改控件
+}
+
+// v41.71 AI 任务状态+选项 JSON 组装 → MQTT 上行（远程 APP 查看；与 /aistate 字段一致，外加 t:"aistate"）
+void nav_mirror_ai_state(void) {
+    char* en = (char*)malloc(200);
+    char* em = (char*)malloc(140);
+    char* ed = (char*)malloc(1800);
+    char* eo = (char*)malloc(2400);
+    char* es = (char*)malloc(80);
+    char* jb = (char*)malloc(6400); // 与 /aistate 同量级，防长选项/长详情截断
+    if (!en || !em || !ed || !eo || !es || !jb) goto done;
+    json_escape_str(s_ai_task_name, en, 200);
+    json_escape_str(s_ai_task_model, em, 140);
+    json_escape_str(s_ai_task_detail, ed, 1800);
+    json_escape_str(s_ai_opts, eo, 2400);
+    json_escape_str(s_ai_optsig, es, 80);
+    snprintf(jb, 6400,
+        "{\"t\":\"aistate\",\"seq\":%lu,\"state\":%d,\"pct\":%d,\"name\":\"%s\",\"model\":\"%s\",\"detail\":\"%s\""
+        ",\"opts\":\"%s\",\"optsig\":\"%s\",\"pick\":\"\",\"pick_seq\":%lu}",
+        (unsigned long)s_ai_task_seq.load(), (int)s_ai_task_state, (int)s_ai_task_pct, en, em, ed,
+        eo, es, (unsigned long)s_ai_pick_seq.load());
+    nav_mirror_publish_raw(jb);
+done:
+    free(en); free(em); free(ed); free(eo); free(es); free(jb);
+}
+
+// v41.71 MQTT 下行：手机远程点选确认（与 HTTP /aitask?pick= 完全同语义，供 nav_ble.cc MQTT 订阅回调调用）
+extern "C" void nav_panel_ai_pick_apply(int idx, const char* sig) {
+    if (idx < 0) return;
+    char ik[12];
+    snprintf(ik, sizeof(ik), "%d", idx);
+    snprintf(s_ai_pick, sizeof(s_ai_pick), "%.40s#%.10s", sig ? sig : "", ik);
+    utf8_trim_partial(s_ai_pick);
+    s_ai_pick_pmsg[0] = '\0';
+    s_ai_pick_seq.fetch_add(1);
+    nav_mirror_ai_state();
+    ESP_LOGI(TAG, "ai pick applied via mirror: idx=%d", idx);
+}
+
+// v41.71 MQTT 下行：电脑端（任意网络）远程推 AI 任务事件（与 HTTP POST /aitask 同语义）
+extern "C" void nav_panel_ai_state_apply(int state, int pct, const char* name, const char* model,
+                                         const char* detail, const char* opts, const char* sig, const char* pmsg) {
+    // 低频路径：全部堆分配，避免 ~2.3KB 栈帧（-Werror=frame-larger-than）
+    char* nmb = (char*)malloc(64); char* mdb = (char*)malloc(48); char* dtb = (char*)malloc(1000);
+    char* opb = (char*)malloc(900); char* sgb = (char*)malloc(48); char* pmb = (char*)malloc(244);
+    if (!nmb || !mdb || !dtb || !opb || !sgb || !pmb) {
+        free(nmb); free(mdb); free(dtb); free(opb); free(sgb); free(pmb);
+        return;
+    }
+    nmb[0] = mdb[0] = dtb[0] = opb[0] = sgb[0] = pmb[0] = '\0';
+    if (name) snprintf(nmb, 64, "%.60s", name);
+    if (model) snprintf(mdb, 48, "%.44s", model);
+    if (detail) snprintf(dtb, 1000, "%.990s", detail);
+    if (opts) snprintf(opb, 900, "%.890s", opts);
+    if (sig) snprintf(sgb, 48, "%.45s", sig);
+    if (pmsg) snprintf(pmb, 244, "%.240s", pmsg);
+    utf8_trim_partial(nmb); utf8_trim_partial(mdb); utf8_trim_partial(dtb);
+    utf8_trim_partial(opb); utf8_trim_partial(sgb); utf8_trim_partial(pmb);
+    bool popup = true; // 远程事件默认弹窗（AI 待确认/完成是第一优先级）
+    ai_task_apply_http(state, pct, nmb, mdb, popup);
+    if (dtb[0]) snprintf(s_ai_task_detail, sizeof(s_ai_task_detail), "%s", dtb);
+    else if (state != 1 && state != 3) s_ai_task_detail[0] = '\0';
+    if (opb[0]) snprintf(s_ai_opts, sizeof(s_ai_opts), "%s", opb);
+    else if (state != 1) s_ai_opts[0] = '\0';
+    if (sgb[0]) snprintf(s_ai_optsig, sizeof(s_ai_optsig), "%s", sgb);
+    else if (state != 1) s_ai_optsig[0] = '\0';
+    if (state != 1) s_ai_pick_pmsg[0] = '\0';
+    if (pmb[0]) { snprintf(s_ai_pick_pmsg, sizeof(s_ai_pick_pmsg), "%.240s", pmb); utf8_trim_partial(s_ai_pick_pmsg); }
+    nav_mirror_ai_state();
+    ESP_LOGI(TAG, "ai state applied via mirror: state=%d", state);
+    free(nmb); free(mdb); free(dtb); free(opb); free(sgb); free(pmb);
 }
 
 // v41.65 手机 BLE 重新订阅/重连后补发当前未处理事件，避免断线期间漏掉待确认/完成
@@ -10014,6 +10306,16 @@ static void ai_ui_tick(void) {
     }
     uint32_t now = now_ms();
     // 按钮颜色保持全局统一，不在运行时改边框/底色（避免按钮色彩体系混乱）
+    if (g_ai_page_idx == 2) { // v41.72 Glance 页周期刷新（闪烁/状态跟随）
+        ai_task_ui_tick(now);
+        static uint32_t s_last_gl_top_ms = 0;
+        if (now - s_last_gl_top_ms > 200u) {
+            s_last_gl_top_ms = now;
+            if (g_ai_glance_layer && lv_obj_get_parent(g_ai_glance_layer) == lv_screen_active())
+                lv_obj_move_to_index(g_ai_glance_layer, -1);
+        }
+        return;
+    }
     if (g_ai_page_idx == 1) {
         ai_task_ui_tick(now);
         static uint32_t s_last_task_top_ms = 0;

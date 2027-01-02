@@ -22,6 +22,13 @@
 #include "host/ble_gatt.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
+#include "esp_wifi.h"
+#include "esp_mac.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "nvs.h"
+#include "mqtt_client.h"
+#include "cJSON.h"
 
 extern "C" {
 int g_nav_ble_init_rc = -999;
@@ -304,6 +311,7 @@ static void dispatch_msg(uint8_t type, const uint8_t* p, uint16_t len) {
     }
     if (type == 0x19) {
         // UI 远程指令：0关天气 1开天气 2切天气子页 4开仪表圆环页 5关仪表页
+        // v41.67：6=手机显式唤醒导航页（第一优先级，无条件解除回桌面锁存；回桌面后不自主弹回）
         if (len >= 1) nav_panel_ble_ui_cmd(p[0]);
         return;
     }
@@ -594,6 +602,7 @@ static int gap_event_cb(struct ble_gap_event* event, void* arg) {
                     uint8_t hb[3] = {1, (uint8_t)(s_conn_handle != BLE_HS_CONN_HANDLE_NONE), 2};
                     ble_send_small(0x02, hb, 3);
                     nav_panel_ble_ai_query(); // v41.65 订阅/重连时补发未处理的 AI 待确认/完成事件，防断线漏推
+                    nav_ble_send_mqtt_cfg(); // v41.71 订阅/重连时下发 MQTT 话题配置（远程对话通道）
                 }
             }
             break;
@@ -754,4 +763,200 @@ void nav_ble_get_info(int* connected, int* mtu, uint32_t* crc_err, uint32_t* msg
     if (last_rx_age_ms) {
         *last_rx_age_ms = s_last_rx_ms ? (now_ms_ble() - s_last_rx_ms) : 0;
     }
+}
+
+// ===================== v41.71 AI 对话/状态镜像：BLE 0x29/0x2A/0x2B + 公共 MQTT 远程通道 =====================
+// 目标：手机不在副屏旁（跨网段/远程）也能看到 AI 对话、任务选项并远程点选确认。
+// 近场走 BLE（0x29 对话分片 / 0x2A 表情 / 0x2B 话题配置）；远程走公共 MQTT broker（broker.emqx.io）。
+static char s_mq_topic_base[48];           // "navai/<mac12>/<tok8>"
+static esp_mqtt_client_handle_t s_mq_cli = nullptr;
+static bool s_mq_started = false;
+static uint8_t s_chat_msg_seq = 0;
+
+extern "C" void nav_panel_ai_pick_apply(int idx, const char* sig);
+extern "C" void nav_panel_ai_state_apply(int state, int pct, const char* name, const char* model,
+                                         const char* detail, const char* opts, const char* sig, const char* pmsg);
+
+static void mq_ensure_topic(void) {
+    if (s_mq_topic_base[0]) return;
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    uint32_t tok = 0;
+    nvs_handle_t h;
+    if (nvs_open("navai", NVS_READWRITE, &h) == ESP_OK) {
+        if (nvs_get_u32(h, "tok", &tok) != ESP_OK || tok == 0) {
+            tok = esp_random();
+            if (tok == 0) tok = 1;
+            nvs_set_u32(h, "tok", tok);
+            nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    snprintf(s_mq_topic_base, sizeof(s_mq_topic_base), "navai/%02x%02x%02x%02x%02x%02x/%08x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], (unsigned)tok);
+}
+
+const char* nav_mirror_topic(void) {
+    mq_ensure_topic();
+    return s_mq_topic_base;
+}
+
+static void mq_down_handle(const char* data, int len) {
+    cJSON* root = (len > 0) ? cJSON_ParseWithLength(data, (size_t)len) : nullptr;
+    if (!root) return;
+    cJSON* tt = cJSON_GetObjectItem(root, "t");
+    cJSON* ix = cJSON_GetObjectItem(root, "idx");
+    if (tt && cJSON_IsString(tt) && strcmp(tt->valuestring, "pick") == 0 && ix && cJSON_IsNumber(ix)) {
+        cJSON* sg = cJSON_GetObjectItem(root, "sig");
+        nav_panel_ai_pick_apply((int)ix->valueint, (sg && cJSON_IsString(sg)) ? sg->valuestring : "");
+        ESP_LOGI("NAV_MQ", "down pick idx=%d", (int)ix->valueint);
+    } else if (tt && cJSON_IsString(tt) && strcmp(tt->valuestring, "aistate") == 0) {
+        // v41.71：电脑端（或任何发起方）远程推 AI 任务事件——副屏与电脑无需同网段
+        cJSON* st = cJSON_GetObjectItem(root, "state");
+        if (st && cJSON_IsNumber(st)) {
+            cJSON* pc = cJSON_GetObjectItem(root, "pct");
+            cJSON* nm = cJSON_GetObjectItem(root, "name");
+            cJSON* md = cJSON_GetObjectItem(root, "model");
+            cJSON* dt = cJSON_GetObjectItem(root, "detail");
+            cJSON* op = cJSON_GetObjectItem(root, "opts");
+            cJSON* sg = cJSON_GetObjectItem(root, "optsig");
+            cJSON* pm = cJSON_GetObjectItem(root, "pmsg");
+            nav_panel_ai_state_apply(
+                (int)st->valueint,
+                (pc && cJSON_IsNumber(pc)) ? (int)pc->valueint : -1,
+                (nm && cJSON_IsString(nm)) ? nm->valuestring : "",
+                (md && cJSON_IsString(md)) ? md->valuestring : "",
+                (dt && cJSON_IsString(dt)) ? dt->valuestring : "",
+                (op && cJSON_IsString(op)) ? op->valuestring : "",
+                (sg && cJSON_IsString(sg)) ? sg->valuestring : "",
+                (pm && cJSON_IsString(pm)) ? pm->valuestring : "");
+            cJSON* sc = cJSON_GetObjectItem(root, "src");
+            ESP_LOGI("NAV_MQ", "down aistate state=%d src=%s", (int)st->valueint,
+                     (sc && cJSON_IsString(sc)) ? sc->valuestring : "?");
+        }
+    }
+    cJSON_Delete(root);
+}
+
+static void mq_event(void* handler_args, esp_event_base_t base, int32_t event_id, void* event_data) {
+    esp_mqtt_event_handle_t e = (esp_mqtt_event_handle_t)event_data;
+    switch ((esp_mqtt_event_id_t)event_id) {
+        case MQTT_EVENT_CONNECTED: {
+            char t[64];
+            snprintf(t, sizeof(t), "%s/down", s_mq_topic_base);
+            esp_mqtt_client_subscribe(s_mq_cli, t, 1);
+            ESP_LOGI("NAV_MQ", "mqtt connected, sub %s", t);
+            break;
+        }
+        case MQTT_EVENT_DISCONNECTED:
+            ESP_LOGW("NAV_MQ", "mqtt disconnected");
+            break;
+        case MQTT_EVENT_DATA:
+            mq_down_handle(e->data, e->data_len);
+            break;
+        default:
+            break;
+    }
+}
+
+void nav_mirror_ensure_started(void) {
+    if (s_mq_started) return;
+    mq_ensure_topic();
+    if (!s_mq_topic_base[0]) return;
+    s_mq_started = true;
+    esp_mqtt_client_config_t cfg = {};
+    cfg.broker.address.uri = "mqtt://broker.emqx.io:1883";
+    cfg.credentials.client_id = s_mq_topic_base;
+    cfg.credentials.username = "navai";
+    cfg.session.keepalive = 30;
+    cfg.buffer.size = 2048;
+    cfg.buffer.out_size = 2048;
+    s_mq_cli = esp_mqtt_client_init(&cfg);
+    if (s_mq_cli) {
+        esp_mqtt_client_register_event(s_mq_cli, MQTT_EVENT_ANY, mq_event, nullptr);
+        esp_mqtt_client_start(s_mq_cli);
+        ESP_LOGI("NAV_MQ", "mirror mqtt starting, topic=%s", s_mq_topic_base);
+    }
+}
+
+static void mq_publish_json(const char* json) {
+    if (!json || !json[0]) return;
+    nav_mirror_ensure_started();
+    if (s_mq_cli) {
+        char t[64];
+        snprintf(t, sizeof(t), "%s/up", s_mq_topic_base);
+        int rc = esp_mqtt_client_publish(s_mq_cli, t, json, 0, 1, 0);
+        if (rc < 0) ESP_LOGD("NAV_MQ", "publish pending/failed rc=%d", rc);
+    }
+}
+
+void nav_mirror_publish_raw(const char* json) { mq_publish_json(json); }
+
+// 对话文本：MQTT 上行一条 JSON + BLE 分片（每包 [msg_seq,part,total,role] + ≤56B UTF-8，不拆多字节字符）
+void nav_mirror_chat(const char* role, const char* text) {
+    if (!role || !role[0] || !text || !text[0]) return;
+    {
+        cJSON* o = cJSON_CreateObject();
+        if (o) {
+            cJSON_AddStringToObject(o, "t", "chat");
+            cJSON_AddStringToObject(o, "r", role);
+            cJSON_AddStringToObject(o, "x", text);
+            char* s = cJSON_PrintUnformatted(o);
+            if (s) { mq_publish_json(s); cJSON_free(s); }
+            cJSON_Delete(o);
+        }
+    }
+    uint16_t tl = strlen(text);
+    if (tl > 1200) tl = 1200;
+    const int chunk = 56;
+    int total = (int)((tl + chunk - 1) / chunk);
+    if (total < 1) total = 1;
+    if (total > 255) total = 255;
+    uint8_t ms = ++s_chat_msg_seq;
+    int pos = 0;
+    for (int p = 0; p < total && pos < (int)tl; p++) {
+        int remain = (int)tl - pos;
+        int take = remain < chunk ? remain : chunk;
+        while (take > 1 && ((uint8_t)text[pos + take - 1] & 0xC0) == 0x80) take--;
+        uint8_t buf[4 + 56];
+        buf[0] = ms;
+        buf[1] = (uint8_t)(p + 1);
+        buf[2] = (uint8_t)total;
+        buf[3] = (uint8_t)role[0];
+        memcpy(buf + 4, text + pos, (size_t)take);
+        ble_send_small(0x29, buf, (uint16_t)(4 + take));
+        pos += take;
+    }
+}
+
+// 表情：MQTT + BLE 0x2A [len, utf8]
+void nav_mirror_emotion(const char* emotion) {
+    if (!emotion || !emotion[0]) return;
+    {
+        cJSON* o = cJSON_CreateObject();
+        if (o) {
+            cJSON_AddStringToObject(o, "t", "emo");
+            cJSON_AddStringToObject(o, "e", emotion);
+            char* s = cJSON_PrintUnformatted(o);
+            if (s) { mq_publish_json(s); cJSON_free(s); }
+            cJSON_Delete(o);
+        }
+    }
+    uint16_t l = strlen(emotion);
+    if (l > 32) l = 32;
+    uint8_t b[33];
+    b[0] = (uint8_t)l;
+    memcpy(b + 1, emotion, l);
+    ble_send_small(0x2A, b, (uint16_t)(l + 1));
+}
+
+// BLE 0x2B：下发 MQTT 话题基串（JSON {"q":"navai/..."}），订阅/重连时调用
+void nav_ble_send_mqtt_cfg(void) {
+    mq_ensure_topic();
+    if (!s_mq_topic_base[0]) return;
+    char j[80];
+    snprintf(j, sizeof(j), "{\"q\":\"%s\"}", s_mq_topic_base);
+    uint16_t l = (uint16_t)strlen(j);
+    if (l > 64) return;
+    ble_send_small(0x2B, (const uint8_t*)j, l);
 }

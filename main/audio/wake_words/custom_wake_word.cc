@@ -2,25 +2,15 @@
 #include "audio_service.h"
 #include "system_info.h"
 #include "assets.h"
-#include "settings.h"
 
 #include <esp_log.h>
 #include <esp_mn_iface.h>
 #include <esp_mn_models.h>
 #include <esp_mn_speech_commands.h>
 #include <cJSON.h>
+#include "settings.h"
 
 #define TAG "CustomWakeWord"
-
-static CustomWakeWord* s_cww_active_instance = nullptr;
-
-void custom_wake_set_threshold_percent(int pct) {
-    if (s_cww_active_instance != nullptr) s_cww_active_instance->SetThresholdPercent(pct);
-}
-
-int custom_wake_get_threshold_percent() {
-    return s_cww_active_instance != nullptr ? s_cww_active_instance->GetThresholdPercent() : 0;
-}
 
 CustomWakeWord::CustomWakeWord()
     : wake_word_opus_() {
@@ -129,18 +119,16 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
 
     multinet_ = esp_mn_handle_from_name(mn_name_);
     multinet_model_data_ = multinet_->create(mn_name_, duration_);
-    // v41.61 防误唤醒：上游 index.json 默认 threshold=0.2，实测 0.227 概率的噪声/说话声也会误醒，
-    // 而正常喊词约 0.40。默认抬到 35%（0.35），并允许 NVS wake_cfg.th_pct 覆盖（HTTP /wakecfg 实时调节）。
-    // 注：Initialize 运行在主任务（内部 SRAM 栈），读 NVS 关 cache 安全。
+    // v41.55 误唤醒修复（v41.72 恢复）：NVS th_pct 覆盖命令识别阈值（默认 35），
+    // 禁止 index.json 的 0.2 低阈值直接生效导致「探路先锋」误唤醒/误识别
     {
-        Settings wc("wake_cfg", false);
+        Settings wc("wakeword", false);
         int th_pct = wc.GetInt("th_pct", 35);
-        if (th_pct < 15 || th_pct > 90) th_pct = 35;
+        if (th_pct < 20) th_pct = 20;
+        if (th_pct > 95) th_pct = 95;
         threshold_ = th_pct / 100.0f;
     }
     multinet_->set_det_threshold(multinet_model_data_, threshold_);
-    ESP_LOGI(TAG, "MultiNet det threshold set to %.2f", threshold_);
-    s_cww_active_instance = this;
     input_buffer_.reserve(multinet_->get_samp_chunksize(multinet_model_data_));
     esp_mn_commands_clear();
     for (int i = 0; i < commands_.size(); i++) {
@@ -183,20 +171,6 @@ void CustomWakeWord::Stop() {
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     input_buffer_.clear();
-}
-
-void CustomWakeWord::SetThresholdPercent(int pct) {
-    if (pct < 15) pct = 15;
-    if (pct > 90) pct = 90;
-    // 先写 NVS（会关 Flash cache，必须在持有内部互斥锁之外做，且调用方 nav_tcp 栈在内部 SRAM）
-    Settings wc("wake_cfg", true);
-    wc.SetInt("th_pct", pct);
-    std::lock_guard<std::mutex> lock(input_buffer_mutex_);
-    threshold_ = pct / 100.0f;
-    if (multinet_ != nullptr && multinet_model_data_ != nullptr) {
-        multinet_->set_det_threshold(multinet_model_data_, threshold_);
-    }
-    ESP_LOGI(TAG, "Wake threshold updated live to %.2f", threshold_);
 }
 
 void CustomWakeWord::Feed(const std::vector<int16_t>& data) {

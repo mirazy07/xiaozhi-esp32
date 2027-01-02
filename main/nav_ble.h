@@ -58,6 +58,15 @@ void nav_panel_ble_lanes(const uint8_t* p, int len);
 // 手机下发来电横幅（BLE type=0x22，UTF-8 字符串；空字符串清除横幅）
 void nav_panel_set_call_banner(const char* txt, int len);
 
+// ===== v41.71 AI 对话/状态镜像：BLE 0x29 对话分片、0x2A 表情、0x2B MQTT 话题配置 + 公共 MQTT 远程通道 =====
+// 布局：up = navai/<mac12>/<tok>/up（板→手机 JSON），down = navai/<mac12>/<tok>/down（手机→板 点选确认）
+// tok 为首次开机随机生成的 8 位 hex（存 NVS），仅经 BLE 0x2B / 同网段 HTTP /aistate 下发给已配对手机
+void nav_mirror_chat(const char* role, const char* text);   // 对话文本 → BLE 分片 + MQTT 上行
+void nav_mirror_emotion(const char* emotion);               // 表情 → BLE + MQTT 上行
+void nav_mirror_publish_raw(const char* json);              // 板内组装好的状态 JSON → MQTT 上行
+const char* nav_mirror_topic(void);                         // 返回话题基串（无则空串），供 /aistate 附带
+void nav_ble_send_mqtt_cfg(void);                           // BLE 0x2B 下发 MQTT 话题（订阅/重连时）
+
 // BLE 生命周期与诊断
 void nav_ble_init(void);
 bool nav_ble_is_connected(void);
